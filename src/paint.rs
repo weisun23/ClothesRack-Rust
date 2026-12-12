@@ -402,6 +402,33 @@ impl Canvas {
             v
         }
     }
+    /// 原始 PNG 和系统位图一起复制，透明区域不经过白底扁平化。
+    pub fn png(&self) -> io::Result<Vec<u8>> {
+        unsafe {
+            use windows_sys::Win32::System::{Com::StructuredStorage::*, Memory::*};
+            let mut stream = null_mut();
+            check(CreateStreamOnHGlobal(null_mut(), 1, &mut stream) >= 0)?;
+            let result = (|| {
+                let mut handle = null_mut();
+                GdipFlush(self.g, FlushIntentionSync);
+                check(
+                    GdipSaveImageToStream(self.image.cast(), stream, &PNG, null()) == 0
+                        && GetHGlobalFromStream(stream, &mut handle) >= 0,
+                )?;
+                let size = GlobalSize(handle);
+                check(size > 0 && size <= 64 * 1024 * 1024)?;
+                let p = GlobalLock(handle);
+                check(!p.is_null())?;
+                let bytes = std::slice::from_raw_parts(p.cast::<u8>(), size).to_vec();
+                GlobalUnlock(handle);
+                Ok(bytes)
+            })();
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*(*(stream as *mut *mut usize)).add(2));
+            release(stream);
+            result
+        }
+    }
     pub fn bitmap(&self) -> HBITMAP {
         unsafe {
             let mut b = null_mut();
@@ -459,6 +486,57 @@ impl Canvas {
             }
         }
     }
+    /// 截图开始时保留指针实际形状及热点，只备份光标所覆盖的有限像素。
+    pub fn pointer(&mut self, area: Area) -> Option<(Area, Canvas)> {
+        unsafe {
+            let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..zeroed() };
+            if GetCursorInfo(&mut ci) == 0 || ci.flags != CURSOR_SHOWING {
+                return None;
+            }
+            let mut icon = zeroed();
+            if GetIconInfo(ci.hCursor, &mut icon) == 0 {
+                return None;
+            }
+            let x = ci.ptScreenPos.x - icon.xHotspot as i32 - area.x;
+            let y = ci.ptScreenPos.y - icon.yHotspot as i32 - area.y;
+            let w = GetSystemMetrics(SM_CXCURSOR).max(1);
+            let h = GetSystemMetrics(SM_CYCURSOR).max(1);
+            if !icon.hbmMask.is_null() {
+                DeleteObject(icon.hbmMask);
+            }
+            if !icon.hbmColor.is_null() {
+                DeleteObject(icon.hbmColor);
+            }
+            let r = rect(x.max(0), y.max(0), (x + w).min(self.w) - x.max(0), (y + h).min(self.h) - y.max(0));
+            let before = self.crop(r).ok()?;
+            let mut after = before.crop(before.area()).ok()?;
+            if DrawIconEx(after.dc, x - r.x, y - r.y, ci.hCursor, w, h, 0, null_mut(), DI_NORMAL) == 0 {
+                return None;
+            }
+            GdiFlush();
+            for p in after.data() {
+                *p |= 0xff000000;
+            }
+            Some((r, after))
+        }
+    }
+    pub fn smoothing(&mut self, on: bool) {
+        unsafe {
+            GdipSetInterpolationMode(
+                self.g,
+                if on { InterpolationModeHighQualityBicubic } else { InterpolationModeNearestNeighbor },
+            );
+        }
+    }
+    pub fn rotate_text(&mut self, angle: i32, x: i32, y: i32) {
+        unsafe {
+            GdipResetWorldTransform(self.g);
+            if angle != 0 {
+                GdipRotateWorldTransform(self.g, angle as f32, MatrixOrderAppend);
+                GdipTranslateWorldTransform(self.g, x as f32, y as f32, MatrixOrderAppend);
+            }
+        }
+    }
     pub fn capture(area: Area) -> io::Result<Self> {
         unsafe {
             let mut c = Self::new(area.w, area.h)?;
@@ -484,6 +562,14 @@ impl Canvas {
             dst[(y * r.w) as usize..((y + 1) * r.w) as usize].copy_from_slice(&src[a as usize..(a + r.w) as usize]);
         }
         Ok(c)
+    }
+    /// 固定阅读只绘制视口内像素，缩放后不为整张放大图分配窗口缓冲区。
+    pub fn clipped(&mut self, img: &Self, dst: Area, view: Area) {
+        unsafe {
+            GdipSetClipRectI(self.g, view.x, view.y, view.w, view.h, CombineModeReplace);
+            GdipDrawImageRectI(self.g, img.image.cast(), dst.x, dst.y, dst.w, dst.h);
+            GdipResetClip(self.g);
+        }
     }
     pub fn blit(&mut self, img: &Self, r: Area) {
         unsafe {

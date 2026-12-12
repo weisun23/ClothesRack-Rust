@@ -31,7 +31,8 @@ fn version(file: &str) -> Vec<u8> {
     let ver = env!("CARGO_PKG_VERSION");
     let a = env!("CARGO_PKG_VERSION_MAJOR").parse::<u32>().unwrap() << 16
         | env!("CARGO_PKG_VERSION_MINOR").parse::<u32>().unwrap();
-    let b = env!("CARGO_PKG_VERSION_PATCH").parse::<u32>().unwrap() << 16 | 1;
+    let revision = ver.rsplit_once('.').and_then(|(_, n)| n.parse::<u16>().ok()).unwrap_or(0);
+    let b = env!("CARGO_PKG_VERSION_PATCH").parse::<u32>().unwrap() << 16 | u32::from(revision);
     let fixed: Vec<_> =
         [0xfeef04bd, 0x10000, a, b, a, b, 0x3f, 2, 0x40004, 1, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
     let strings = [

@@ -31,6 +31,27 @@ fn message(s: &str, buttons: u32) -> bool {
     unsafe { MessageBoxW(null_mut(), wide(s).as_ptr(), wide(PRODUCT).as_ptr(), buttons | MB_TOPMOST) == IDYES }
 }
 fn target() -> io::Result<PathBuf> {
+    unsafe {
+        let mut data = [0u16; 32768];
+        let mut n = std::mem::size_of_val(&data) as u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            KEY,
+            w!("InstallLocation"),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut n,
+        ) == 0
+        {
+            let path = PathBuf::from(String::from_utf16_lossy(
+                &data[..data.iter().position(|&v| v == 0).unwrap_or(data.len())],
+            ));
+            if path.is_absolute() && ours(&path) {
+                return Ok(path);
+            }
+        }
+    }
     Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| fail("无法确定安装目录"))?)
         .join("Programs/ClothesRack-Rust"))
 }
@@ -55,6 +76,12 @@ fn stop_owned(exe: &Path) -> io::Result<()> {
         if hwnd.is_null() {
             return Ok(());
         }
+        stop_window(hwnd, exe)
+    }
+}
+/// 只通知目标安装目录中的实例正常退出，路径不符或编辑尚未结束时停止升级。
+fn stop_window(hwnd: HWND, exe: &Path) -> io::Result<()> {
+    unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x100000, 0, pid);
@@ -76,27 +103,80 @@ fn stop_owned(exe: &Path) -> io::Result<()> {
         Ok(())
     }
 }
-fn register(dir: &Path) -> io::Result<()> {
+/// 只记录安装器需要写入的值。失败时恢复旧类型与字节，保留其他值和子键。
+fn register_at(dir: &Path, key_name: *const u16, inject: bool) -> io::Result<()> {
     unsafe {
         let mut key = null_mut();
-        if RegCreateKeyExW(HKEY_CURRENT_USER, KEY, 0, null(), 0, KEY_SET_VALUE, null(), &mut key, null_mut()) != 0 {
+        let mut disposition = 0;
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key_name,
+            0,
+            null(),
+            0,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
+            null(),
+            &mut key,
+            &mut disposition,
+        ) != 0
+        {
             return Err(fail("无法登记卸载信息"));
         }
-        let mut result = Ok(());
-        for (name, data) in [
-            ("DisplayName", PRODUCT.into()),
-            ("DisplayVersion", env!("CARGO_PKG_VERSION").into()),
-            ("InstallLocation", dir.display().to_string()),
-            ("DisplayIcon", dir.join("ClothesRack.exe").display().to_string()),
-            ("UninstallString", format!("\"{}\" --uninstall", dir.join("Uninstall.exe").display())),
-        ] {
-            let v = wide(&data);
-            if RegSetValueExW(key, wide(name).as_ptr(), 0, REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32) != 0 {
-                result = Err(fail("卸载信息写入失败"));
-                break;
+        let mut old: Vec<(Vec<u16>, u32, Option<Vec<u8>>)> = vec![];
+        let result = (|| -> io::Result<()> {
+            for (name, data) in [
+                ("DisplayName", PRODUCT.into()),
+                ("DisplayVersion", env!("CARGO_PKG_VERSION").into()),
+                ("InstallLocation", dir.display().to_string()),
+                ("DisplayIcon", dir.join("ClothesRack.exe").display().to_string()),
+                ("UninstallString", format!("\"{}\" --uninstall", dir.join("Uninstall.exe").display())),
+            ] {
+                let name = wide(name);
+                let mut kind = 0;
+                let mut len = 0;
+                let rc = RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, null_mut(), &mut len);
+                let prev = match rc {
+                    ERROR_FILE_NOT_FOUND => None,
+                    ERROR_SUCCESS if len <= 1024 * 1024 => {
+                        let mut buf = vec![0u8; len as usize];
+                        if RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, buf.as_mut_ptr(), &mut len) != 0
+                        {
+                            return Err(fail("原卸载信息读取失败"));
+                        }
+                        buf.truncate(len as usize);
+                        Some(buf)
+                    }
+                    _ => return Err(fail("无法保存原安装信息")),
+                };
+                let v = wide(&data);
+                if RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32) != 0 {
+                    return Err(fail("卸载信息更新失败"));
+                }
+                old.push((name, kind, prev));
+                if inject && old.len() == 3 {
+                    return Err(fail("测试注册失败"));
+                }
+            }
+            Ok(())
+        })();
+        let mut ok = true;
+        if result.is_err() {
+            for (name, kind, before) in old.into_iter().rev() {
+                let status = if let Some(data) = before {
+                    RegSetValueExW(key, name.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32)
+                } else {
+                    RegDeleteValueW(key, name.as_ptr())
+                };
+                ok &= status == 0;
             }
         }
         RegCloseKey(key);
+        if result.is_err() && disposition == REG_CREATED_NEW_KEY {
+            ok &= RegDeleteKeyW(HKEY_CURRENT_USER, key_name) == 0
+        }
+        if !ok {
+            return Err(fail("注册信息回滚不完整，请重新安装。"));
+        }
         result
     }
 }
@@ -151,6 +231,9 @@ fn ours(dir: &Path) -> bool {
     fs::read_to_string(dir.join(".clothesrack-rust")).is_ok_and(|v| v == ID)
 }
 fn install(dir: &Path, system: bool) -> io::Result<()> {
+    install_checked(dir, system, || if system { register_at(dir, KEY, false) } else { Ok(()) })
+}
+fn install_checked(dir: &Path, system: bool, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let program = asset(101)?;
     let notice = asset(102)?;
     if !program.starts_with(b"MZ") {
@@ -161,9 +244,7 @@ fn install(dir: &Path, system: bool) -> io::Result<()> {
         return Err(fail("安装目录中有其他内容，已保留原文件并停止安装。"));
     }
     let exe = dir.join("ClothesRack.exe");
-    if system && exe.exists() {
-        stop_owned(&exe)?
-    }
+    let upgrade = system && exe.exists();
     let stage = dir.join(format!(".install-{}", std::process::id()));
     fs::create_dir(&stage)?;
     fs::write(stage.join("ClothesRack.exe"), program)?;
@@ -173,6 +254,9 @@ fn install(dir: &Path, system: bool) -> io::Result<()> {
     let names = ["ClothesRack.exe", "LICENSE.txt", "Uninstall.exe", ".clothesrack-rust"];
     let mut written = vec![];
     let result = (|| -> io::Result<()> {
+        if upgrade {
+            stop_owned(&exe)?
+        }
         for (n, name) in names.iter().enumerate() {
             let path = dir.join(name);
             let backup = stage.join(format!("old{n}"));
@@ -185,9 +269,7 @@ fn install(dir: &Path, system: bool) -> io::Result<()> {
         if fs::read(&exe)? != program {
             return Err(fail("安装后校验失败"));
         }
-        if system {
-            register(dir)?
-        }
+        commit()?;
         Ok(())
     })();
     for (path, backup) in written.into_iter().rev() {
@@ -213,7 +295,9 @@ fn install(dir: &Path, system: bool) -> io::Result<()> {
     if system {
         if let Ok(link) = desktop() {
             if !link.exists() && shortcut(&exe, &link).is_ok() {
-                fs::write(dir.join(".shortcut"), fs::read(&link)?)?;
+                if let Ok(content) = fs::read(&link) {
+                    let _ = fs::write(dir.join(".shortcut"), content);
+                }
             }
         }
     }
@@ -229,13 +313,7 @@ fn remove(dir: &Path) -> io::Result<()> {
             fs::remove_file(link)?
         }
     }
-    for name in ["ClothesRack.exe", "LICENSE.txt", "Uninstall.exe", ".shortcut", ".clothesrack-rust"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            fs::remove_file(p)?
-        }
-    }
-    let _ = fs::remove_dir(dir);
+    remove_program_files(dir)?;
     unsafe {
         let mut run = null_mut();
         if RegOpenKeyExW(
@@ -253,6 +331,76 @@ fn remove(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// 已验证安装标志后，仅卸载本程序登记的文件，保留所在目录里的个人文件。
+fn remove_program_files(dir: &Path) -> io::Result<()> {
+    for name in ["ClothesRack.exe", "LICENSE.txt", "Uninstall.exe", ".shortcut", ".clothesrack-rust"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            fs::remove_file(p)?
+        }
+    }
+    if fs::read_dir(dir)?.next().is_none() {
+        fs::remove_dir(dir)?
+    }
+    Ok(())
+}
+/// 临时程序自行创建独立桌面。校验进程号和路径后再发送安装器使用的退出消息。
+fn verify_running(root: &Path, exe: &Path) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(exe).current_dir(root).args(["--verify", "--upgrade-test"]).spawn()?;
+    let marker = root.join(format!("check-{}/window-id", child.id()));
+    let start = Instant::now();
+    let hwnd = loop {
+        if let Some(id) = fs::read_to_string(&marker).ok().and_then(|v| v.parse::<usize>().ok()) {
+            break id as HWND;
+        }
+        if child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(10) {
+            return Err(fail("独立升级窗口启动失败"));
+        }
+        std::thread::sleep(Duration::from_millis(30))
+    };
+    // COM 所在的安装线程已有窗口，在新线程进入子程序的隔离桌面，验证和实际安装相同的查找路径。
+    let expected = child.id();
+    let handle = hwnd as usize;
+    let path = exe.to_owned();
+    std::thread::spawn(move || -> io::Result<()> {
+        use windows_sys::Win32::System::StationsAndDesktops::*;
+        unsafe {
+            let name = wide(&format!("RackVerify-{expected}"));
+            let desk = OpenDesktopW(name.as_ptr(), 0, 0, 0x1ff);
+            if desk.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let original = GetThreadDesktop(GetCurrentThreadId());
+            if SetThreadDesktop(desk) == 0 {
+                let error = io::Error::last_os_error();
+                CloseDesktop(desk);
+                return Err(error);
+            }
+            let result = (|| {
+                let hwnd = FindWindowW(w!("ClothesRack.Rust.2"), w!("晾衣架 · Rust"));
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != expected || hwnd as usize != handle {
+                    return Err(fail("独立桌面的窗口和测试进程不匹配"));
+                }
+                if stop_owned(&std::env::current_exe()?).is_ok() || IsWindow(hwnd) == 0 {
+                    return Err(fail("不同安装路径测试失败"));
+                }
+                stop_owned(&path)
+            })();
+            SetThreadDesktop(original);
+            CloseDesktop(desk);
+            result
+        }
+    })
+    .join()
+    .map_err(|_| fail("升级测试线程异常"))??;
+    if !child.wait()?.success() {
+        return Err(fail("运行中的临时实例未正常退出"));
+    }
+    Ok(())
+}
 fn run(mode: &str) -> io::Result<()> {
     if mode == "--verify" {
         let root = std::env::current_dir()?.join(format!("安装校验-{}", std::process::id()));
@@ -260,14 +408,58 @@ fn run(mode: &str) -> io::Result<()> {
         install(&root, false)?;
         let exe = root.join("ClothesRack.exe");
         shortcut(&exe, &root.join("预览版.lnk"))?;
+        verify_running(&root, &exe)?;
         install(&root, false)?;
         if fs::read(exe)? != asset(101)? {
             return Err(fail("升级验证失败"));
         }
-        fs::write(root.join("result.txt"), "临时安装、生成快捷方式、重复安装、主程序逐字节校验通过")?;
+        let exe = root.join("ClothesRack.exe");
+        let previous = b"old-version-fixture";
+        fs::write(&exe, previous)?;
+        fs::write(root.join("other.user"), "保留")?;
+        let key = wide(&format!(
+            r"Software\ClothesRackRust-Test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+        ));
+        let injected = install_checked(&root, false, || register_at(&root, key.as_ptr(), true));
+        let mut handle = null_mut();
+        let code = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_QUERY_VALUE, &mut handle) };
+        if code == 0 {
+            unsafe {
+                RegCloseKey(handle);
+                RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr());
+            }
+        }
+        if injected.is_ok()
+            || code != ERROR_FILE_NOT_FOUND
+            || fs::read(&exe)? != previous
+            || fs::read_to_string(root.join("other.user"))? != "保留"
+        {
+            return Err(fail("升级失败回滚校验未通过"));
+        }
+        install(&root, false)?;
+        if fs::read(&exe)? != asset(101)? || !ours(&root) {
+            return Err(fail("回滚后再次升级失败"));
+        }
+        // 另建卸载样本，主安装结果留给外部构建脚本独立比较 SHA-256。
+        let removal = root.join("卸载样本");
+        install(&removal, false)?;
+        fs::write(removal.join("other.user"), "保留")?;
+        remove_program_files(&removal)?;
+        if removal.join("ClothesRack.exe").exists()
+            || ours(&removal)
+            || fs::read_to_string(removal.join("other.user"))? != "保留"
+        {
+            return Err(fail("卸载文件范围校验失败"));
+        }
+        fs::write(
+            root.join("result.txt"),
+            "临时安装、快捷方式、不同路径进程保护、运行实例正常退出、重复安装、主程序逐字节、登记失败的文件与临时注册表回滚、再次升级、卸载程序文件并保留个人文件通过",
+        )?;
         return Ok(());
     }
-    let dir = target()?;
+    let mut dir = target()?;
     if mode == "--uninstall" {
         let temp = std::env::temp_dir().join(format!("ClothesRackRust-{}", std::process::id()));
         fs::create_dir(&temp)?;
@@ -284,18 +476,69 @@ fn run(mode: &str) -> io::Result<()> {
         message("卸载完成，个人数据已保留。", MB_OK);
         return Ok(());
     }
-    if !message(
-        &format!(
+    let silent = mode == "--silent";
+    if silent {
+        let args: Vec<_> = std::env::args_os().collect();
+        if let Some(path) = args.iter().position(|x| x == "--dir").and_then(|i| args.get(i + 1)) {
+            let chosen = PathBuf::from(path);
+            if !chosen.is_absolute() || chosen.parent().is_none() {
+                return Err(fail("请指定完整的安装目录"));
+            }
+            if ours(&dir) && dir != chosen {
+                return Err(fail("升级时请使用原 Rust 安装位置"));
+            }
+            dir = chosen;
+        }
+    } else if !ours(&dir) {
+        let pick = unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(&format!("安装到默认目录？\n\n{}\n\n选择“否”可自定义安装位置。", dir.display())).as_ptr(),
+                wide(PRODUCT).as_ptr(),
+                MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST,
+            )
+        };
+        if pick == IDCANCEL {
+            return Ok(());
+        }
+        if pick == IDNO {
+            unsafe {
+                let info = BROWSEINFOW {
+                    lpszTitle: w!("选择安装位置，程序将新建 ClothesRack-Rust 子目录"),
+                    ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS,
+                    ..std::mem::zeroed()
+                };
+                let pidl = SHBrowseForFolderW(&info);
+                if pidl.is_null() {
+                    return Ok(());
+                }
+                let mut buf = [0u16; 260];
+                let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+                CoTaskMemFree(pidl.cast());
+                if ok == 0 {
+                    return Err(fail("目录无效"));
+                }
+                dir = PathBuf::from(String::from_utf16_lossy(
+                    &buf[..buf.iter().position(|&x| x == 0).unwrap_or(buf.len())],
+                ))
+                .join("ClothesRack-Rust");
+            }
+        }
+    }
+    if !silent
+        && !message(
+            &format!(
             "安装晾衣架 Rust 预览版 {}？\n\n{}\n\n与 1.x 独立安装，不自动迁移资料。已有 Rust 预览版会先尝试正常退出。",
             env!("CARGO_PKG_VERSION"),
             dir.display()
         ),
-        MB_YESNO | MB_ICONINFORMATION,
-    ) {
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    {
         return Ok(());
     }
     install(&dir, true)?;
-    if message("已安装。现在启动晾衣架 Rust 预览版吗？", MB_YESNO | MB_ICONINFORMATION) {
+    if !silent && message("已安装。现在启动晾衣架 Rust 预览版吗？", MB_YESNO | MB_ICONINFORMATION) {
         Command::new(dir.join("ClothesRack.exe")).spawn()?;
     }
     Ok(())
@@ -310,7 +553,7 @@ fn main() {
         CoUninitialize();
     }
     if let Err(e) = result {
-        if mode == "--verify" {
+        if mode == "--verify" || mode == "--silent" {
             let _ = fs::write("setup-error.txt", e.to_string());
         } else {
             message(&e.to_string(), MB_OK | MB_ICONERROR);

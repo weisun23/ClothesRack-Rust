@@ -50,7 +50,7 @@ pub fn cursor() -> (i32, i32) {
     }
 }
 /// 截图覆盖层出现前记录本屏可见窗口，按前后层级取第一个命中项，忽略自身窗口和系统桌面。
-pub fn candidates(screen: Area) -> Vec<Area> {
+pub fn candidates(screen: Area) -> Vec<(HWND, Area)> {
     unsafe {
         let mut out = vec![];
         let mut h = GetTopWindow(null_mut());
@@ -72,12 +72,74 @@ pub fn candidates(screen: Area) -> Vec<Area> {
                 let w = (r.x + r.w - screen.x).min(screen.w) - x;
                 let height = (r.y + r.h - screen.y).min(screen.h) - y;
                 if w >= 32 && height >= 20 {
-                    out.push(rect(x, y, w, height));
+                    out.push((h, rect(x, y, w, height)));
                 }
             }
             h = GetWindow(h, GW_HWNDNEXT);
         }
         out
+    }
+}
+/// 用保存的父窗口句柄逐层命中，限制深度且不穿越遮挡的顶层窗口。
+pub fn child_bounds(mut h: HWND, screen: Area, p: (i32, i32), mut parent: Area) -> Area {
+    unsafe {
+        for _ in 0..16 {
+            let mut pt = POINT { x: screen.x + p.0, y: screen.y + p.1 };
+            if h.is_null() || ScreenToClient(h, &mut pt) == 0 {
+                break;
+            }
+            let child = ChildWindowFromPointEx(h, pt, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT | CWP_SKIPDISABLED);
+            if child.is_null() || child == h {
+                break;
+            }
+            let r = pos(child).shifted(-screen.x, -screen.y);
+            let x = r.x.max(parent.x);
+            let y = r.y.max(parent.y);
+            let next = rect(x, y, (r.x + r.w).min(parent.x + parent.w) - x, (r.y + r.h).min(parent.y + parent.h) - y);
+            if next.w < 4 || next.h < 4 || !next.hit(p.0, p.1) {
+                break;
+            }
+            h = child;
+            parent = next;
+        }
+    }
+    parent
+}
+pub fn device(x: i32, y: i32) -> String {
+    unsafe {
+        let mut info: MONITORINFOEXW = zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(m, &mut info.monitorInfo) == 0 {
+            return String::new();
+        }
+        utf(&info.szDevice)
+    }
+}
+pub fn displays() -> Vec<(String, Area)> {
+    unsafe extern "system" fn add(_m: HMONITOR, _dc: HDC, r: *mut RECT, p: LPARAM) -> i32 {
+        let v = &mut *(p as *mut Vec<(String, Area)>);
+        let b = *r;
+        v.push((device(b.left, b.top), rect(b.left, b.top, b.right - b.left, b.bottom - b.top)));
+        1
+    }
+    let mut list = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(null_mut(), null(), Some(add), &mut list as *mut _ as isize);
+    }
+    list
+}
+pub fn quick_save(image: &Canvas) -> io::Result<PathBuf> {
+    let dir = known(&FOLDERID_Pictures).ok_or_else(|| io::Error::other("找不到图片目录"))?.join("晾衣架");
+    std::fs::create_dir_all(&dir)?;
+    let mut id = crate::model::now();
+    loop {
+        let path = dir.join(format!("截图_{id}.png"));
+        if !path.exists() {
+            image.save(&path)?;
+            return Ok(path);
+        }
+        id += 1;
     }
 }
 pub fn screen(x: i32, y: i32, work: bool) -> (Area, f32) {
@@ -569,8 +631,7 @@ pub fn copy_image(owner: HWND, image: &Canvas, path: Option<&str>) -> bool {
         if bmp.is_null() {
             return false;
         }
-        let png =
-            path.and_then(|s| if s.to_ascii_lowercase().ends_with(".png") { std::fs::read(s).ok() } else { None });
+        let png = image.png().ok();
         let Some(_lock) = clipboard(owner) else {
             DeleteObject(bmp);
             return false;
@@ -594,34 +655,185 @@ pub fn copy_image(owner: HWND, image: &Canvas, path: Option<&str>) -> bool {
         true
     }
 }
+/// 仅在持有剪贴板或有效 STGMEDIUM 的期间复制字节，解码前释放系统锁。
+pub unsafe fn block_data(h: HGLOBAL, limit: usize) -> Option<Vec<u8>> {
+    let len = GlobalSize(h);
+    if h.is_null() || len == 0 || len > limit {
+        return None;
+    }
+    let ptr = GlobalLock(h);
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec();
+    GlobalUnlock(h);
+    Some(bytes)
+}
+pub fn unicode(bytes: &[u8]) -> String {
+    let chars: Vec<_> =
+        bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0).collect();
+    String::from_utf16_lossy(&chars)
+}
+pub fn files(h: HDROP) -> Vec<String> {
+    unsafe {
+        if h.is_null() {
+            return vec![];
+        }
+        let mut names = vec![];
+        for i in 0..DragQueryFileW(h, u32::MAX, null_mut(), 0).min(50) {
+            let n = DragQueryFileW(h, i, null_mut(), 0);
+            if n == 0 || n > 32767 {
+                continue;
+            }
+            let mut buf = vec![0u16; n as usize + 1];
+            if DragQueryFileW(h, i, buf.as_mut_ptr(), n + 1) > 0 {
+                names.push(utf(&buf))
+            }
+        }
+        names
+    }
+}
+/// 只抽取 CF_HTML 的正文，不创建浏览器、不加载网络内容。
+fn html_body(bytes: &[u8]) -> String {
+    let html = String::from_utf8_lossy(bytes);
+    let text = html
+        .split_once("<!--StartFragment-->")
+        .map(|(_, v)| v)
+        .or_else(|| html.split_once('<').map(|(_, v)| &html[html.len() - v.len() - 1..]))
+        .unwrap_or(&html);
+    let text = text.split("<!--EndFragment-->").next().unwrap_or_default();
+    let mut out = String::new();
+    let mut skip = false;
+    for segment in text.split('<') {
+        if let Some((tag, rest)) = segment.split_once('>') {
+            let tag = tag.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            match tag.as_str() {
+                "style" | "script" | "head" => skip = true,
+                "/style" | "/script" | "/head" => skip = false,
+                "br" | "br/" | "/p" | "/div" | "/li" if !skip && !out.ends_with('\n') => out.push('\n'),
+                _ => {}
+            }
+            if !skip {
+                out.push_str(rest)
+            }
+        } else if !skip {
+            out.push_str(segment)
+        }
+    }
+    out.trim_matches(['\0', '\r', '\n'])
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+fn clipboard_app() -> String {
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetClipboardOwner(), &mut pid);
+        if pid == 0 {
+            return String::new();
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(process);
+        if ok == 0 {
+            return String::new();
+        }
+        Path::new(&String::from_utf16_lossy(&buf[..size as usize]))
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    }
+}
 pub fn read_clip(auto: bool, pictures: bool, text: bool) -> Option<Clip> {
     unsafe {
-        let _lock = clipboard(null_mut())?;
+        let lock = clipboard(null_mut())?;
         let has = |n| IsClipboardFormatAvailable(n) != 0;
-        if auto
-            && (has(own())
-                || has(CF_HDROP as u32)
-                || has(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))))
-        {
+        if auto && (has(own()) || has(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")))) {
             return None;
         }
-        let png = RegisterClipboardFormatW(w!("PNG"));
-        if has(png) || has(CF_BITMAP as u32) {
+        let html = RegisterClipboardFormatW(w!("HTML Format"));
+        let formats = ["PNG", "image/png", "image/jpeg", "image/jpg", "image/gif", "image/tiff", "image/bmp", "JFIF"]
+            .map(|k| RegisterClipboardFormatW(wide(k).as_ptr()));
+        let has_image =
+            has(CF_BITMAP as u32) || has(CF_DIB as u32) || has(CF_DIBV5 as u32) || formats.iter().any(|&n| has(n));
+        if has(CF_HDROP as u32) {
+            let files = files(GetClipboardData(CF_HDROP as u32));
+            if auto {
+                if !pictures
+                    || files.len() != 1
+                    || !has_image
+                    || has(html)
+                    || has(CF_UNICODETEXT as u32)
+                    || !crate::model::is_image(&files[0])
+                {
+                    return None;
+                }
+                let owner = clipboard_app();
+                if !matches!(owner.as_str(), "qq" | "tim")
+                    && !(matches!(owner.as_str(), "weixin" | "wechat") && has(formats[1]) && has(CF_DIB as u32))
+                {
+                    return None;
+                }
+            }
+            drop(lock);
+            if files.len() == 1 && pictures && crate::model::is_image(&files[0]) {
+                if let Ok(img) = Canvas::load(&files[0], 32768) {
+                    return Some(Clip::Image(img));
+                }
+            }
+            return (!auto && text && !files.is_empty()).then(|| Clip::Text(files.join("\n")));
+        }
+        if has_image {
             if !pictures {
                 return None;
             }
-            if has(png) {
-                let h = GetClipboardData(png);
-                let len = GlobalSize(h);
-                if len > 0 && len <= 64 * 1024 * 1024 {
-                    let p = GlobalLock(h);
-                    if !p.is_null() {
-                        let v = std::slice::from_raw_parts(p.cast(), len).to_vec();
-                        GlobalUnlock(h);
-                        drop(_lock);
-                        return Canvas::memory(&v, 32768).ok().map(Clip::Image);
+            if auto
+                && (has(RegisterClipboardFormatW(w!("Rich Text Format"))) || has(CF_UNICODETEXT as u32) && !has(html))
+            {
+                return None;
+            }
+            if auto && has(html) {
+                let raw = block_data(GetClipboardData(html), 1024 * 1024)?;
+                if !html_body(&raw).trim().is_empty()
+                    || String::from_utf8_lossy(&raw).to_ascii_lowercase().matches("<img").count() != 1
+                {
+                    return None;
+                }
+            }
+            let mut payloads = vec![];
+            let mut total = 0;
+            for format in formats {
+                if has(format) {
+                    if let Some(bytes) = block_data(GetClipboardData(format), 64 * 1024 * 1024 - total) {
+                        total += bytes.len();
+                        payloads.push(bytes);
                     }
                 }
+            }
+            if !payloads.is_empty() {
+                let seq = GetClipboardSequenceNumber();
+                drop(lock);
+                for data in payloads {
+                    if let Ok(img) = Canvas::memory(&data, 32768) {
+                        return Some(Clip::Image(img));
+                    }
+                }
+                let _retry = clipboard(null_mut())?;
+                if GetClipboardSequenceNumber() != seq {
+                    return None;
+                }
+                let bmp = GetClipboardData(CF_BITMAP as u32);
+                return if bmp.is_null() { None } else { Canvas::from_bitmap(bmp).ok().map(Clip::Image) };
             }
             let bmp = GetClipboardData(CF_BITMAP as u32);
             if !bmp.is_null() {
@@ -630,21 +842,28 @@ pub fn read_clip(auto: bool, pictures: bool, text: bool) -> Option<Clip> {
             return None;
         }
         if text && has(CF_UNICODETEXT as u32) {
-            let h = GetClipboardData(CF_UNICODETEXT as u32);
-            let len = GlobalSize(h) / 2;
-            if len == 0 || len > 2_000_001 {
-                return None;
+            let s = unicode(&block_data(GetClipboardData(CF_UNICODETEXT as u32), 4_000_002)?);
+            if !s.trim().is_empty() {
+                return Some(Clip::Text(s));
             }
-            let p = GlobalLock(h);
-            if p.is_null() {
-                return None;
-            }
-            let s = utf(std::slice::from_raw_parts(p.cast(), len));
-            GlobalUnlock(h);
+        }
+        if text && !auto && has(html) {
+            let s = html_body(&block_data(GetClipboardData(html), 4_000_000)?);
             if !s.trim().is_empty() {
                 return Some(Clip::Text(s));
             }
         }
         None
+    }
+}
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    #[test]
+    fn fragments() {
+        let html =
+            "Version:1.0\n<!--StartFragment--><p>示例 &amp; 测试<br>二</p><script>不可见</script><!--EndFragment-->";
+        assert_eq!(html_body(html.as_bytes()), "示例 & 测试\n二");
+        assert_eq!(unicode(&[65, 0, 0, 0, 66, 0]), "A");
     }
 }

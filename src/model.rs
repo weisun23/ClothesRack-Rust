@@ -90,11 +90,46 @@ pub struct Scene {
     pub locked: Vec<Item>,
     #[serde(default)]
     pub id: u64,
+    #[serde(default = "default_groups")]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub active_group: Option<usize>,
+    #[serde(default)]
+    pub basket_target: Option<usize>,
+}
+fn default_groups() -> Vec<String> {
+    vec!["默认组".into(), "贴图组 2".into(), "贴图组 3".into()]
 }
 impl Scene {
+    /// 组名与当前场景绑定，旧版预览的三个编号沿用原位置。
+    pub fn group_name(&mut self, index: usize, name: &str) -> bool {
+        let name = name.trim();
+        if index > self.groups.len()
+            || index >= 8
+            || name.is_empty()
+            || name.chars().count() > 16
+            || name.chars().any(char::is_control)
+            || self.groups.iter().enumerate().any(|(i, n)| i != index && n.eq_ignore_ascii_case(name))
+        {
+            return false;
+        }
+        if index == self.groups.len() {
+            self.groups.push(name.into())
+        } else {
+            self.groups[index] = name.into()
+        }
+        true
+    }
     pub fn new(name: String) -> Self {
         Self {
-            name, rods: vec![Rod { name: "默认绳子".into(), items: vec![] }], default: 0, locked: vec![], id: now()
+            name,
+            rods: vec![Rod { name: "默认绳子".into(), items: vec![] }],
+            default: 0,
+            locked: vec![],
+            id: now(),
+            groups: vec!["默认组".into()],
+            active_group: None,
+            basket_target: None,
         }
     }
     pub fn locate(&self, item: &Item) -> Option<(usize, usize)> {
@@ -130,6 +165,21 @@ pub struct State {
     pub images: Vec<String>,
     pub texts: Vec<Note>,
     pub owned: HashSet<String>,
+    /// 图片来源和可删除权限分别存储，备份导入只恢复来源。
+    pub screenshots: HashSet<String>,
+    pub preferred_display: String,
+    pub disabled_displays: HashSet<String>,
+    pub edge_slide: bool,
+    pub edge_band: i32,
+    pub last_regions: HashMap<String, [i32; 4]>,
+    pub positions: HashMap<String, [i32; 2]>,
+    pub basket_filter: usize,
+    pub basket_days: usize,
+    pub basket_pending: bool,
+    pub basket_page: usize,
+    pub long_press: bool,
+    pub update_notice: bool,
+    pub notified_version: String,
     pub collect_image: bool,
     pub collect_text: bool,
     pub auto_hang: bool,
@@ -168,6 +218,20 @@ impl Default for State {
             images: vec![],
             texts: vec![],
             owned: HashSet::new(),
+            screenshots: HashSet::new(),
+            preferred_display: String::new(),
+            disabled_displays: HashSet::new(),
+            edge_slide: true,
+            edge_band: 4,
+            last_regions: HashMap::new(),
+            positions: HashMap::new(),
+            basket_filter: 0,
+            basket_days: 0,
+            basket_pending: false,
+            basket_page: 0,
+            long_press: true,
+            update_notice: true,
+            notified_version: String::new(),
             collect_image: false,
             collect_text: false,
             auto_hang: true,
@@ -208,6 +272,17 @@ impl State {
     pub fn focused(&self) -> bool {
         self.focus_until > now()
     }
+    /// 显示专注状态，有限时长向上取整，避免到期前显示 0 分钟。
+    pub fn focus_label(&self) -> String {
+        let remaining = self.focus_until.saturating_sub(now());
+        if remaining == 0 {
+            "专注模式".into()
+        } else if self.focus_until == u64::MAX {
+            "持续专注".into()
+        } else {
+            format!("专注剩余 {} 分钟", remaining.div_ceil(60000))
+        }
+    }
     pub fn add_text(&mut self, s: String) -> Option<String> {
         if s.trim().is_empty() || s.len() > 4_000_000 {
             return None;
@@ -228,6 +303,7 @@ impl State {
             self.images.insert(0, s.clone())
         }
         if owned {
+            self.screenshots.insert(s.clone());
             self.owned.insert(s.clone());
         }
         let row = self.rack().default;
@@ -255,6 +331,7 @@ impl State {
             Item::Image(s) => {
                 self.images.retain(|i| i != s);
                 self.owned.remove(s);
+                self.screenshots.remove(s);
             }
             Item::Note(id) => self.texts.retain(|t| &t.id != id),
             _ => {}
@@ -280,6 +357,40 @@ impl State {
                 .and_then(|q| q.parent().map(Path::to_owned))
                 .is_some_and(|parent| root.canonicalize().is_ok_and(|r| parent == r.join("Captures")))
     }
+    pub fn allow_edge(&self, id: &str, connected: bool, drag: bool) -> bool {
+        (drag || self.trigger && !self.focused())
+            && !self.disabled_displays.contains(id)
+            && (!connected || self.preferred_display.is_empty() || self.preferred_display == id)
+    }
+    pub fn relink(&mut self, old: &Item, new: Item) -> bool {
+        if !matches!((old, &new), (Item::Image(_), Item::Image(_)) | (Item::File(_), Item::File(_)))
+            || old == &new
+            || self.images.iter().any(|p| p == new.path())
+            || self.scenes.iter().any(|scene| scene.locate(&new).is_some())
+        {
+            return false;
+        }
+        let mut changed = false;
+        for scene in &mut self.scenes {
+            for it in scene.rods.iter_mut().flat_map(|r| r.items.iter_mut()).chain(scene.locked.iter_mut()) {
+                if it == old {
+                    *it = new.clone();
+                    changed = true;
+                }
+            }
+        }
+        if let Item::Image(p) = old {
+            for item in &mut self.images {
+                if item == p {
+                    *item = new.path().into();
+                    changed = true
+                }
+            }
+            self.owned.remove(p);
+            self.screenshots.remove(p);
+        }
+        changed
+    }
     fn validate(&mut self) -> io::Result<()> {
         if self.version != 2
             || self.scene >= self.scenes.len()
@@ -288,7 +399,35 @@ impl State {
         {
             return Err(io::Error::other("版本、场景或材质编号无效"));
         }
-        for scene in &self.scenes {
+        self.basket_filter = self.basket_filter.min(2);
+        self.basket_days = self.basket_days.min(3);
+        self.basket_page = self.basket_page.min(self.images.len());
+        self.screenshots.extend(self.owned.iter().cloned());
+        let mut ids = HashSet::new();
+        for scene in &mut self.scenes {
+            if !ids.insert(scene.id) {
+                return Err(io::Error::other("场景编号重复"));
+            }
+            if scene.groups.is_empty()
+                || scene.groups.len() > 8
+                || scene
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .any(|(i, g)| scene.groups[..i].iter().any(|v| v.eq_ignore_ascii_case(g)))
+                || scene
+                    .groups
+                    .iter()
+                    .any(|g| g.trim().is_empty() || g.chars().count() > 16 || g.chars().any(char::is_control))
+            {
+                return Err(io::Error::other("贴图组配置无效"));
+            }
+            if scene.active_group.is_some_and(|n| n >= scene.groups.len()) {
+                scene.active_group = Some(0)
+            }
+            if scene.basket_target.is_some_and(|n| n >= scene.rods.len()) {
+                scene.basket_target = None
+            }
             if scene.rods.len() > MAX_ROPES || scene.default >= scene.rods.len() {
                 return Err(io::Error::other("无效的杆布局"));
             }
@@ -312,6 +451,7 @@ impl State {
         self.zoom = self.zoom.clamp(0, 50);
         self.preview = self.preview.clamp(30, 95);
         self.slide = self.slide.clamp(0, 100);
+        self.edge_band = self.edge_band.clamp(1, 16);
         Ok(())
     }
     pub fn read(path: &Path, import: bool) -> io::Result<Self> {
@@ -329,9 +469,10 @@ impl State {
             serde_json::from_value(json)?
         };
         if import {
-            state.owned.clear();
+            state.screenshots.extend(state.owned.drain());
+            let base = now();
             for (i, scene) in state.scenes.iter_mut().enumerate() {
-                scene.id = now() + i as u64
+                scene.id = base + i as u64
             }
         }
         state.validate()?;
@@ -369,13 +510,48 @@ impl State {
         flag!(double_open, "DoubleClickOpen");
         flag!(copy_imports, "CopyImportedImages");
         flag!(drag_out, "DragOutImage");
+        flag!(long_press, "LongPressEdit");
+        flag!(update_notice, "BalloonNotify");
+        flag!(edge_slide, "EdgeSlideTrigger");
+        flag!(basket_pending, "BasketPendingOnly");
+        s.preferred_display = string(&v["PreferredDisplay"]);
+        s.disabled_displays =
+            array(&v["DisabledDisplays"]).iter().filter_map(|i| i.as_str().map(String::from)).collect();
+        s.basket_days = v["BasketTimeFilter"].as_u64().unwrap_or(0) as usize;
+        s.basket_filter = v["BasketSourceFilter"].as_u64().unwrap_or(0) as usize;
+        s.basket_page = v["BasketPageIndex"].as_u64().unwrap_or(0) as usize;
+        if let Some(map) = v["ScreenshotSources"].as_object() {
+            for (path, value) in map {
+                if value == true {
+                    s.screenshots.insert(path.clone());
+                }
+            }
+        }
+        if let Some(map) = v["WindowPlacements"].as_object() {
+            for (key, value) in map {
+                if let (Some(x), Some(y)) = (value["Left"].as_f64(), value["Top"].as_f64()) {
+                    s.positions.insert(key.to_ascii_lowercase(), [x as i32, y as i32]);
+                }
+            }
+        }
         let num = |key: &str, d: f64| v[key].as_f64().unwrap_or(d);
         s.min = num("ThumbnailMinWidth", 64.) as i32;
         s.max = num("ThumbnailMaxWidth", 142.) as i32;
         s.slide = num("SlideDistancePercent", 3.) as i32;
-        if v["EdgeSlideTrigger"] == false {
-            s.slide = 0
+        s.edge_band = num("EdgeBand", 4.) as i32;
+        if v["FocusMode"] == true {
+            s.focus_until = if v["FocusUntilUtc"].is_null() {
+                u64::MAX
+            } else {
+                string(&v["FocusUntilUtc"])
+                    .trim_start_matches("/Date(")
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0)
+            };
         }
+
         s.zoom = ((num("ImageHoverScale", 1.1) - 1.) * 100.).round() as i32;
         s.preview = num("HoverPreviewScreenPercent", 80.) as i32;
         s.theme = MATERIALS.iter().position(|(id, _)| Some(*id) == v["Theme"].as_str()).unwrap_or(0);
@@ -407,10 +583,18 @@ impl State {
                 w
             };
             let mut scene = Scene::new(w["Name"].as_str().unwrap_or("默认场景").into());
+            while s.scenes.iter().any(|s| s.id == scene.id) {
+                scene.id += 1
+            }
             let notes: HashMap<String, String> = serde_json::from_value(data["NoteMounts"].clone()).unwrap_or_default();
             let links: HashMap<String, String> = serde_json::from_value(data["LinkMounts"].clone()).unwrap_or_default();
             scene.rods.clear();
             for (i, r) in array(&data["Ropes"]).iter().enumerate() {
+                if let Some(key) = w["Id"].as_str() {
+                    if r["Id"] == v["BasketTargetRopes"][key] {
+                        scene.basket_target = Some(i)
+                    }
+                }
                 if r["Id"] == data["DefaultRope"] {
                     scene.default = i
                 }
@@ -487,14 +671,54 @@ mod tests {
     #[test]
     fn legacy() {
         let v = serde_json::json!({"Ropes":[{"Id":"r","Name":"素材","Images":["n","w","D:\\a.png"]}],"Theme":"steel",
-            "DefaultRope":"r","Texts":[{"Id":"id","Content":"示例","CreatedUtc":"/Date(123456)/"}],
+            "FocusMode":true,"FocusUntilUtc":null,"EdgeBand":8,"DefaultRope":"r","Texts":[{"Id":"id","Content":"示例","CreatedUtc":"/Date(123456)/"}],
             "NoteMounts":{"n":"id"},"LinkMounts":{"w":"https://example.org"},"ShowTextCopyFeedback":true,"Collection":["D:\\a.png"]});
         let s = State::legacy(&v).unwrap();
         assert_eq!(s.theme, 6);
+        assert_eq!(s.edge_band, 8);
+        assert_eq!(s.focus_label(), "持续专注");
         assert!(s.text_feedback);
         assert_eq!(s.rack().rods[0].items[0].name(&s), "示例");
         assert_eq!(s.texts[0].created, 123456);
         assert!(s.owned.is_empty());
+    }
+    #[test]
+    fn display_and_group_limits() {
+        let mut s = State { preferred_display: "B".into(), ..Default::default() };
+        assert!(s.allow_edge("B", true, false));
+        assert!(!s.allow_edge("A", true, false));
+        assert!(s.allow_edge("A", false, false));
+        s.trigger = false;
+        assert!(s.allow_edge("A", false, true));
+        s.disabled_displays.insert("A".into());
+        assert!(!s.allow_edge("A", false, true));
+        let scene = s.rack_mut();
+        assert!(scene.group_name(0, "设计"));
+        assert!(!scene.group_name(1, " 设计 "));
+        for n in 1..8 {
+            assert!(scene.group_name(n, &format!("示例{n}")))
+        }
+        assert!(!scene.group_name(8, "超限"));
+        assert!(!scene.group_name(7, "\n"));
+        scene.active_group = Some(12);
+        scene.basket_target = Some(12);
+        s.validate().unwrap();
+        assert_eq!(s.rack().active_group, Some(0));
+        assert_eq!(s.rack().basket_target, None);
+        s.scenes.push(s.rack().clone());
+        assert!(s.validate().is_err())
+    }
+    #[test]
+    fn old_group_defaults_and_sources() {
+        let mut v = serde_json::to_value(State::default()).unwrap();
+        v["scenes"][0].as_object_mut().unwrap().remove("groups");
+        v.as_object_mut().unwrap().remove("screenshots");
+        v["owned"] = serde_json::json!([r"D:\test.png"]);
+        let mut s: State = serde_json::from_value(v).unwrap();
+        s.validate().unwrap();
+        assert!(s.screenshots.contains(r"D:\test.png"));
+        assert_eq!(s.rack().groups.len(), 3);
+        assert_eq!(Scene::new("新建".into()).groups.len(), 1)
     }
     #[test]
     fn reorder() {

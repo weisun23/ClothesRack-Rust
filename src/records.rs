@@ -15,6 +15,27 @@ pub fn root() -> io::Result<PathBuf> {
     fs::create_dir_all(path.join("Captures"))?;
     Ok(path)
 }
+/// 只统计本应用管理的文件，跳过符号链接与目录联接，不遍历挂载的外部目标。
+pub fn usage(root: &Path) -> io::Result<u64> {
+    use std::os::windows::fs::MetadataExt;
+    let mut total = 0;
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let m = entry.metadata()?;
+            if m.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+            if m.is_dir() {
+                dirs.push(entry.path())
+            } else {
+                total += m.len()
+            }
+        }
+    }
+    Ok(total)
+}
 pub fn log(root: &Path, event: &str) {
     let p = root.join("runtime.log");
     if fs::metadata(&p).is_ok_and(|m| m.len() > 1024 * 1024) {
@@ -50,7 +71,9 @@ pub fn load(root: &Path) -> io::Result<State> {
         Err(e) => {
             let s = State::read(&root.join("state.backup"), false)
                 .map_err(|_| io::Error::other(format!("读取配置失败，原文件已保留。{e}")))?;
-            fs::rename(path, root.join(format!("state-{}.damaged", now())))?;
+            fs::rename(&path, root.join(format!("state-{}.damaged", now())))?;
+            // 在返回前落盘，避免恢复后未做修改直接退出，下一次启动得到空白配置。
+            s.save(&path)?;
             log(root, "配置损坏，已恢复最近一次成功备份");
             Ok(s)
         }
@@ -68,6 +91,8 @@ pub fn save(root: &Path, s: &State) -> io::Result<()> {
 pub struct Watch {
     dir: PathBuf,
     stamp: Option<SystemTime>,
+    pub offline: bool,
+    waiting_since: Option<SystemTime>,
     known: HashMap<PathBuf, SystemTime>,
     pending: HashMap<PathBuf, u8>,
 }
@@ -77,14 +102,24 @@ impl Watch {
         if !enabled {
             self.stamp = None;
             self.pending.clear();
+            self.waiting_since = None;
+            self.offline = false;
             return out;
         }
+        // 首次启动时目录未创建是正常情况。中断时保留上次快照，重连后按文件时间补收。
         let Ok(stamp) = fs::metadata(folder).and_then(|m| m.modified()) else {
-            self.stamp = None;
+            if self.stamp.is_some() {
+                self.offline = true
+            }
+            self.waiting_since.get_or_insert_with(SystemTime::now);
             return out;
         };
-        if self.stamp != Some(stamp) || self.dir != folder {
-            let Ok(files) = fs::read_dir(folder) else { return out };
+        if self.offline || self.stamp != Some(stamp) || self.dir != folder {
+            let Ok(files) = fs::read_dir(folder) else {
+                self.offline = self.stamp.is_some();
+                self.waiting_since.get_or_insert_with(SystemTime::now);
+                return out;
+            };
             let mut map = HashMap::new();
             for f in files.flatten() {
                 let p = f.path();
@@ -92,11 +127,15 @@ impl Watch {
                     continue;
                 }
                 let Ok(time) = f.metadata().and_then(|m| m.modified()) else { continue };
-                if self.stamp.is_some() && self.dir == folder && self.known.get(&p) != Some(&time) {
+                if (self.stamp.is_some() && self.dir == folder && self.known.get(&p) != Some(&time))
+                    || (self.stamp.is_none() && self.waiting_since.is_some_and(|start| time >= start))
+                {
                     self.pending.insert(p.clone(), 0);
                 }
                 map.insert(p, time);
             }
+            self.offline = false;
+            self.waiting_since = None;
             self.dir = folder.into();
             self.stamp = Some(stamp);
             self.known = map;
@@ -142,6 +181,32 @@ mod tests {
         }
     }
     #[test]
+    fn watcher_recovers_silently() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("ClothesRack-Watch-{}-{}", std::process::id(), now()));
+        let dir = root.join("Screenshots");
+        let mut w = Watch::default();
+        assert!(w.poll(&dir, true).is_empty() && !w.offline);
+        fs::create_dir_all(&dir).unwrap();
+        let img = Canvas::new(16, 16).unwrap();
+        let first = dir.join("第一张.png");
+        img.save(&first).unwrap();
+        assert_eq!(w.poll(&dir, true), vec![first.clone()]);
+        assert!(w.poll(&dir, true).is_empty());
+        // 同一临时根目录模拟挂载点消失，恢复前写入一张新的截图。
+        let offline = root.join("Offline");
+        fs::rename(&dir, &offline).unwrap();
+        assert!(w.poll(&dir, true).is_empty() && w.offline);
+        img.save(&offline.join("补收.png")).unwrap();
+        fs::rename(&offline, &dir).unwrap();
+        assert_eq!(w.poll(&dir, true), vec![dir.join("补收.png")]);
+        assert!(!w.offline);
+        assert!(w.poll(&dir, false).is_empty());
+        img.save(&dir.join("专注期间.png")).unwrap();
+        assert!(w.poll(&dir, true).is_empty());
+        assert!(usage(&root).unwrap() > 0)
+    }
+    #[test]
     fn save_and_recover() {
         let root = std::env::temp_dir().join(format!("ClothesRack-Rust-save-{}-{}", std::process::id(), now()));
         fs::create_dir(&root).unwrap();
@@ -155,5 +220,8 @@ mod tests {
         assert!(imported.text_feedback);
         fs::write(root.join("state.json"), b"{").unwrap();
         assert!(!load(&root).unwrap().text_feedback);
+        let restored = load(&root).unwrap();
+        assert_eq!(restored.texts.len(), 1);
+        assert_eq!(restored.texts[0].content, "保留正文");
     }
 }

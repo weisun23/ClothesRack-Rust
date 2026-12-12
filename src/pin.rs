@@ -21,6 +21,15 @@ pub struct Pin {
     pub group: usize,
     pub scene: u64,
     pub snapshot: Option<u64>,
+    pub smooth: bool,
+    pub sample: Option<u32>,
+    image_bounds: Area,
+    viewport: Area,
+    pan: (i32, i32),
+    panning: Option<(i32, i32, i32, i32)>,
+    pub reader: bool,
+    percent: i32,
+    resize: Option<(i32, i32, f32, i32, i32)>,
     pub gif: Option<Gif>,
 }
 impl Drop for Pin {
@@ -51,11 +60,34 @@ impl Pin {
             group,
             scene: 0,
             snapshot: None,
+            smooth: true,
+            sample: None,
+            image_bounds: Area::default(),
+            resize: None,
+            viewport: Area::default(),
+            pan: (0, 0),
+            panning: None,
+            reader: preview,
+            percent,
             gif: None,
         };
         pin.draw(true)?;
-        show(hwnd, false);
+        if preview {
+            show(hwnd, false)
+        }
         Ok(pin)
+    }
+    /// 恢复到当前显示器可用区域，清除上次平移，保留读图模式。
+    pub fn fit(&mut self) -> io::Result<()> {
+        let a = pos(self.hwnd);
+        let (work, k) = screen(a.x + a.w / 2, a.y + a.h / 2, true);
+        let frac = if self.reader { self.percent as f32 / 100. } else { 0.90 };
+        self.scale = ((work.w - 20) as f32 * frac / self.img.w as f32)
+            .min((work.h as f32 - 60. * k) * frac / self.img.h as f32)
+            .min(1.);
+        self.pan = (0, 0);
+        self.mini = false;
+        self.draw(false)
     }
     pub fn draw(&mut self, center: bool) -> io::Result<()> {
         let old = pos(self.hwnd);
@@ -64,22 +96,47 @@ impl Pin {
         let iw = (self.img.w as f32 * z).round().max(1.) as i32;
         let ih = (self.img.h as f32 * z).round().max(1.) as i32;
         let bar = if self.mini { 0 } else { (43. * dpi) as i32 };
-        let w = (iw + 20).max(if self.mini { 64 } else { (335. * dpi) as i32 });
-        let h = ih + 20 + bar;
+        let max = if self.reader { self.percent as f32 / 100. } else { 1. };
+        let vw = iw.min(((work.w as f32 * max) as i32 - 20).max(1));
+        let vh = ih.min(((work.h as f32 * max) as i32 - 20 - bar).max(1));
+        let w = (vw + 20).max(if self.mini { 64 } else { (335. * dpi) as i32 });
+        let h = vh + 20 + bar;
         let mut c = Canvas::new(w, h)?;
         c.clear(0);
         c.card(rect(7, 7, w - 14, h - 14));
-        c.blit(&self.img, rect((w - iw) / 2, 10, iw, ih));
+        self.viewport = rect((w - vw) / 2, 10, vw, vh);
+        let dx = (iw - vw) / 2;
+        let dy = (ih - vh) / 2;
+        self.pan = (self.pan.0.clamp(-dx, iw - vw - dx), self.pan.1.clamp(-dy, ih - vh - dy));
+        self.image_bounds = rect(self.viewport.x - dx - self.pan.0, self.viewport.y - dy - self.pan.1, iw, ih);
+        c.smoothing(self.smooth);
+        c.clipped(&self.img, self.image_bounds, self.viewport);
         self.hits.clear();
         if !self.mini {
             c.scale(dpi);
             let width = (w as f32 / dpi) as i32;
             let y = ((h - bar) as f32 / dpi) as i32 - 4;
             let mut b = |a, r, t, sel| button(&mut c, &mut self.hits, a, r, t, sel, Act::None);
-            b(Act::Lock, rect(12, y, 68, 31), if self.preview { "固定" } else { "缩略" }, self.preview);
+            b(
+                if !self.preview && self.reader { Act::Tool(2) } else { Act::Lock },
+                rect(12, y, 68, 31),
+                if self.preview {
+                    "固定"
+                } else if self.reader {
+                    "适应"
+                } else {
+                    "缩略"
+                },
+                self.preview,
+            );
             b(Act::Copy, rect(86, y, 52, 31), "复制", false);
             b(Act::Edit, rect(144, y, 52, 31), "标注", false);
-            b(Act::Save, rect(202, y, 52, 31), "另存", false);
+            b(
+                if self.reader { Act::PinMenu } else { Act::Save },
+                rect(202, y, 52, 31),
+                if self.reader { "更多" } else { "另存" },
+                false,
+            );
             b(Act::Close, rect(width - 46, y, 36, 31), "×", false);
             if width >= 430 {
                 c.text(
@@ -97,6 +154,9 @@ impl Pin {
         } else {
             (old.x + (old.w - w) / 2, old.y + (old.h - h) / 2)
         };
+        // 滚轮放大或切换显示器时始终保留底部操作栏。
+        let x = x.clamp(work.x, (work.x + work.w - w).max(work.x));
+        let y = y.clamp(work.y, (work.y + work.h - h).max(work.y));
         for (r, _) in &mut self.hits {
             *r = rect(
                 (r.x as f32 * dpi) as i32,
@@ -106,6 +166,10 @@ impl Pin {
             )
         }
         c.present(self.hwnd, x, y, self.alpha)
+    }
+    /// 窗口验证只读取图像的可视几何，不从用户桌面采集像素。
+    pub fn image_area(&self) -> Area {
+        self.image_bounds
     }
     pub fn fixed(&mut self) {
         self.preview = false;
@@ -165,7 +229,9 @@ impl Pin {
             match m.message {
                 CANCEL_DRAG => {
                     if GetCapture() != self.hwnd {
-                        self.drag = None
+                        self.drag = None;
+                        self.resize = None;
+                        self.panning = None
                     }
                 }
                 WM_LBUTTONDOWN if action == Act::None => {
@@ -173,15 +239,101 @@ impl Pin {
                         self.fixed();
                         let _ = self.draw(false);
                     }
-                    self.drag = Some((x, y));
+                    let b = pos(self.hwnd);
+                    let side = if x <= 12 {
+                        -1
+                    } else if x >= b.w - 12 {
+                        1
+                    } else {
+                        0
+                    };
+                    let top = if y <= 12 {
+                        -1
+                    } else if y >= b.h - 12 {
+                        1
+                    } else {
+                        0
+                    };
+                    if !self.mini && (side != 0 || top != 0) {
+                        let p = cursor();
+                        self.resize = Some((p.0, p.1, self.scale, side, top))
+                    } else if self.viewport.hit(x, y)
+                        && (self.image_bounds.w > self.viewport.w || self.image_bounds.h > self.viewport.h)
+                    {
+                        self.panning = Some((x, y, self.pan.0, self.pan.1))
+                    } else {
+                        self.drag = Some((x, y))
+                    }
                     SetCapture(self.hwnd);
+                }
+                WM_MOUSEMOVE if self.panning.is_some() => {
+                    let (sx, sy, px, py) = self.panning.unwrap();
+                    self.pan = (px + sx - x, py + sy - y);
+                    let _ = self.draw(false);
+                }
+                WM_MOUSEMOVE if self.resize.is_some() => {
+                    let (ax, ay, s, sx, sy) = self.resize.unwrap();
+                    let p = cursor();
+                    let change = if sx != 0 {
+                        (p.0 - ax) as f32 * sx as f32 / self.img.w as f32
+                    } else {
+                        (p.1 - ay) as f32 * sy as f32 / self.img.h as f32
+                    };
+                    self.scale = (s + change).clamp(0.001, 4096. / self.img.w.max(self.img.h) as f32);
+                    let before = pos(self.hwnd);
+                    if self.draw(false).is_ok() {
+                        let after = pos(self.hwnd);
+                        move_to(
+                            self.hwnd,
+                            if sx < 0 {
+                                before.x + before.w - after.w
+                            } else if sx > 0 {
+                                before.x
+                            } else {
+                                after.x
+                            },
+                            if sy < 0 {
+                                before.y + before.h - after.h
+                            } else if sy > 0 {
+                                before.y
+                            } else {
+                                after.y
+                            },
+                        );
+                    }
                 }
                 WM_MOUSEMOVE if self.drag.is_some() => {
                     let a = self.drag.unwrap();
                     let p = cursor();
                     move_to(self.hwnd, p.0 - a.0, p.1 - a.1);
                 }
+                WM_MOUSEMOVE => {
+                    let r = self.image_bounds;
+                    self.sample = self.viewport.hit(x, y).then(|| {
+                        let sx = (x - r.x) * self.img.w / r.w;
+                        let sy = (y - r.y) * self.img.h / r.h;
+                        self.img.pixels()[(sy * self.img.w + sx) as usize]
+                    });
+                    let b = pos(self.hwnd);
+                    if !self.mini && (x < 12 || y < 12 || x >= b.w - 12 || y >= b.h - 12) {
+                        SetCursor(LoadCursorW(
+                            std::ptr::null_mut(),
+                            if x < 12 || x >= b.w - 12 { IDC_SIZEWE } else { IDC_SIZENS },
+                        ));
+                    }
+                }
+                WM_MBUTTONUP => {
+                    self.mini = false;
+                    self.scale = 1.;
+                    self.pan = (0, 0);
+                    self.alpha = 255;
+                    let _ = self.draw(true);
+                }
                 WM_LBUTTONUP => {
+                    if self.resize.take().is_some() || self.panning.take().is_some() {
+                        ReleaseCapture();
+                        return Act::None;
+                    }
                     let drag = self.drag.take();
                     ReleaseCapture();
                     if drag.is_none() {
@@ -191,7 +343,7 @@ impl Pin {
                 WM_LBUTTONDBLCLK => {
                     self.drag = None;
                     ReleaseCapture();
-                    return Act::Lock;
+                    return if shift || self.mini { Act::Lock } else { Act::Hide };
                 }
                 WM_RBUTTONUP => return Act::PinMenu,
                 WM_MOUSEWHEEL => {
@@ -213,7 +365,19 @@ impl Pin {
                 }
                 WM_KEYDOWN => {
                     return match m.wParam {
-                        27 | 46 => Act::Close,
+                        27 if shift => Act::Destroy,
+                        27 => Act::Hide,
+                        46 => Act::Close,
+                        87 if ctrl => {
+                            if self.item.is_some() {
+                                Act::Hang
+                            } else {
+                                Act::Close
+                            }
+                        }
+                        83 if ctrl && shift => Act::Quick,
+                        83 if !ctrl => Act::Tool(1),
+                        67 if !ctrl => Act::PinColor,
                         67 if ctrl && shift => Act::Note,
                         67 if ctrl => Act::Copy,
                         83 if ctrl => Act::Save,
@@ -255,10 +419,10 @@ pub fn release_mouse() {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SavedPin {
-    scene: u64,
-    group: usize,
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct SavedPin {
+    pub scene: u64,
+    pub group: usize,
     snapshot: u64,
     label: Option<String>,
     x: i32,
@@ -267,9 +431,13 @@ struct SavedPin {
     alpha: u8,
     mini: bool,
     visible: bool,
+    #[serde(default)]
+    reader: bool,
+    #[serde(default)]
+    smooth: Option<bool>,
 }
 /// 位图与位置分开保存。移动只更新小型索引，成功提交新索引后才清理旧索引里撤下的图片。
-pub fn persist(root: &Path, pins: &mut [Pin], group: usize) -> io::Result<()> {
+pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin]) -> io::Result<()> {
     use crate::model::wide;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let dir = root.join("Pins");
@@ -292,18 +460,33 @@ pub fn persist(root: &Path, pins: &mut [Pin], group: usize) -> io::Result<()> {
             scene: p.scene,
             group: p.group,
             snapshot: p.snapshot.unwrap(),
-            label: p.label.clone(),
+            label: None,
             x: a.x,
             y: a.y,
             scale: p.scale,
             alpha: p.alpha,
             mini: p.mini,
             visible: unsafe { IsWindowVisible(p.hwnd) != 0 },
+            reader: p.reader,
+            smooth: Some(p.smooth),
         })
     }
+    // 无法解码或暂时超过恢复预算的贴图还在索引中，不能当作用户主动关闭。
+    rows.extend_from_slice(deferred);
     let file = dir.join("pins.json");
     let tmp = dir.join("pins.tmp");
-    let previous = fs::read(&file).ok().and_then(|v| serde_json::from_slice::<(usize, Vec<SavedPin>)>(&v).ok());
+    let previous = if file.exists() {
+        let data = fs::read(&file)?;
+        match serde_json::from_slice::<(usize, Vec<SavedPin>)>(&data) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                fs::write(dir.join(format!("pins-{}.damaged", crate::model::now())), data)?;
+                None
+            }
+        }
+    } else {
+        None
+    };
     fs::write(&tmp, serde_json::to_vec(&(group, &rows))?)?;
     if unsafe {
         MoveFileExW(
@@ -325,7 +508,11 @@ pub fn persist(root: &Path, pins: &mut [Pin], group: usize) -> io::Result<()> {
     Ok(())
 }
 /// 显示器拔出后把找不到的贴图位置约束回工作区。穿透只在本次会话生效。
-pub fn restore(root: &Path, state: &crate::model::State) -> io::Result<(usize, Vec<Pin>)> {
+pub fn restore(
+    root: &Path,
+    state: &crate::model::State,
+    deferred: &mut Vec<SavedPin>,
+) -> io::Result<(usize, Vec<Pin>)> {
     let dir = root.join("Pins");
     let file = dir.join("pins.json");
     if !file.exists() {
@@ -333,17 +520,43 @@ pub fn restore(root: &Path, state: &crate::model::State) -> io::Result<(usize, V
     }
     let (group, rows): (usize, Vec<SavedPin>) = serde_json::from_slice(&fs::read(file)?)?;
     let mut pins = vec![];
-    for row in rows.into_iter().take(32) {
-        if !state.scenes.iter().any(|s| s.id == row.scene) {
+    let mut pixels = 0u64;
+    let mut bytes = 0u64;
+    let mut groups = std::collections::HashMap::new();
+    let group = state.rack().active_group.unwrap_or(group).min(state.rack().groups.len() - 1);
+    for mut row in rows {
+        // 旧版快照的原文不再写回，只恢复静态像素。
+        row.label = None;
+        if pins.len() >= 128 || !state.scenes.iter().any(|s| s.id == row.scene && row.group < s.groups.len()) {
+            deferred.push(row);
             continue;
         }
         let image = dir.join(format!("{}.png", row.snapshot));
+        let size = fs::metadata(&image).map_or(0, |m| m.len());
+        if size > 64 * 1024 * 1024 || bytes + size > 256 * 1024 * 1024 {
+            crate::records::log(root, "贴图文件超过恢复上限");
+            deferred.push(row);
+            continue;
+        }
         let Ok(img) = Canvas::load(&image.to_string_lossy(), 32768) else {
             crate::records::log(root, "贴图缓存读取失败");
+            deferred.push(row);
             continue;
         };
         let max = 4096. / img.w.max(img.h) as f32;
-        let mut p = Pin::new(img, row.label, false, 80, row.group.min(2))?;
+        let n = img.w as u64 * img.h as u64;
+        let count = groups.entry((row.scene, row.group)).or_insert(0u64);
+        if n > 24_000_000 || *count + n > 64_000_000 || pixels + n > 256 * 1024 * 1024 / 4 {
+            crate::records::log(root, "贴图像素超过恢复上限");
+            deferred.push(row);
+            continue;
+        }
+        *count += n;
+        pixels += n;
+        bytes += size;
+        let mut p = Pin::new(img, None, false, state.preview, row.group)?;
+        p.reader = row.reader;
+        p.smooth = row.smooth.unwrap_or(true);
         p.scene = row.scene;
         p.snapshot = Some(row.snapshot);
         p.scale = row.scale.clamp(0.001, max);
@@ -357,8 +570,10 @@ pub fn restore(root: &Path, state: &crate::model::State) -> io::Result<(usize, V
         move_to(p.hwnd, x, y);
         if !row.visible || p.group != group || p.scene != state.rack().id {
             hide(p.hwnd)
+        } else {
+            show(p.hwnd, false)
         }
         pins.push(p)
     }
-    Ok((group.min(2), pins))
+    Ok((group, pins))
 }
