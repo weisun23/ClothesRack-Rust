@@ -1,5 +1,5 @@
 //! 长截图只比较相邻视口。匹配证据不足时保留已经拼好的内容，允许用户回滚后继续。
-use crate::paint::Canvas;
+use crate::paint::{rect, Area, Canvas};
 use std::{collections::HashMap, io};
 // 只保存接缝之后被替换的旧像素和上一帧签名，不为每一步复制完整长图。
 struct Seam {
@@ -67,11 +67,16 @@ impl Stitch {
             paused: false,
             stopped: false,
             unmatched: false,
-            status: "向下滚动 · F7 暂停 · F8 完成",
+            status: "在框内向下滚动",
         }
     }
     pub fn height(&self) -> usize {
         self.pixels.len() / self.w
+    }
+    /// 预览和实际导出复用同一份已匹配内容。回退后视口跟随最后一段。
+    pub fn preview(&self, bounds: Area) -> io::Result<Canvas> {
+        let full = rect(0, 0, self.w as i32, self.height() as i32);
+        Canvas::thumbnail(&self.pixels, self.w, full, bounds)
     }
     pub fn output(&self) -> io::Result<Canvas> {
         let mut c = Canvas::new(self.w as i32, self.height() as i32)?;
@@ -86,8 +91,7 @@ impl Stitch {
             return;
         }
         self.paused = !self.paused;
-        self.status =
-            if self.paused { "已暂停 · 可调整页面或保存" } else { "向下滚动 · F7 暂停 · F8 完成" }
+        self.status = if self.paused { "已暂停 · 可调整页面或保存" } else { "在框内向下滚动" }
     }
     pub fn back(&mut self) -> bool {
         let Some(seam) = self.seams.pop() else { return false };
@@ -118,13 +122,13 @@ impl Stitch {
         let next = lines(img);
         let old = &self.rows;
         let Some(first) = (0..self.h).find(|&y| old[y] != next[y]) else {
-            self.status = "画面未变 · F8 完成";
+            self.status = "在框内向下滚动";
             self.unmatched = false;
             return false;
         };
         let end = (first..self.h).rfind(|&y| old[y] != next[y]).unwrap() + 1;
         let limit = (end - first).saturating_sub(16.max(self.h / 6));
-        self.status = "未对齐，请回滚一些再慢慢下滑";
+        self.status = "未对齐，请稍向上滚动";
         if limit == 0 {
             return false;
         }
@@ -217,7 +221,7 @@ impl Stitch {
         self.pixels.extend_from_slice(&img.pixels()[cut * self.w..]);
         self.frames += 1;
         self.unmatched = false;
-        self.status = "已拼接 · 继续滚动或按 F8";
+        self.status = "已拼接 · 继续向下滚动";
         true
     }
 }
@@ -340,6 +344,22 @@ mod tests {
         assert!(!s.push(&view(160, 320, 10000, 0, false)));
         assert!(s.stopped && s.unmatched);
         assert_eq!(s.pixels, prior.pixels());
+    }
+    #[test]
+    fn live_preview_tracks_tail_and_undo_without_writing_over_the_source() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let first = view(0, 260, 4096, 0, false);
+        let mut s = Stitch::start(&first);
+        let slot = rect(0, 0, 120, 390);
+        let initial = s.preview(slot).unwrap();
+        assert!(s.push(&view(92, 260, 4096, 0, false)));
+        let next = s.preview(slot).unwrap();
+        assert!(next.h > initial.h);
+        let output = s.output().unwrap();
+        assert_eq!(output.h, 352);
+        assert!(s.back());
+        assert_eq!(s.preview(slot).unwrap().pixels(), initial.pixels());
+        assert_eq!(s.output().unwrap().pixels(), first.pixels())
     }
     #[test]
     fn scroll() {

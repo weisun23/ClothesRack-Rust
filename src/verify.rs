@@ -189,8 +189,10 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         settle_thumbs(&mut app)?;
         if page == Page::Home {
             assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Key), "首页缺少快捷键入口")?;
+            assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Scroll), "首页缺少长截图入口")?;
         }
         if page == Page::Settings {
+            assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::CaptureKey), "设置缺少修改截图键的入口")?;
             for i in 0..16 {
                 let expected = if i == 15 { Act::Autostart } else { Act::Switch(i) };
                 assert_ok(app.ui.hits.iter().filter(|(_, a)| *a == expected).count() == 1, "设置开关缺漏或重复")?;
@@ -346,6 +348,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     verify_interactions(&mut app, &root, &mut report)?;
     verify_migration(&mut app, &root, &mut report)?;
     verify_background(&mut app, &root, &mut report)?;
+    verify_snip(&mut app, &root, &mut report)?;
     verify_long_editor(&mut app, &root, &mut report)?;
     verify_history(&mut app, &root, &mut report)?;
     writeln!(report, "验收结束工作集与私有提交量 KiB {:?}", memory())?;
@@ -591,6 +594,51 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
         DestroyWindow(child);
     }
     assert_ok(ed.area == expected, "未选中原生子控件")?;
+    // 让一个带滚动条的客户区包含小按钮，普通控件和长图模式应吸附到不同层级。
+    unsafe {
+        let pane = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL,
+            41,
+            61,
+            350,
+            251,
+            app.h,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert_ok(!pane.is_null(), "无法创建滚动测试窗口")?;
+        let nested = CreateWindowExW(
+            0,
+            w!("BUTTON"),
+            w!("行内按钮"),
+            WS_CHILD | WS_VISIBLE,
+            11,
+            15,
+            115,
+            33,
+            pane,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert_ok(!nested.is_null(), "无法创建滚动区按钮")?;
+        let mut client: RECT = zeroed();
+        GetClientRect(pane, &mut client);
+        let mut origin = POINT { x: 0, y: 0 };
+        ClientToScreen(pane, &mut origin);
+        let view = rect(origin.x - a.x, origin.y - a.y, client.right, client.bottom);
+        let child = pos(nested).shifted(-a.x, -a.y);
+        let p = (child.x + 10, child.y + 10);
+        let normal = child_bounds(app.h, a, p, ed.bounds(), false);
+        let scrolling = child_bounds(app.h, a, p, ed.bounds(), true);
+        DestroyWindow(pane);
+        assert_ok(normal == child && scrolling == view && scrolling.w < 350, "滚动区未排除按钮和滚动条")?;
+    }
+    writeln!(report, "通过 原生滚动容器优先、忽略内层按钮、排除滚动条和控件模式精确选择")?;
     app.key(82)?;
     let ed = app.ed.as_mut().unwrap();
     assert_ok(ed.elements && ed.area == rect(64, 64, 320, 180), "识别开关或按屏恢复区域失败")?;
@@ -909,12 +957,21 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
     assert_ok(transfer::verify_drop(app.h, gap, &[&text], None, true)? == 0, "间隙命中活动杆")?;
     pump(app, 30)?;
     assert_ok(app.s == before, "间隙放下后意外挂载")?;
+    // OLE 依次投递进入、离开和接收。两次同步重绘可能超过固定的 40ms，等实际接收消息结算后再检查顺序。
+    let settle_drop = |app: &mut App| -> io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut msg: MSG = unsafe { zeroed() };
+        while unsafe { PeekMessageW(&mut msg, app.h, transfer::RECEIVE, transfer::RECEIVE, PM_NOREMOVE) } != 0 {
+            assert_ok(Instant::now() < until && app.dispatch(Some(until))?, "拖放接收超时")?;
+        }
+        Ok(())
+    };
     let target = point(225, 64, app.dpi);
     assert_ok(
         transfer::verify_drop(app.h, target, &[&text, &link, &folder, &text], None, true)? != 0,
         "混合文件未提交",
     )?;
-    pump(app, 50)?;
+    settle_drop(app)?;
     let expected = vec![
         Item::File(text.clone()),
         Item::File(link.clone()),
@@ -926,11 +983,11 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
         "混合拖入的目标、顺序或去重错误",
     )?;
     let first = point(200, 35, app.dpi);
-    transfer::verify_drop(app.h, first, &[&text], None, true)?;
-    pump(app, 40)?;
+    assert_ok(transfer::verify_drop(app.h, first, &[&text], None, true)? != 0, "跨杆文件未提交")?;
+    settle_drop(app)?;
     assert_ok(app.s.rack().locate(&Item::File(text.clone())) == Some((0, 0)), "跨杆拖放未按落点插入")?;
-    transfer::verify_drop(app.h, target, &[], Some("https://example.org/new"), true)?;
-    pump(app, 40)?;
+    assert_ok(transfer::verify_drop(app.h, target, &[], Some("https://example.org/new"), true)? != 0, "网址未提交")?;
+    settle_drop(app)?;
     assert_ok(app.s.rack().rods[1].items[0] == Item::Link("https://example.org/new".into()), "网页拖入顺序错误")?;
     assert_ok(
         Path::new(&folder).is_dir() && fs::read_to_string(&text)? == "示例原件" && fs::read(&link)? == b"test fixture",
@@ -1205,6 +1262,104 @@ fn verify_history(app: &mut App, root: &Path, report: &mut fs::File) -> io::Resu
     writeln!(report,"通过 10000 条合成路径，读取 {read} µs，首屏 12 张含解码 {first} µs，末页 4 张 {last} µs，双关键词筛选 {search} µs，缓存共 16 张")?;
     Ok(())
 }
+/// 在隔离窗口重放鼠标框选、按钮命中和选区外预览，数据来自合成页面。
+fn verify_snip(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let (screen, _) = monitor(false);
+    // 仅投递给当前隔离线程，验证按键录入与 Esc，不改变真实热键注册。
+    unsafe {
+        let tid = GetCurrentThreadId();
+        PostThreadMessageW(tid, WM_KEYDOWN, 112, 0);
+        PostThreadMessageW(tid, WM_KEYDOWN, 13, 0);
+        let recorded = input_dialog("测试设置截图快捷键", "Ctrl+Alt+S", false, true);
+        assert_ok(recorded.as_deref() == Some("F1"), "F1 快捷键录入失败")?;
+        PostThreadMessageW(tid, WM_KEYDOWN, 27, 0);
+        assert_ok(input_dialog("测试快捷键取消", "F1", false, true).is_none(), "Esc 未取消快捷键修改")?;
+    }
+    writeln!(report, "通过 隔离窗口截图快捷键 F1 直接录入及 Esc 取消，未修改用户组合键")?;
+    let mut scene = Canvas::new(screen.w, screen.h)?;
+    scene.clear(0xffccd6e4);
+    let r = rect(screen.w / 8, screen.h / 6, screen.w * 5 / 9, screen.h / 2);
+    scene.card(r);
+    scene.rounded(rect(r.x + 24, r.y + 20, r.w - 48, 60), 9, 0xff1e5072);
+    scene.text("资料中心    /    项目记录", rect(r.x + 43, r.y + 20, r.w - 78, 60), 22, WHITE, true, false);
+    for (i, label) in ["项目概览", "图片素材", "本地记录", "草稿整理", "文档归档", "常用网址"].iter().enumerate()
+    {
+        let y = r.y + 98 + i as i32 * 65;
+        if y + 52 >= r.y + r.h {
+            break;
+        }
+        scene.rounded(rect(r.x + 24, y, r.w - 48, 53), 8, 0xfff2f6fb);
+        scene.text(label, rect(r.x + 42, y, 146, 53), 18, INK, false, false);
+        scene.rounded(
+            rect(r.x + 208, y + 16, (r.w - 290) * (i as i32 + 1) / 7, 20),
+            8,
+            if i % 2 == 0 { 0xff258878 } else { 0xff477ad1 },
+        );
+    }
+    let expected = scene.crop(r)?;
+    app.edit(scene, false)?;
+    let ed = app.ed.as_mut().unwrap();
+    ed.candidates = vec![r, ed.bounds()];
+    ed.screen = screen;
+    let mouse = |app: &mut App, msg, x, y| app.mouse(&MSG { hwnd: app.h, message: msg, ..unsafe { zeroed() } }, x, y);
+    let (x, y) = (r.x + 67, r.y + 53);
+    mouse(app, WM_MOUSEMOVE, x, y)?;
+    pump(app, 50)?;
+    app.frame.as_ref().unwrap().save(&root.join("吸附与放大镜.png"))?;
+    mouse(app, WM_LBUTTONDOWN, x, y)?;
+    mouse(app, WM_LBUTTONUP, x, y)?;
+    let ed = app.ed.as_ref().unwrap();
+    assert_ok(ed.area == r && ed.export()?.pixels() == expected.pixels(), "吸附、放大镜或预览污染选区")?;
+    let button = |app: &App, a| {
+        app.ui
+            .hits
+            .iter()
+            .find_map(|&(r, act)| (act == a).then_some(r))
+            .ok_or_else(|| io::Error::other(format!("工具缺失 {a:?}")))
+    };
+    let bar = button(app, Act::Toolbar)?;
+    for action in [
+        Act::Mark(0),
+        Act::Mark(1),
+        Act::Mark(4),
+        Act::Mark(5),
+        Act::Mark(7),
+        Act::Mark(8),
+        Act::More,
+        Act::Scroll,
+        Act::Pin,
+        Act::Save,
+        Act::Close,
+        Act::Copy,
+    ] {
+        let b = button(app, action)?;
+        assert_ok(
+            bar.hit(b.x + b.w / 2, b.y + b.h / 2) && hit(&app.ui.hits, b.x + b.w / 2, b.y + b.h / 2) == action,
+            "主工具未在同一行或命中错误",
+        )?;
+    }
+    app.frame.as_ref().unwrap().save(&root.join("截图工具栏.png"))?;
+    let b = button(app, Act::Scroll)?;
+    mouse(app, WM_MOUSEMOVE, b.x + b.w / 2, b.y + b.h / 2)?;
+    app.frame.as_ref().unwrap().save(&root.join("长图提示.png"))?;
+    let b = button(app, Act::Mark(4))?;
+    for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        mouse(app, msg, b.x + b.w / 2, b.y + b.h / 2)?
+    }
+    assert_ok(app.ed.as_ref().unwrap().tool == 4 && button(app, Act::Color(0)).is_ok(), "点击箭头未显示颜色")?;
+    app.close();
+    app.edit(Canvas::new(screen.w, screen.h)?, false)?;
+    app.key(76)?;
+    assert_ok(app.ed.as_ref().is_some_and(|ed| ed.scroll_pick), "未框选时 L 没有进入长截图框选")?;
+    app.ed.as_mut().unwrap().select_all();
+    app.edit_action(Act::Scroll)?;
+    assert_ok(
+        app.long.is_none() && app.ed.as_ref().is_some_and(|ed| ed.flash.contains("缩小选区")),
+        "全屏长截图没有保留选区",
+    )?;
+    app.close();
+    writeln!(report, "通过 窗口吸附、框选放大镜、单排工具与颜色切换、截图原始像素、长图框选及全屏拦截")
+}
 /// 只向长图工作区提供合成帧，不启动热键与屏幕采集。
 fn verify_long_editor(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
     let (screen, k) = monitor(false);
@@ -1233,8 +1388,35 @@ fn verify_long_editor(app: &mut App, root: &Path, report: &mut fs::File) -> io::
     app.dpi = scale;
     app.ui.page = Page::Long;
     app.captured = true;
-    app.long_hidden = true;
+    let target = window("长图测试内容", WS_EX_NOACTIVATE)?;
+    let last = frame(800)?;
+    last.present(target, r.x, r.y, 255)?;
+    show(target, false);
+    let before = scroll_window(r);
     app.long = Some((stitch, r, null_mut()));
+    app.show_scroll_frame()?;
+    app.paint()?;
+    show(app.h, false);
+    assert_ok(
+        unsafe { IsWindowVisible(app.tip) } != 0
+            && unsafe { GetWindowLongPtrW(app.tip, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT != 0,
+        "选框没有穿透鼠标",
+    )?;
+    let during = scroll_window(r);
+    unsafe {
+        DestroyWindow(target);
+    }
+    assert_ok(before == target && during == target, "长图选框挡住了底层窗口")?;
+    let mut composed = Canvas::new(screen.w, screen.h)?;
+    composed.clear(0xffd6e1eb);
+    composed.blit(&frame(800)?, r.shifted(-screen.x, -screen.y));
+    composed.overlay(&scroll_frame(screen, r)?, 0, 0);
+    composed.overlay(app.frame.as_ref().unwrap(), bar.x - screen.x, bar.y - screen.y);
+    assert_ok(
+        composed.crop(r.shifted(-screen.x, -screen.y))?.pixels() == frame(800)?.pixels(),
+        "选框或预览进入采集区",
+    )?;
+    composed.save(&root.join("长图取景.png"))?;
     app.key(118)?;
     assert_ok(app.long.as_ref().unwrap().0.paused && unsafe { IsWindowVisible(app.h) } != 0, "F7 暂停未显示控制条")?;
     app.frame.as_ref().unwrap().save(&root.join("长图暂停.png"))?;
@@ -1275,8 +1457,9 @@ fn verify_long_editor(app: &mut App, root: &Path, report: &mut fs::File) -> io::
         out.area() == rect(0, 0, 512, 1240) && out.pixels() != source.crop(out.area())?.pixels(),
         "长图标注或导出错误",
     )?;
-    app.long = None;
     app.close();
+    assert_ok(unsafe { IsWindowVisible(app.tip) } == 0, "退出后取景框仍显示")?;
+    writeln!(report, "通过 取景框鼠标穿透、预览与边线在选区外、合成选区逐像素核对、退出无残留")?;
     writeln!(report, "通过 合成六帧长图、F7 暂停、退一段像素回读、转入标注、返回继续拼接与原尺寸导出")?;
     Ok(())
 }

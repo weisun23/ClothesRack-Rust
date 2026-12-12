@@ -11,11 +11,11 @@ mod stitch;
 mod transfer;
 mod update;
 mod verify;
-use desk::{button, hit, Act, Page, Ui};
+use desk::{hit, Act, Page, Ui};
 use editor::Editor;
 use model::{now, stretch, wide, Item, Rod, Scene, State, CAPACITY, MATERIALS, MAX_ROPES};
 use native::*;
-use paint::{rect, Area, Canvas, BLUE, INK, WHITE};
+use paint::{rect, Area, Canvas, INK, WHITE};
 use pin::{release_mouse, Pin};
 use std::{
     fs, io,
@@ -51,7 +51,7 @@ const THUMBNAILS: usize = 15;
 const DATES: usize = 16;
 const WATCH_RESULT: usize = 17;
 const TOOL_MSG: u32 = WM_APP + 20;
-const COMMANDS: [&str; 15] = [
+const COMMANDS: [&str; 16] = [
     "home",
     "snip",
     "snip --full",
@@ -67,6 +67,7 @@ const COMMANDS: [&str; 15] = [
     "open-preferences",
     "search",
     "toggle",
+    "snip --scroll",
 ];
 fn command_id(args: &[std::ffi::OsString]) -> Option<usize> {
     let cmd = args.iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>().join(" ");
@@ -207,27 +208,69 @@ fn animations() -> bool {
     }
     enabled != 0
 }
-/// 选区是屏幕物理像素，控制条为逻辑像素。优先下方、上方、右侧、左侧，避免控件混入长图。
+/// 预览优先停在选区右侧，横向取景改用上下紧凑条。采集时面板和阴影都在框外。
 fn scroll_bar(screen: Area, selection: Area, dpi: f32) -> (Area, bool, f32) {
-    // 放不下全尺寸工具条时先适配剩余空间，最小为 100% 缩放，再使用隐藏模式。
-    let space_x = (selection.x - screen.x).max(screen.x + screen.w - selection.x - selection.w) - 1;
-    let space_y = (selection.y - screen.y).max(screen.y + screen.h - selection.y - selection.h) - 1;
-    let fit = (space_x as f32 / 632.).max(space_y as f32 / 88.).max(1.);
-    let k = dpi.min(fit).min(screen.w as f32 / 632.).min(screen.h as f32 / 88.);
-    let (w, h) = ((632. * k).ceil() as i32, (88. * k).ceil() as i32);
-    let x = (selection.x + selection.w - w).clamp(screen.x, (screen.x + screen.w - w).max(screen.x));
-    let y = selection.y.clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
-    for (left, top) in [
-        (x, selection.y + selection.h + 1),
-        (x, selection.y - h - 1),
-        (selection.x + selection.w + 1, y),
-        (selection.x - w - 1, y),
-    ] {
-        if screen.hit(left, top) && screen.hit(left + w - 1, top + h - 1) {
-            return (rect(left, top, w, h), false, k);
+    let right = selection.x + selection.w;
+    let bottom = selection.y + selection.h;
+    let gap = 6;
+    let sides = (selection.x - screen.x).max(screen.x + screen.w - right) - gap;
+    let ends = (selection.y - screen.y).max(screen.y + screen.h - bottom) - gap;
+    for (side, width, height) in [(true, 246., 364.), (false, 398., 124.)] {
+        let available = if side { sides as f32 / width } else { ends as f32 / height };
+        let k = dpi.min(available).min(screen.w as f32 / width).min(screen.h as f32 / height);
+        if k < 1. {
+            continue;
+        }
+        let (w, h) = ((width * k).round() as i32, (height * k).round() as i32);
+        let x = (right - w).clamp(screen.x, screen.x + screen.w - w);
+        let y = selection.y.clamp(screen.y, screen.y + screen.h - h);
+        let options = if side {
+            [(right + gap, y), (selection.x - w - gap, y)]
+        } else {
+            [(x, bottom + gap), (x, selection.y - h - gap)]
+        };
+        for (x, y) in options {
+            if screen.hit(x, y) && screen.hit(x + w - 1, y + h - 1) {
+                return (rect(x, y, w, h), false, k);
+            }
         }
     }
-    (rect(x, y, w, h), true, k)
+    // 只在采集已停止时允许面板覆盖选区，便于显示器变化后另存已拼部分。
+    let k = dpi.min(screen.w as f32 / 246.).min(screen.h as f32 / 364.);
+    (rect(screen.x, screen.y, (246. * k) as i32, (364. * k) as i32), true, k)
+}
+/// 在目标中心和内侧四角核验顶层窗口，防止把其他窗口滚动内容拼进选区。
+fn scroll_window(r: Area) -> HWND {
+    let at = |x, y| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    let root = at(r.x + r.w / 2, r.y + r.h / 2);
+    let pad = 12.min(r.w / 4).min(r.h / 4);
+    for x in [r.x + pad, r.x + r.w - 1 - pad] {
+        for y in [r.y + pad, r.y + r.h - 1 - pad] {
+            if at(x, y) != root {
+                return null_mut();
+            }
+        }
+    }
+    root
+}
+fn scroll_frame(screen: Area, selection: Area) -> io::Result<Canvas> {
+    let mut mask = Canvas::new(screen.w, screen.h)?;
+    let r = selection.shifted(-screen.x, -screen.y);
+    if r.w < 1 || r.h < 1 || r.x < 0 || r.y < 0 || r.x + r.w > screen.w || r.y + r.h > screen.h {
+        return Err(io::Error::other("长截图选区不在原屏幕内"));
+    }
+    let width = screen.w as usize;
+    let data = mask.data();
+    data.fill(0x61050c15);
+    // 直接写预乘透明度，避免抗锯齿边缘落入采样区。
+    for y in (r.y - 3).max(0)..(r.y + r.h + 3).min(screen.h) {
+        let row = &mut data[y as usize * width..(y + 1) as usize * width];
+        row[(r.x - 3).max(0) as usize..(r.x + r.w + 3).min(screen.w) as usize].fill(0xff20b28b);
+        if y >= r.y && y < r.y + r.h {
+            row[r.x as usize..(r.x + r.w) as usize].fill(0)
+        }
+    }
+    Ok(mask)
 }
 fn pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) < 0 }
@@ -282,7 +325,8 @@ struct App {
     ed: Option<Editor>,
     long: Option<(Stitch, Area, HWND)>,
     scroll_start: Instant,
-    long_hidden: bool,
+    // 对照初始窗口几何，移位或遮挡期间不采入其他内容。
+    scroll_target: Area,
     capture_display: String,
     history: Option<(Editor, usize)>,
     updates: Option<update::Job>,
@@ -376,7 +420,7 @@ impl App {
             group: 0,
             last_pin: Default::default(),
             scroll_start: Instant::now(),
-            long_hidden: false,
+            scroll_target: Area::default(),
             capture_display: String::new(),
             history: None,
             updates: None,
@@ -479,6 +523,10 @@ impl App {
         error(&e.to_string())
     }
     fn flash(&mut self, msg: &str) {
+        if self.ui.page == Page::Long {
+            records::log(&self.root, &format!("长图操作提示 {msg}"));
+            return;
+        }
         if self.ui.page == Page::Editor {
             if let Some(ed) = &mut self.ed {
                 ed.flash = msg.into();
@@ -655,13 +703,14 @@ impl App {
     fn stop_capture(&mut self) {
         unsafe {
             if self.long.is_some() {
+                hide(self.tip);
                 UnregisterHotKey(self.h, 5);
                 UnregisterHotKey(self.h, 6);
                 UnregisterHotKey(self.h, 7);
                 self.timer(SNIP, 0);
             }
             self.long = None;
-            self.long_hidden = false;
+            self.scroll_target = Area::default();
             self.history = None;
             self.edit_file = None;
             self.ed = None;
@@ -856,43 +905,78 @@ impl App {
                 }
             }
             Page::Long => {
-                if let Some((s, _, _)) = &self.long {
+                if let Some((s, selection, _)) = &self.long {
                     self.ui.hits.clear();
                     c.clear(0);
-                    c.card(rect(7, 7, 618, 74));
-                    c.text(
-                        &format!("长截图   ·   {} 帧    {} px", s.frames, s.height()),
-                        rect(20, 16, 245, 25),
-                        15,
-                        INK,
-                        true,
-                        false,
-                    );
-                    let status = if s.stopped || s.unmatched {
-                        0xffa54b21
-                    } else if s.paused {
-                        0xff906212
+                    let side = a.h > a.w;
+                    let (card, paper, label, controls) = if side {
+                        (rect(7, 7, 232, 350), rect(18, 48, 210, 215), rect(18, 268, 210, 35), (18, 311))
                     } else {
-                        BLUE
+                        (rect(7, 7, 384, 110), rect(17, 17, 126, 90), rect(151, 43, 231, 24), (161, 73))
                     };
-                    c.text(s.status, rect(20, 43, 245, 23), 13, status, false, false);
-                    let mut left = 269;
-                    for (action, name, width, enabled) in [
-                        (Act::Pause, if s.paused { "继续" } else { "暂停" }, 58, !s.stopped),
-                        (Act::UndoMark, "退一段", 70, s.can_back()),
-                        (Act::Save, "另存", 56, true),
-                        (Act::Edit, "标注", 56, true),
-                        (Act::Close, "取消", 54, true),
-                        (Act::Copy, "完成", 62, true),
-                    ] {
-                        let r = rect(left, 26, width - 4, 36);
-                        if enabled {
-                            button(c, &mut self.ui.hits, action, r, name, action == Act::Copy, self.ui.hot)
-                        } else {
-                            c.text(name, r, 14, 0xff94a3b6, false, true)
-                        }
-                        left += width
+                    c.card(card);
+                    let color = if s.unmatched || s.stopped {
+                        0xffb25627
+                    } else if s.paused {
+                        0xff966318
+                    } else {
+                        0xff078469
+                    };
+                    let left = if side { 21 } else { 156 };
+                    c.rounded(rect(left, 25, 8, 8), 4, color);
+                    let title = if s.stopped {
+                        "已停止"
+                    } else if s.paused {
+                        "已暂停"
+                    } else {
+                        "长截图"
+                    };
+                    c.text(title, rect(left + 13, 13, 61, 31), 14, INK, true, false);
+                    c.text(
+                        &format!("{} × {} px", selection.w, s.height()),
+                        rect(left + 72, 13, 136, 31),
+                        12,
+                        paint::MUTED,
+                        false,
+                        true,
+                    );
+                    c.rounded(paper, 8, 0xffecf1f7);
+                    let slot = paper.inset(7);
+                    let image =
+                        s.preview(rect(0, 0, (slot.w as f32 * self.dpi) as i32, (slot.h as f32 * self.dpi) as i32))?;
+                    let dst = slot.fit(selection.w, s.height() as i32);
+                    c.blit(&image, dst);
+                    if !s.unmatched {
+                        let vh = (dst.h * selection.h / s.height() as i32).max(2);
+                        c.outline(rect(dst.x - 1, dst.y + dst.h - vh - 1, dst.w + 2, vh + 2), false, 2., color);
                     }
+                    let mut text = s.status;
+                    for (i, (action, name, enabled)) in [
+                        (Act::Pause, if s.paused { "继续  F7" } else { "暂停  F7" }, !s.stopped),
+                        (Act::UndoMark, "退回上一段", s.can_back()),
+                        (Act::Save, "另存为", true),
+                        (Act::Edit, "标注长图", true),
+                        (Act::Close, "取消  Esc", true),
+                        (Act::Copy, "完成并复制  F8", true),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = rect(controls.0 + i as i32 * 35, controls.1, 34, 34);
+                        editor::icon_button(
+                            c,
+                            &mut self.ui.hits,
+                            r,
+                            action,
+                            self.ui.hot,
+                            action == Act::Pause && s.paused,
+                            enabled,
+                        );
+                        if enabled && self.ui.hot == action && !s.unmatched && !s.stopped {
+                            text = name
+                        }
+                    }
+                    c.text(text, label, 12, color, true, true);
                 }
             }
             _ => {
@@ -982,6 +1066,9 @@ impl App {
     fn tick_frame(&mut self) -> io::Result<()> {
         let dt = self.frame_at.elapsed().as_secs_f32().min(0.035);
         self.frame_at = Instant::now();
+        if self.ui.page == Page::Editor {
+            return self.paint();
+        }
         if self.slide.is_some_and(|t| t.elapsed().as_millis() > 160) {
             self.slide = None;
             move_to(self.h, self.area.x, self.area.y)
@@ -1686,6 +1773,7 @@ impl App {
                 (1, "展开 / 收起挂架", false),
                 (2, "快捷操作", false),
                 (3, "区域截图", false),
+                (26, "滚动长截图…", false),
                 (4, "延时 3 秒截图", false),
                 (5, "剪贴板贴图", false),
                 (6, "管理贴图", false),
@@ -1716,6 +1804,7 @@ impl App {
             1 => return self.toggle(),
             2 => Act::Go(Page::Home),
             3 => Act::Capture,
+            26 => Act::Scroll,
             4 => Act::Delay,
             5 => Act::Pin,
             6 => Act::PinMenu,
@@ -2267,20 +2356,24 @@ impl App {
                 self.ui.startup = startup(Some(!self.ui.startup));
                 self.paint()?
             }
-            Act::Key => {
+            Act::Key | Act::CaptureKey => {
                 let k1 = format!("展开挂架   {}", desk::key_label(self.s.shortcut_key, self.s.shortcut_mod));
                 let k2 = format!("区域截图   {}", desk::key_label(self.s.capture_key, self.s.capture_mod));
-                let cmd = popup(
-                    self.h,
-                    &[
-                        (1, &k1, false),
-                        (2, &k2, false),
-                        (3, "启用全局快捷键", self.s.shortcuts),
-                        (0, "", false),
-                        (4, "允许拖到其他应用", self.s.drag_out),
-                        (5, "搜索 Ctrl+Alt+Space · 贴图 Ctrl+Alt+V", false),
-                    ],
-                );
+                let cmd = if a == Act::CaptureKey && self.s.shortcuts {
+                    2
+                } else {
+                    popup(
+                        self.h,
+                        &[
+                            (1, &k1, false),
+                            (2, &k2, false),
+                            (3, "启用全局快捷键", self.s.shortcuts),
+                            (0, "", false),
+                            (4, "允许拖到其他应用", self.s.drag_out),
+                            (5, "搜索 Ctrl+Alt+Space · 贴图 Ctrl+Alt+V", false),
+                        ],
+                    )
+                };
                 if cmd == 3 {
                     self.s.shortcuts = !self.s.shortcuts
                 } else if cmd == 4 {
@@ -2296,8 +2389,12 @@ impl App {
                     } else {
                         (&mut self.s.capture_key, &mut self.s.capture_mod)
                     };
-                    let Some(v) = input("快捷键 · 例如 Ctrl+Shift+S", &desk::key_label(*key, *mods), false)
-                    else {
+                    let title = if cmd == 2 {
+                        "截图快捷键 · 直接按下组合键或 F1，再确认"
+                    } else {
+                        "挂架快捷键 · 直接按下组合键或功能键，再确认"
+                    };
+                    let Some(v) = input_dialog(title, &desk::key_label(*key, *mods), false, true) else {
                         return Ok(());
                     };
                     let (code, mask) = parse_hotkey(&v, other)?;
@@ -2315,6 +2412,7 @@ impl App {
                     }
                     *key = code;
                     *mods = mask;
+                    records::log(&self.root, &format!("修改快捷键 入口={cmd} 键值={code} 修饰键={mask}"));
                 } else {
                     return Ok(());
                 }
@@ -2529,7 +2627,8 @@ impl App {
                 }
             }
             Act::Pin => self.paste()?,
-            Act::Capture => self.capture()?,
+            Act::Capture => self.capture(1)?,
+            Act::Scroll => self.command(15)?,
             Act::Delay => {
                 self.close();
                 self.timer(LATER, 3000)
@@ -2670,26 +2769,7 @@ impl App {
     fn command(&mut self, index: usize) -> io::Result<()> {
         records::log(&self.root, &format!("快捷入口 编号={index}"));
         match index {
-            1..=5 => {
-                self.capture()?;
-                if let Some(ed) = &mut self.ed {
-                    if matches!(index, 2 | 4) {
-                        ed.area = ed.bounds()
-                    }
-                    if index == 3 {
-                        ed.recall(self.s.last_regions.get(&self.capture_display).copied())
-                    }
-                    if index == 4 {
-                        ed.white = true;
-                        ed.tool = 5
-                    }
-                    if index == 5 {
-                        ed.lens = true;
-                        ed.pick_only = true
-                    }
-                }
-                self.paint()?
-            }
+            1..=5 | 15 => self.capture(index)?,
             6 => self.paste()?,
             7..=10 => self.pins_command(index - 6)?,
             11 => self.manage_pins()?,
@@ -3117,33 +3197,48 @@ impl App {
         }
         Ok(())
     }
-    fn capture(&mut self) -> io::Result<()> {
+    fn capture(&mut self, mode: usize) -> io::Result<()> {
         self.close();
         hide(self.tip);
-        let (a, _) = monitor(false);
+        let (a, k) = monitor(false);
         unsafe {
             GdiFlush();
         }
         std::thread::sleep(Duration::from_millis(45));
         let windows = candidates(a);
-        let img = Canvas::capture(a)?;
-        self.edit(img, false)?;
-        self.area = a;
         self.capture_display = device(a.x, a.y);
         let (x, y) = cursor();
-        if let Some(ed) = &mut self.ed {
-            (ed.parents, ed.candidates) = windows.into_iter().unzip();
-            ed.screen = a;
-            ed.pointer_image = ed.source.pointer(a);
-            ed.pointer = (x - a.x, y - a.y)
+        // 在首帧显示前就定位光标、吸附窗口和模式，避免出现一帧左上角的放大镜。
+        let mut ed = Editor::new(Canvas::capture(a)?, false);
+        (ed.parents, ed.candidates) = windows.into_iter().unzip();
+        ed.screen = a;
+        ed.pointer_image = ed.source.pointer(a);
+        ed.pointer = (x - a.x, y - a.y);
+        ed.scroll_pick = mode == 15;
+        if matches!(mode, 2 | 4) {
+            ed.area = ed.bounds()
         }
-        self.paint()
+        if mode == 3 {
+            ed.recall(self.s.last_regions.get(&self.capture_display).copied())
+        }
+        if mode == 4 {
+            ed.white = true;
+            ed.tool = 5
+        }
+        if mode == 5 {
+            ed.lens = true;
+            ed.pick_only = true
+        }
+        self.show_editor(ed, a, k)
     }
     fn edit(&mut self, img: Canvas, existing: bool) -> io::Result<()> {
         self.close();
         let (a, k) = monitor(false);
-        self.editor_dpi = k;
         let editor = if existing { Editor::existing(img, a.w, a.h)? } else { Editor::new(img, false) };
+        self.show_editor(editor, a, k)
+    }
+    fn show_editor(&mut self, editor: Editor, a: Area, k: f32) -> io::Result<()> {
+        self.editor_dpi = k;
         self.ed = Some(editor);
         self.area = a;
         self.ui.page = Page::Editor;
@@ -3241,11 +3336,15 @@ impl App {
             let (area, hidden, dpi) = scroll_bar(work, *selection, k);
             self.area = area;
             self.dpi = dpi;
-            self.long_hidden = hidden && !s.stopped;
+            if hidden && !s.stopped {
+                s.stop("空间不足，可保存已拼部分")
+            }
             self.ed = None;
             self.frame = None;
             self.ui.page = Page::Long;
             self.ui.hot = Act::None;
+            self.frame_pending = false;
+            self.show_scroll_frame()?;
             self.down = None;
             release_mouse();
             self.paint()?;
@@ -3324,6 +3423,15 @@ impl App {
             }
             Act::More => {
                 let mut options = vec![
+                    (23, "直线    I", ed.tool == 3),
+                    (26, "高亮    H", ed.tool == 6),
+                    (29, "局部模糊    G", ed.tool == 9),
+                    (31, "折线    P", ed.tool == 11),
+                    (33, "多边形", ed.tool == 13),
+                    (32, "橡皮擦    E", ed.tool == 12),
+                    (30, "白板    W", ed.white),
+                    (0, "", false),
+                    (18, "选区尺寸…", false),
                     (1, "调色…", false),
                     (2, "滤镜…", false),
                     (3, "调整输出尺寸…", false),
@@ -3358,6 +3466,8 @@ impl App {
                     15 => Act::History(1),
                     16 => Act::Tool(10),
                     17 => Act::History(-1),
+                    18 => Act::Size,
+                    n @ 20..=33 => Act::Mark((n - 20) as usize),
                     _ => Act::None,
                 });
             }
@@ -3411,49 +3521,60 @@ impl App {
             Act::UndoMark => ed.undo(),
             Act::RedoMark => ed.redo(),
             Act::Close => return self.close_editor(),
+            Act::Scroll if !ed.editing && !ed.drawn() && (ed.area.w == 0 || ed.area.h == 0) => {
+                ed.scroll_pick = true;
+                ed.tool = 0;
+                ed.flash.clear();
+            }
             Act::Scroll if ed.drawn() || ed.editing => ed.flash = "长截图需要未标注的屏幕选区".into(),
             Act::Scroll => {
+                ed.scroll_pick = false;
                 let r = ed.area.shifted(self.area.x, self.area.y);
                 if r.w < 32 || r.h < 64 || r.w as i64 * r.h as i64 > 15_000_000 {
                     ed.flash = "请调整选区，最小 32 × 64，最大 1500 万像素".into()
                 } else {
                     let m = self.area;
                     let (bar, hidden, k) = scroll_bar(m, r, screen(m.x, m.y, false).1);
-                    let stitch = Stitch::start(&ed.source.crop(ed.area)?);
-                    let (esc, f8) = unsafe {
-                        (RegisterHotKey(self.h, 5, MOD_NOREPEAT, 27), RegisterHotKey(self.h, 6, MOD_NOREPEAT, 119))
-                    };
-                    // 快捷键无效且无法显示控制条时保留原选区，用户可缩小后马上重试。
-                    if hidden && (esc == 0 || f8 == 0) {
-                        unsafe {
-                            UnregisterHotKey(self.h, 5);
-                            UnregisterHotKey(self.h, 6);
-                        }
-                        ed.flash = "快捷键冲突，请缩小选区给控制条留出空间".into();
+                    if hidden {
+                        ed.flash = "请缩小选区，为长图预览留出侧边或上下空间，再按 L".into();
+                        ed.guide = true;
                         return self.paint();
                     }
-                    let f7 = unsafe { RegisterHotKey(self.h, 7, MOD_NOREPEAT, 118) };
-                    self.scroll_start = Instant::now();
-                    self.long_hidden = hidden;
+                    let stitch = Stitch::start(&ed.source.crop(ed.area)?);
                     hide(self.h);
-                    self.ed = None;
-                    let t =
-                        unsafe { GetAncestor(WindowFromPoint(POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 }), GA_ROOT) };
-                    let mut stitch = stitch;
-                    if f7 == 0 {
-                        stitch.status = "向下滚动 · F8 完成 · Esc 取消"
+                    hide(self.tip);
+                    let t = scroll_window(r);
+                    if t.is_null() {
+                        ed.flash = "请在同一个窗口内框选滚动内容，再按 L".into();
+                        ed.guide = true;
+                        self.paint()?;
+                        show(self.h, true);
+                        return Ok(());
                     }
+                    for (id, key) in [(5, 27), (6, 119), (7, 118)] {
+                        if unsafe { RegisterHotKey(self.h, id, MOD_NOREPEAT, key) } == 0 {
+                            records::log(&self.root, &format!("长截图快捷键冲突 编号={id}"));
+                        }
+                    }
+                    self.timer(INFO, 0);
+                    self.frame_pending = false;
+                    self.scroll_start = Instant::now();
+                    self.scroll_target = pos(t);
+                    self.ed = None;
                     self.long = Some((stitch, r, t));
                     self.ui.page = Page::Long;
+                    self.ui.hot = Act::None;
                     self.area = bar;
                     self.dpi = k;
                     self.frame = None;
                     self.ui.hits.clear();
                     transfer::target(Page::Long, 0, 1., 0, 0, false);
-                    if !hidden {
-                        self.paint()?;
-                        show(self.h, false)
+                    records::log(&self.root, &format!("开始区域长截图 宽={} 高={}", r.w, r.h));
+                    if let Err(e) = self.show_scroll_frame().and_then(|_| self.paint()) {
+                        self.close();
+                        return Err(e);
                     }
+                    show(self.h, false);
                     self.timer(SNIP, 175);
                     return Ok(());
                 }
@@ -3514,11 +3635,25 @@ impl App {
         }
         self.paint()
     }
+    /// 复用鼠标穿透的浮窗，仅绘制选区外的像素。框内保持完全透明，滚轮交给底下的应用。
+    fn show_scroll_frame(&self) -> io::Result<()> {
+        let Some((s, r, _)) = &self.long else { return Ok(()) };
+        if s.stopped || self.ui.page != Page::Long {
+            hide(self.tip);
+            return Ok(());
+        }
+        let (monitor, _) = screen(r.x, r.y, false);
+        let frame = scroll_frame(monitor, *r)?;
+        frame.present(self.tip, monitor.x, monitor.y, 255)?;
+        show(self.tip, false);
+        Ok(())
+    }
     /// 停止时保留已拼好的像素。无论哪个显示器断开，都将保存和取消入口放回可见区域。
     fn stop_long(&mut self, message: &'static str) -> io::Result<()> {
         let Some((s, r, _)) = &mut self.long else { return Ok(()) };
         s.stop(message);
-        self.long_hidden = false;
+        hide(self.tip);
+        records::log(&self.root, &format!("长截图已停止 原因={message}"));
         let (work, k) = screen(r.x, r.y, true);
         let (mut bar, _, dpi) = scroll_bar(work, *r, k);
         bar.y = bar.y.clamp(work.y, (work.y + work.h - bar.h).max(work.y));
@@ -3531,14 +3666,14 @@ impl App {
     }
     fn sample(&mut self) -> io::Result<()> {
         let Some((s, r, target)) = &mut self.long else { return Ok(()) };
-        if s.stopped || s.paused {
+        if s.stopped || s.paused || self.ui.page != Page::Long {
             return Ok(());
         }
         if self.scroll_start.elapsed() >= Duration::from_secs(300) {
             return self.stop_long("已到 5 分钟上限，按 F8 完成");
         }
-        let current = unsafe { GetAncestor(WindowFromPoint(POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 }), GA_ROOT) };
-        if current != *target || current.is_null() {
+        let current = scroll_window(*r);
+        if current != *target || current.is_null() || pos(current) != self.scroll_target {
             if s.status == "窗口变化，返回原窗口继续" {
                 return Ok(());
             }
@@ -3588,14 +3723,9 @@ impl App {
             let running = !s.paused && !s.stopped;
             let selection = *r;
             let output = if matches!(a, Act::Save | Act::Edit) { Some(s.output()?) } else { None };
-            // 隐藏模式暂停后再显示控件，恢复前先隐藏，避免下一帧包含操作栏。
             self.timer(SNIP, 0);
-            if running && self.long_hidden {
-                hide(self.h)
-            } else {
-                self.paint()?;
-                show(self.h, false)
-            }
+            self.paint()?;
+            show(self.h, false);
             if running {
                 self.timer(SNIP, 175)
             }
@@ -3613,6 +3743,7 @@ impl App {
                     self.editor_dpi = k;
                     let region = [selection.x - screen.x, selection.y - screen.y, selection.w, selection.h];
                     let mut editor = Editor::existing(output, screen.w, screen.h)?;
+                    hide(self.tip);
                     editor.set_capture_region(region);
                     self.ed = Some(editor);
                     self.frame = None;
@@ -3840,6 +3971,9 @@ impl App {
     fn mouse(&mut self, m: &MSG, x: i32, y: i32) -> io::Result<()> {
         let page = self.ui.page;
         let a = hit(&self.ui.hits, x, y);
+        if a == Act::Toolbar && matches!(m.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_MBUTTONUP) {
+            return Ok(());
+        }
         if let Some(ed) = self.ed.as_mut().filter(|ed| ed.previewing()) {
             match m.message {
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if a == Act::Slider => {
@@ -3970,8 +4104,9 @@ impl App {
                         e.drag((x, y));
                         return self.paint();
                     }
-                    if e.area.w == 0 || e.lens {
-                        return self.paint();
+                    if e.area.w == 0 || e.area.h == 0 || e.lens {
+                        self.animate();
+                        return Ok(());
                     }
                 }
                 if self.pulling {
@@ -4013,6 +4148,17 @@ impl App {
                 };
                 if self.ui.hot != a || row.is_some_and(|i| i != self.ui.row) {
                     self.ui.hot = a;
+                    if page == Page::Long && a != Act::None {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.h,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            TrackMouseEvent(&mut track);
+                        }
+                    }
                     if page == Page::Rack {
                         if let Some(i) = row {
                             self.ui.row = i;
@@ -4106,6 +4252,10 @@ impl App {
                 if let Some(e) = &mut self.ed {
                     if start == Act::None {
                         e.end((x, y));
+                        if e.scroll_pick && e.area.w > 0 && e.area.h > 0 {
+                            e.scroll_pick = false;
+                            return self.edit_action(Act::Scroll);
+                        }
                         return self.paint();
                     }
                 }
@@ -4223,7 +4373,9 @@ impl App {
                 DATES => self.accept_dates()?,
                 PULSE => self.pulse()?,
                 INFO => {
-                    hide(self.tip);
+                    if self.ui.page != Page::Long {
+                        hide(self.tip);
+                    }
                     self.timer(INFO, 0)
                 }
                 SAVE_PINS => self.save_pins(),
@@ -4242,7 +4394,7 @@ impl App {
                 LATER => {
                     self.timer(LATER, 0);
                     if !self.captured {
-                        self.capture()?
+                        self.capture(1)?
                     }
                 }
                 CLICK => {
@@ -4283,7 +4435,7 @@ impl App {
                 if !self.captured {
                     match m.wParam {
                         1 => self.toggle()?,
-                        2 => self.capture()?,
+                        2 => self.capture(1)?,
                         3 => {
                             self.open(Page::Search)?;
                             self.action(Act::Query)?
@@ -4291,19 +4443,26 @@ impl App {
                         4 => self.paste()?,
                         _ => {}
                     }
-                } else if self.ed.is_some() && self.long.is_some() {
-                    match m.wParam {
-                        5 => self.close_editor()?,
-                        6 => self.edit_action(Act::Copy)?,
-                        _ => {}
-                    }
                 } else if self.long.is_some() {
-                    if m.wParam == 5 {
-                        self.close()
-                    } else if m.wParam == 7 {
-                        self.scroll_action(Act::Pause)?
-                    } else if m.wParam == 6 {
-                        self.scroll_action(Act::Copy)?
+                    // 用户若已把 F7/F8 设为截图或展开键，采集期间复用原来的注册。
+                    let id = match (m.wParam, m.lParam as u32 & 15, (m.lParam as u32) >> 16) {
+                        (1 | 2, 0, 118) => 7,
+                        (1 | 2, 0, 119) => 6,
+                        _ => m.wParam,
+                    };
+                    if self.ed.is_some() {
+                        match id {
+                            5 => self.close_editor()?,
+                            6 => self.edit_action(Act::Copy)?,
+                            _ => {}
+                        }
+                    } else {
+                        match id {
+                            5 => self.close(),
+                            7 => self.scroll_action(Act::Pause)?,
+                            6 => self.scroll_action(Act::Copy)?,
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -4324,6 +4483,12 @@ impl App {
                 if let Some(ed) = &mut self.ed {
                     ed.comparing = false
                 }
+                self.paint()?
+            }
+            windows_sys::Win32::UI::Controls::WM_MOUSELEAVE
+                if self.ui.page == Page::Long && self.ui.hot != Act::None =>
+            {
+                self.ui.hot = Act::None;
                 self.paint()?
             }
             WM_KEYDOWN => self.key(m.wParam)?,
@@ -4525,6 +4690,30 @@ mod command_tests {
         }
     }
     #[test]
+    fn scroll_mask_and_dock_never_touch_selection() {
+        let _runtime = paint::Runtime::start().unwrap();
+        let screen = rect(-1280, 190, 1280, 820);
+        for region in [rect(-1280, 190, 610, 820), rect(-1150, 210, 1070, 540), rect(-500, 190, 500, 660)] {
+            let mask = scroll_frame(screen, region).unwrap();
+            let pixels = mask.pixels();
+            for row in region.y..region.y + region.h {
+                let i = ((row - screen.y) * screen.w + region.x - screen.x) as usize;
+                assert!(pixels[i..i + region.w as usize].iter().all(|p| *p == 0));
+            }
+            assert!(pixels.contains(&0xff20b28b));
+            let (bar, hidden, _) = scroll_bar(screen, region, 1.5);
+            assert!(!hidden);
+            assert!(
+                bar.x + bar.w <= region.x
+                    || bar.y + bar.h <= region.y
+                    || bar.x >= region.x + region.w
+                    || bar.y >= region.y + region.h
+            );
+        }
+        assert!(scroll_frame(screen, rect(-1300, 190, 100, 100)).is_err());
+        assert!(scroll_bar(screen, screen, 1.5).1);
+    }
+    #[test]
     fn cleanup_dates() {
         for day in ["2000-02-29", "2024-02-29", "2026-12-31"] {
             assert!(valid_date(day))
@@ -4541,6 +4730,10 @@ mod command_tests {
         }
         assert_eq!(parse_hotkey(" shift + ctrl + f10 ", other).unwrap(), (121, 6));
         assert_eq!(parse_hotkey("F1", other).unwrap(), (112, 0));
+        for binding in [(112, 0), (83, 3), (81, 6), (135, 9)] {
+            let label = desk::key_label(binding.0, binding.1);
+            assert_eq!(parse_hotkey(&label, (84, 3)).unwrap(), binding)
+        }
     }
     #[test]
     fn forward_exact_commands() {

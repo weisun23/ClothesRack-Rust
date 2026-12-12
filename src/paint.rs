@@ -647,6 +647,29 @@ impl Canvas {
             Ok(c)
         }
     }
+    /// 仅读取选区内的像素，按小窗尺寸取样。长图滚动时避免反复分配整张导出位图。
+    pub fn thumbnail(pixels: &[u32], stride: usize, src: Area, bounds: Area) -> io::Result<Self> {
+        check(
+            stride > 0
+                && src.x >= 0
+                && src.y >= 0
+                && src.w > 0
+                && src.h > 0
+                && (src.x + src.w) as usize <= stride
+                && (src.y + src.h) as usize <= pixels.len() / stride,
+        )?;
+        let fit = bounds.fit(src.w, src.h);
+        let mut out = Self::new(fit.w, fit.h)?;
+        let dst = out.data();
+        let sample = |i: i32, size: i32, target: i32| ((i * 2 + 1) * size / (target * 2)).min(size - 1) as usize;
+        for y in 0..fit.h {
+            let base = (src.y as usize + sample(y, src.h, fit.h)) * stride + src.x as usize;
+            for x in 0..fit.w {
+                dst[(y * fit.w + x) as usize] = pixels[base + sample(x, src.w, fit.w)];
+            }
+        }
+        Ok(out)
+    }
     pub fn crop(&self, r: Area) -> io::Result<Self> {
         check(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0 && r.x + r.w <= self.w && r.y + r.h <= self.h)?;
         let mut c = Self::new(r.w, r.h)?;

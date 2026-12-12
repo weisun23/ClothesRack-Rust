@@ -65,6 +65,8 @@ pub enum Act {
     Migrate,
     Root,
     Key,
+    CaptureKey,
+    Toolbar,
     Copy,
     Save,
     Mark(usize),
@@ -841,19 +843,23 @@ impl Ui {
         btn(c, Act::Go(Page::Rack), rect(24, 497, 139, 39), "展开挂架", true);
         btn(c, Act::Close, rect(761, 29, 37, 34), "×", false);
         if p == Page::Settings {
-            btn(c, Act::Display, rect(413, 29, 105, 34), "显示器", false);
-            btn(c, Act::More, rect(529, 29, 101, 34), "更多设置", false);
-            btn(c, Act::Update, rect(641, 29, 108, 34), "检查更新", false);
+            let key = key_label(s.capture_key, s.capture_mod);
+            let label = if s.shortcuts { format!("截图键  {key}") } else { "截图键  已关闭".into() };
+            btn(c, Act::CaptureKey, rect(331, 29, 166, 34), &label, false);
+            btn(c, Act::Display, rect(505, 29, 72, 34), "显示器", false);
+            btn(c, Act::More, rect(585, 29, 78, 34), "更多设置", false);
+            btn(c, Act::Update, rect(671, 29, 80, 34), "检查更新", false);
         } else if undo && matches!(p, Page::Images | Page::Texts | Page::Search) {
             btn(c, Act::Undo, rect(656, 29, 94, 34), "撤销", false);
         } else if p == Page::Home {
-            btn(c, Act::Display, rect(622, 29, 126, 34), "显示器", false);
+            btn(c, Act::Scroll, rect(508, 29, 126, 34), "滚动长截图", true);
+            btn(c, Act::Display, rect(646, 29, 102, 34), "显示器", false);
         }
         c.fill(rect(204, 83, 592, 1), HAIR);
         match p {
             Page::Home => {
                 let actions = [
-                    (Act::Capture, "区域截图", "框选、标注、长截图"),
+                    (Act::Capture, "区域截图", "框选、标注、取色"),
                     (Act::Pin, "剪贴板贴图", "图片、文字或色卡"),
                     (Act::File, "添加文件", "图片、文件或快捷方式"),
                     (Act::Folder, "挂载文件夹", "快速打开常用目录"),

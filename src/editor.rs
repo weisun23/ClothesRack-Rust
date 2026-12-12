@@ -5,22 +5,6 @@ use crate::{
     paint::*,
 };
 use std::{io, rc::Rc};
-pub const TOOLS: [&str; 14] = [
-    "选区",
-    "矩形",
-    "椭圆",
-    "直线",
-    "箭头",
-    "画笔",
-    "高亮",
-    "文字",
-    "马赛克",
-    "模糊",
-    "白板",
-    "折线",
-    "橡皮擦",
-    "多边形",
-];
 const COLORS: [u32; 6] = [0xffe74d44, 0xff2973db, 0xff219563, 0xffedb12c, WHITE, 0xff202e3d];
 #[derive(Clone)]
 struct Mark {
@@ -222,6 +206,8 @@ pub struct Editor {
     moving: Option<(usize, Mark)>,
     pub lens: bool,
     pub pick_only: bool,
+    /// 从长截图入口开始时，首次有效框选后直接切换到滚动采集。
+    pub scroll_pick: bool,
     pub elements: bool,
     pub screen: Area,
     pub parents: Vec<HWND>,
@@ -266,6 +252,7 @@ impl Editor {
             moving: None,
             lens: false,
             pick_only: false,
+            scroll_pick: false,
             elements: false,
             screen: Area::default(),
             parents: vec![],
@@ -312,9 +299,9 @@ impl Editor {
         let Some((i, &parent)) = self.candidates.iter().enumerate().find(|(_, a)| a.hit(p.0, p.1)) else {
             return Area::default();
         };
-        if self.elements {
+        if self.elements || self.scroll_pick {
             if let Some(&h) = self.parents.get(i) {
-                return native::child_bounds(h, self.screen, p, parent);
+                return native::child_bounds(h, self.screen, p, parent, self.scroll_pick && !self.elements);
             }
         }
         parent
@@ -648,6 +635,9 @@ impl Editor {
     }
     pub fn begin(&mut self, pos: (i32, i32), label: String) {
         self.flash.clear();
+        if !self.pick_only {
+            self.lens = false;
+        }
         let old_selected = self.selected.take();
         if self.tool == 0 {
             if let Some(i) = old_selected.filter(|&i| matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14)) {
@@ -802,6 +792,9 @@ impl Editor {
         }
         if self.start.is_some() && self.pending.is_none() && self.area.w < 3 && self.area.h < 3 && !self.editing {
             self.area = self.suggested(p);
+            if self.area.w == 0 {
+                self.flash = "未识别到窗口，请拖动框选".into()
+            }
         }
         self.start = None;
         self.guide = true;
@@ -1149,6 +1142,23 @@ impl Editor {
         }
         self.apply(c);
         let (w, h) = (c.w, c.h);
+        let r = self.area;
+        // 从画好的内容取样，选框、放大镜、工具栏均不进入预览或导出图。
+        let preview = if !self.editing && self.guide && !self.busy() && r.w > 0 && r.h > 0 && !self.lens {
+            let k = dpi.min(2.);
+            let (pw, ph) = ((180. * k) as i32, (142. * k) as i32);
+            let x = if r.x + r.w + pw + 28 <= w { r.x + r.w + 14 } else { r.x - pw - 14 };
+            let y = r.y.clamp(8, (h - ph - 8).max(8));
+            // 右侧的缩略卡与工具条分居选区两侧；左侧时给向左展开的工具条留出高度。
+            if x >= 8 && y + ph + 6 <= h && (x > r.x || y + ph <= r.y + r.h) && !self.previewing() {
+                let slot = rect(x + 9, y + 9, pw - 18, ph - 9 - (31. * k) as i32);
+                Canvas::thumbnail(c.pixels(), w as usize, r, slot).ok().map(|pic| (pic, slot, rect(x, y, pw, ph)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(i) = self.selected.filter(|_| self.guide && !self.busy() && !self.previewing()) {
             let m = &self.marks[i];
             c.outline(m.bounds().inset(-3), false, 1., BLUE);
@@ -1156,8 +1166,6 @@ impl Editor {
                 handles(c, m.bounds())
             }
         }
-        let r = self.area;
-
         if r.w == 0 || r.h == 0 {
             let suggested = self.suggested(self.pointer);
             if suggested.w == 0 || self.start.is_some() {
@@ -1171,30 +1179,36 @@ impl Editor {
                 ] {
                     c.fill(a, 0x7709121d)
                 }
-                c.outline(suggested, false, 2., BLUE)
+                c.outline(suggested.inset(1), false, 3., 0xff2791ff);
+                let name = if self.elements {
+                    "控件"
+                } else if self.scroll_pick {
+                    "滚动区"
+                } else {
+                    "窗口"
+                };
+                let badge = rect(
+                    suggested.x.clamp(0, (w - 196).max(0)),
+                    if suggested.y >= 40 { suggested.y - 36 } else { suggested.y + 7 },
+                    190,
+                    30,
+                );
+                c.rounded(badge, 7, BLUE);
+                c.text(&format!("{name}   {} × {}", suggested.w, suggested.h), badge, 14, WHITE, true, true);
             }
             let hint = rect(w / 2 - 253, 32, 506, 43);
             c.rounded(hint, 14, 0xe5182a40);
             let msg = if !self.flash.is_empty() {
                 self.flash.as_str()
+            } else if self.scroll_pick {
+                "长截图    单击选取滚动区或拖动框选    Esc 取消"
             } else if self.elements {
                 "控件识别    Tab 切换窗口    拖动框选    Esc 取消"
             } else {
                 "单击窗口    Tab 选控件    拖动框选    C 取色    Esc 取消"
             };
             c.text(msg, hint, 16, WHITE, true, true);
-            if self.lens {
-                draw_lens(c, &self.source, self.pointer);
-                return;
-            }
-            let (x, y) = self.pointer;
-            if self.source.area().hit(x, y) {
-                let col = self.source.pixels()[(y * w + x) as usize];
-                let tip = rect((x + 20).min(w - 174), (y + 22).min(h - 47), 165, 39);
-                c.rounded(tip, 9, INK);
-                c.rounded(rect(tip.x + 8, tip.y + 8, 23, 23), 6, col);
-                c.text(&format!("#{:06X}", col & 0xffffff), tip.shifted(12, 0), 15, WHITE, true, true)
-            }
+            draw_lens(c, &self.source, self.pointer, dpi);
             return;
         }
         for a in [
@@ -1205,8 +1219,18 @@ impl Editor {
         ] {
             c.fill(a, 0x770b1726)
         }
-        if self.lens {
-            draw_lens(c, &self.source, self.pointer)
+        if let Some((pic, slot, card)) = preview {
+            c.card(card);
+            c.rounded(slot, 5, 0xffeaf0f7);
+            c.blit(&pic, slot.fit(pic.w, pic.h));
+            c.text(
+                "选区预览",
+                rect(card.x, slot.y + slot.h, card.w, card.y + card.h - slot.y - slot.h),
+                (12. * dpi.min(2.)) as i32,
+                MUTED,
+                true,
+                true,
+            );
         }
         c.outline(r, false, 2., 0xff419bff);
         if self.tool == 0 && self.guide && !self.busy() && !self.previewing() {
@@ -1216,11 +1240,15 @@ impl Editor {
         let (rw, rh) = self.current_size();
         c.rounded(badge, 7, INK);
         c.text(&format!("{rw} × {rh}"), badge, 14, WHITE, true, true);
+        if self.lens || !self.editing && self.start.is_some() && self.tool == 0 && self.moving.is_none() {
+            draw_lens(c, &self.source, self.pointer, dpi);
+        }
         if !self.guide || self.start.is_some() {
             return;
         }
         // 图片、指针和选区始终使用物理像素，只对工具条应用系统缩放。
-        let k = dpi.min(w as f32 / 842.).min(h as f32 / 210.).max(0.1);
+        let min_w = if self.previewing() { 842. } else { 588. };
+        let k = dpi.min(w as f32 / min_w).min(h as f32 / 210.).max(0.1);
         c.scale(k);
         self.toolbar(c, hits, hot, k);
         c.scale(1.);
@@ -1236,18 +1264,27 @@ impl Editor {
     fn toolbar(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, k: f32) {
         let unit = |x: i32| (x as f32 / k).round() as i32;
         let (w, h) = (unit(c.w), unit(c.h));
-        let bw = 1012.min(w - 14);
-        let x = (unit(self.area.x + self.area.w / 2) - bw / 2).clamp(7, (w - 7 - bw).max(7));
+        let selected = self.selected.map(|i| &self.marks[i]);
+        let aux = selected.is_some()
+            || !matches!(self.tool, 0 | 8 | 9 | 12)
+            || !self.flash.is_empty()
+            || !self.history_label.is_empty();
+        let (bw, bh) = if self.previewing() { (1012.min(w - 14), 94) } else { (572, 48) };
+        let x = (unit(self.area.x + self.area.w) - bw).clamp(7, (w - 7 - bw).max(7));
         let bottom = unit(self.area.y + self.area.h);
         let top = unit(self.area.y);
-        let y = if bottom + 108 <= h {
-            bottom + 8
-        } else if top > 108 {
-            top - 102
+        let space = bh + if aux && !self.previewing() { 50 } else { 0 } + 16;
+        let below = bottom + space <= h || (top < space && h - bottom > top);
+        let y = if below {
+            (bottom + 10).min(h - space + 8)
+        } else if top >= space {
+            top - bh - 10
         } else {
-            h - 102
+            h - bh - 9
         };
-        c.card(rect(x, y, bw, 94));
+        c.card(rect(x, y, bw, bh));
+        // 工具条留白与禁用按钮不能被当成新的框选起点。
+        hits.push((rect(x, y, bw, bh), Act::Toolbar));
         if let Some(p) = &self.preview {
             let step = (bw - 14) / EFFECTS.len() as i32;
             for (i, label) in EFFECTS.iter().enumerate() {
@@ -1280,85 +1317,252 @@ impl Editor {
             button(c, hits, Act::Apply, rect(x + bw - 102, y + 49, 91, 36), "应用", true, hot);
             return;
         }
-        let step = (bw - 14) / TOOLS.len() as i32;
-        for (i, name) in TOOLS.iter().enumerate() {
-            button(
-                c,
-                hits,
-                Act::Mark(i),
-                rect(x + 8 + i as i32 * step, y + 8, step - 3, 36),
-                name,
-                i == self.tool || i == 10 && self.white,
-                hot,
-            )
-        }
-        for (i, col) in COLORS.iter().enumerate() {
-            let r = rect(x + 13 + i as i32 * 26, y + 57, 20, 20);
-            c.rounded(r, 10, if i == self.color { BLUE } else { HAIR });
-            c.rounded(r.inset(3), 8, *col);
-            hits.push((r, Act::Color(i)));
-        }
-        let step = (bw - 184) / 10;
-        for (i, (act, name)) in [
-            (Act::UndoMark, "撤销"),
-            (Act::RedoMark, "重做"),
-            (Act::Size, "尺寸"),
-            (Act::More, "更多"),
-            (Act::Tool(1), "调色"),
-            (Act::Save, "另存"),
-            (Act::Scroll, "长截图"),
-            (Act::Pin, "贴图"),
-            (Act::Close, "取消"),
-            (Act::Copy, "复制"),
+        let output = if self.file_mode { Act::Finish } else { Act::Copy };
+        let title = if self.pin_edit {
+            "应用到贴图"
+        } else if self.file_mode || self.long_mode {
+            "完成"
+        } else {
+            "复制截图"
+        };
+        let mut hint = None;
+        let mut left = x + 7;
+        let extra = if !self.editing { Act::Scroll } else { Act::Tool(1) };
+        for (i, (a, label)) in [
+            (Act::Mark(0), "选区  V"),
+            (Act::Mark(1), "矩形  F"),
+            (Act::Mark(2), "椭圆  O"),
+            (Act::Mark(4), "箭头  A"),
+            (Act::Mark(5), "画笔  B"),
+            (Act::Mark(7), "文字  T"),
+            (Act::Mark(8), "马赛克  M"),
+            (Act::More, "更多工具"),
+            (Act::UndoMark, "撤销  Ctrl+Z"),
+            (Act::RedoMark, "重做  Ctrl+Y"),
+            (extra, if self.editing { "调色" } else { "滚动长截图  L" }),
+            (Act::Pin, "贴图  F3"),
+            (Act::Save, "另存为  Ctrl+S"),
+            (Act::Close, if self.long_mode { "返回  Esc" } else { "取消  Esc" }),
+            (output, title),
         ]
         .into_iter()
         .enumerate()
         {
-            let (act, name) = if self.editing && act == Act::Scroll { (Act::Tool(2), "滤镜") } else { (act, name) };
-            let (act, name) = if self.file_mode && act == Act::Copy { (Act::Finish, "完成") } else { (act, name) };
-            let name = match act {
-                Act::Copy if self.pin_edit => "应用",
-                Act::Close if self.long_mode => "返回",
-                Act::Copy if self.long_mode => "完成",
-                _ => name,
+            if matches!(i, 8 | 10 | 13) {
+                c.fill(rect(left + 4, y + 13, 1, 22), HAIR);
+                left += 11;
+            }
+            let r = rect(left, y + 7, 34, 34);
+            let active =
+                a == Act::Mark(self.tool) || a == Act::More && (matches!(self.tool, 3 | 6 | 9..=13) || self.white);
+            let enabled = match a {
+                Act::UndoMark => !self.undo.is_empty() || self.pending.is_some(),
+                Act::RedoMark => !self.redo.is_empty(),
+                _ => true,
             };
-            button(
-                c,
-                hits,
-                act,
-                rect(x + 174 + i as i32 * step, y + 50, step - 3, 36),
-                name,
-                matches!(act, Act::Copy | Act::Finish),
-                hot,
-            )
+            icon_button(c, hits, r, a, hot, active, enabled);
+            if hot == a && enabled {
+                hint = Some((r, if a == Act::Scroll && self.drawn() { "撤销标注后可截长图" } else { label }));
+            }
+            left += 35;
         }
-        let bar_y = if y + 145 < h && y >= bottom || y < 48 { y + 99 } else { y - 45 };
-        if self.selected.is_none() && (!self.flash.is_empty() || !self.history_label.is_empty()) {
-            let a = rect(x, bar_y, bw, 34);
-            c.rounded(a, 8, INK);
-            c.text(if self.flash.is_empty() { &self.history_label } else { &self.flash }, a, 14, WHITE, false, true)
-        } else if let Some(i) = self.selected {
-            let mark = &self.marks[i];
-            let label = TOOLS.get(mark.kind).copied().unwrap_or("插图");
-            let width = if mark.kind == 7 { 463 } else { 322 };
-            let left = x + (bw - width) / 2;
-            c.card(rect(left, bar_y, width, 40));
-            c.text(&format!("已选 · {label}"), rect(left + 5, bar_y, 98, 40), 13, BLUE, true, true);
-            let mut bx = left + 103;
-            for (a, t) in [
-                (Act::Edit, "改文字"),
-                (Act::RotateText, "转向"),
-                (Act::Tool(11), "复制一份"),
-                (Act::Delete, "删除"),
+        let bar_y = if below { y + bh + 6 } else { y - 46 };
+        let kind = selected.map_or(self.tool, |v| v.kind);
+        let colors = matches!(kind, 1..=7 | 11 | 13);
+        if selected.is_some() || colors {
+            let actions = [
+                (Act::Edit, "修改文字  F2"),
+                (Act::RotateText, "旋转文字  Ctrl+R"),
+                (Act::Tool(11), "复制标注  Ctrl+D"),
+                (Act::Delete, "删除  Del"),
                 (Act::Tool(12), "取消选择"),
-            ] {
-                if mark.kind != 7 && matches!(a, Act::Edit | Act::RotateText) {
-                    continue;
+            ];
+            let n = if selected.is_none() {
+                0
+            } else if kind == 7 {
+                5
+            } else {
+                3
+            };
+            let width = 16 + if colors { 154 } else { 0 } + n * 34;
+            let mut bx = x + 8;
+            c.card(rect(x, bar_y, width, 40));
+            hits.push((rect(x, bar_y, width, 40), Act::Toolbar));
+            if colors {
+                let ink = selected.map_or(COLORS[self.color], |m| m.ink);
+                for (i, &col) in COLORS.iter().enumerate() {
+                    let r = rect(bx, bar_y + 9, 22, 22);
+                    c.rounded(r, 11, if ink == col || hot == Act::Color(i) { BLUE } else { HAIR });
+                    c.rounded(r.inset(2), 9, WHITE);
+                    c.rounded(r.inset(3), 8, col);
+                    hits.push((r, Act::Color(i)));
+                    bx += 25
                 }
-                button(c, hits, a, rect(bx, bar_y + 5, 66, 30), t, false, hot);
-                bx += 71
+                bx += 4;
+            }
+            for &(a, label) in actions.iter().skip((5 - n) as usize) {
+                let r = rect(bx, bar_y + 4, 32, 32);
+                icon_button(c, hits, r, a, hot, false, true);
+                if hot == a {
+                    hint = Some((r, label))
+                }
+                bx += 34
             }
         }
+        if let Some((r, label)) = hint {
+            let width = 24 + label.chars().map(|v| if v.is_ascii() { 8 } else { 14 }).sum::<i32>();
+            let tx = (r.x + r.w / 2 - width / 2).clamp(5, w - width - 5);
+            let ty = if r.y < y {
+                (r.y - 40).max(4)
+            } else if r.y > y + bh {
+                (r.y + 39).min(h - 35)
+            } else if below && y > 42 || y + bh + 40 > h {
+                y - 37
+            } else {
+                y + bh + 6
+            };
+            let r = rect(tx, ty, width, 31);
+            c.rounded(r, 7, INK);
+            c.text(label, r, 13, WHITE, false, true)
+        } else if !self.flash.is_empty() || !self.history_label.is_empty() {
+            let a =
+                if selected.is_some() || colors { rect(x + 350, bar_y, bw - 350, 36) } else { rect(x, bar_y, bw, 36) };
+            c.rounded(a, 8, INK);
+            c.text(if self.flash.is_empty() { &self.history_label } else { &self.flash }, a, 13, WHITE, false, true)
+        }
+    }
+}
+/// 用逻辑像素绘制工具图形，避免系统符号字体差异。禁用态不参与命中。
+pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, active: bool, enabled: bool) {
+    let primary = matches!(a, Act::Copy | Act::Finish);
+    let danger = matches!(a, Act::Close | Act::Delete);
+    let color = if !enabled {
+        0xffb2becc
+    } else if primary {
+        WHITE
+    } else if active || hot == a || a == Act::Scroll {
+        if danger {
+            RED
+        } else {
+            BLUE
+        }
+    } else {
+        INK
+    };
+    if enabled {
+        hits.push((r, a));
+        if primary || active || hot == a {
+            let bg = if primary {
+                if hot == a {
+                    0xff105399
+                } else {
+                    BLUE
+                }
+            } else if danger {
+                0xffffebe9
+            } else if active {
+                0xffdbeaff
+            } else {
+                PALE
+            };
+            c.rounded(r, 8, bg);
+        }
+    }
+    let (x, y) = (r.x + r.w / 2 - 10, r.y + r.h / 2 - 10);
+    let line = |c: &mut Canvas, p: &[(i32, i32)]| {
+        let points: Vec<_> = p.iter().map(|(u, v)| (x + u, y + v)).collect();
+        c.stroke(&points, 1.85, color);
+    };
+    match a {
+        Act::Mark(0) => {
+            line(c, &[(2, 3), (8, 18), (10, 11), (18, 9), (2, 3)]);
+            line(c, &[(11, 11), (17, 18)])
+        }
+        Act::Mark(1) | Act::Mark(2) => c.outline(rect(x + 2, y + 3, 16, 14), a == Act::Mark(2), 1.9, color),
+        Act::Mark(4) => {
+            line(c, &[(3, 17), (17, 3)]);
+            line(c, &[(7, 3), (17, 3), (17, 13)]);
+        }
+        Act::Mark(5) | Act::Edit => {
+            line(c, &[(2, 18), (4, 12), (14, 2), (18, 6), (8, 16), (2, 18)]);
+            line(c, &[(11, 5), (15, 9)]);
+        }
+        Act::Mark(7) => {
+            line(c, &[(3, 6), (3, 3), (17, 3), (17, 6)]);
+            line(c, &[(10, 3), (10, 17)]);
+            line(c, &[(7, 17), (13, 17)]);
+        }
+        Act::Mark(8) => {
+            for j in 0..3 {
+                for i in 0..3 {
+                    c.rounded(
+                        rect(x + 2 + i * 6, y + 2 + j * 6, 5, 5),
+                        1,
+                        if (i + j) % 2 == 0 { color } else { 0xffa0b7cd },
+                    )
+                }
+            }
+        }
+        Act::More => {
+            for i in [1, 8, 15] {
+                c.rounded(rect(x + i, y + 8, 4, 4), 2, color)
+            }
+        }
+        Act::UndoMark | Act::RedoMark | Act::RotateText => {
+            let rev = a != Act::UndoMark;
+            let points =
+                |p: &[(i32, i32)]| p.iter().map(|&(u, v)| (if rev { 20 - u } else { u }, v)).collect::<Vec<_>>();
+            line(c, &points(&[(7, 3), (2, 8), (7, 13)]));
+            line(c, &points(&[(2, 8), (12, 8), (15, 9), (17, 11), (18, 14), (18, 17)]));
+            if a == Act::RotateText {
+                line(c, &[(7, 16), (14, 16)])
+            }
+        }
+        Act::Scroll => {
+            line(c, &[(7, 2), (2, 2), (2, 18), (7, 18)]);
+            line(c, &[(13, 2), (18, 2), (18, 18), (13, 18)]);
+            line(c, &[(10, 3), (10, 15)]);
+            line(c, &[(7, 12), (10, 15), (13, 12)]);
+        }
+        Act::Tool(1) => {
+            for (v, u) in [(4, 12), (10, 6), (16, 13)] {
+                line(c, &[(2, v), (18, v)]);
+                c.rounded(rect(x + u - 2, y + v - 2, 5, 5), 2, color)
+            }
+        }
+        Act::Pin => {
+            line(c, &[(10, 1), (19, 10), (16, 10), (12, 14), (12, 18), (2, 8), (6, 8), (10, 4), (10, 1)]);
+            line(c, &[(7, 13), (2, 18)])
+        }
+        Act::Save => {
+            line(c, &[(10, 1), (10, 13)]);
+            line(c, &[(5, 8), (10, 13), (15, 8)]);
+            line(c, &[(2, 13), (2, 18), (18, 18), (18, 13)]);
+        }
+        Act::Close | Act::Tool(12) => {
+            line(c, &[(4, 4), (16, 16)]);
+            line(c, &[(4, 16), (16, 4)])
+        }
+        Act::Copy | Act::Finish => line(c, &[(2, 10), (8, 16), (18, 4)]),
+        Act::Tool(11) => {
+            c.outline(rect(x + 6, y + 6, 12, 12), false, 1.7, color);
+            line(c, &[(13, 3), (13, 1), (2, 1), (2, 13), (3, 13)])
+        }
+        Act::Delete => {
+            line(c, &[(2, 5), (18, 5)]);
+            line(c, &[(4, 5), (5, 18), (15, 18), (16, 5)]);
+            line(c, &[(7, 2), (13, 2)]);
+            for u in [8, 12] {
+                line(c, &[(u, 8), (u, 15)])
+            }
+        }
+        Act::Pause if active => line(c, &[(5, 2), (18, 10), (5, 18), (5, 2)]),
+        Act::Pause => {
+            for u in [5, 12] {
+                c.rounded(rect(x + u, y + 2, 3, 16), 1, color)
+            }
+        }
+        _ => {}
     }
 }
 fn handles(c: &mut Canvas, r: Area) {
@@ -1372,31 +1576,67 @@ fn handles(c: &mut Canvas, r: Area) {
         }
     }
 }
-pub fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32)) {
+/// 框选前、拖动中默认显示原始像素。靠近边缘时在光标另一侧显示，导出只读底图。
+fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32) {
     if !source.area().hit(x, y) {
         return;
     }
-    let a = rect(
-        if x + 180 < c.w { x + 17 } else { (x - 172).max(0) },
-        if y + 207 < c.h { y + 17 } else { (y - 204).max(0) },
-        155,
-        187,
-    );
-    c.rounded(a, 9, INK);
+    let k = dpi.min(c.w as f32 / 214.).min(c.h as f32 / 196.).max(0.1);
+    let (w, h) = ((c.w as f32 / k) as i32, (c.h as f32 / k) as i32);
+    let (mx, my) = ((x as f32 / k) as i32, (y as f32 / k) as i32);
+    let left = if mx + 208 <= w { mx + 19 } else { (mx - 203).max(4) };
+    let top = if my + 188 <= h { my + 21 } else { (my - 184).max(4) };
+    c.scale(k);
+    let a = rect(left, top, 184, 160);
+    c.shadow(a, 11);
+    c.rounded(a, 11, 0xff16283c);
     let pixels = source.pixels();
-    for j in -6..=6 {
-        for i in -6..=6 {
-            let k = (y + j).clamp(0, source.h - 1) * source.w + (x + i).clamp(0, source.w - 1);
-            c.fill(rect(a.x + 6 + (i + 6) * 11, a.y + 6 + (j + 6) * 11, 10, 10), pixels[k as usize])
+    let col = pixels[(y * source.w + x) as usize] & 0xffffff;
+    let (cx, cy) = (left + 92, top + 63);
+    let grid = rect(cx - 85, cy - 55, 170, 110);
+    // 采样 17 × 11 邻域，边界外留暗色，不重复边缘像素。
+    for j in -5..=5 {
+        for i in -8..=8 {
+            if source.area().hit(x + i, y + j) {
+                let sample = pixels[((y + j) * source.w + x + i) as usize];
+                c.fill(rect(cx + i * 10 - 5, cy + j * 10 - 5, 10, 10), sample)
+            }
         }
     }
-    c.outline(rect(a.x + 71, a.y + 71, 12, 12), false, 2., 0xffed5656);
-    let col = pixels[(y * source.w + x) as usize] & 0xffffff;
-    c.text(&format!("#{col:06X} · {x}, {y}"), rect(a.x + 1, a.y + 149, 153, 33), 12, WHITE, true, true)
+    for i in 1..17 {
+        c.fill(rect(grid.x + i * 10, grid.y, 1, grid.h), 0x44354050)
+    }
+    for j in 1..11 {
+        c.fill(rect(grid.x, grid.y + j * 10, grid.w, 1), 0x44354050)
+    }
+    c.outline(rect(cx - 6, cy - 6, 12, 12), false, 3., WHITE);
+    c.outline(rect(cx - 6, cy - 6, 12, 12), false, 1.7, BLUE);
+    c.rounded(rect(left + 9, top + 129, 20, 20), 5, WHITE);
+    c.rounded(rect(left + 10, top + 130, 18, 18), 4, col | 0xff000000);
+    c.text(&format!("#{col:06X}"), rect(left + 33, top + 121, 73, 36), 12, WHITE, true, false);
+    c.text(&format!("{x}, {y}"), rect(left + 102, top + 121, 78, 36), 11, 0xffc9d9e9, false, true);
+    c.scale(1.);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggested_window_tracks_pointer_and_drag_takes_priority() {
+        let _rt = Runtime::start().unwrap();
+        let mut ed = Editor::new(Canvas::new(900, 600).unwrap(), false);
+        let front = rect(200, 85, 425, 270);
+        let behind = rect(32, 55, 608, 429);
+        ed.candidates = vec![front, behind];
+        assert_eq!(ed.suggested((38, 123)), behind);
+        assert_eq!(ed.suggested((271, 122)), front);
+        assert_eq!(ed.suggested((823, 254)), Area::default());
+        ed.begin((270, 121), String::new());
+        ed.end((271, 122));
+        assert_eq!(ed.area, front);
+        ed.begin((70, 112), String::new());
+        ed.end((500, 360));
+        assert_eq!(ed.area, rect(70, 112, 430, 248));
+    }
     #[test]
     fn window_and_bounds() {
         let _rt = Runtime::start().unwrap();
@@ -1506,7 +1746,9 @@ mod tests {
                         target.area().hit(r.x, r.y) && target.area().hit(r.x + r.w - 1, r.y + r.h - 1),
                         "{w} × {h} {a:?} {r:?}"
                     );
-                    assert_eq!(crate::desk::hit(&hits, r.x + r.w / 2, r.y + r.h / 2), *a)
+                    if *a != Act::Toolbar {
+                        assert_eq!(crate::desk::hit(&hits, r.x + r.w / 2, r.y + r.h / 2), *a)
+                    }
                 }
                 assert_eq!(ed.export().unwrap().area(), photo.area())
             }

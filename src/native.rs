@@ -51,6 +51,7 @@ pub fn cursor() -> (i32, i32) {
 }
 /// 截图覆盖层出现前记录本屏可见窗口，按前后层级取第一个命中项，忽略自身窗口和系统桌面。
 pub fn candidates(screen: Area) -> Vec<(HWND, Area)> {
+    use windows_sys::Win32::Graphics::Dwm::*;
     unsafe {
         let mut out = vec![];
         let mut h = GetTopWindow(null_mut());
@@ -59,6 +60,7 @@ pub fn candidates(screen: Area) -> Vec<(HWND, Area)> {
                 break;
             }
             let mut pid = 0;
+            let mut cloaked = 0u32;
             GetWindowThreadProcessId(h, &mut pid);
             if pid != std::process::id()
                 && IsWindowVisible(h) != 0
@@ -66,7 +68,27 @@ pub fn candidates(screen: Area) -> Vec<(HWND, Area)> {
                 && h != GetShellWindow()
                 && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0
             {
-                let r = pos(h);
+                // 隐藏的虚拟桌面窗口仍可能带 WS_VISIBLE。DWM 的可见边界不包含透明缩放边框。
+                let mut bounds: RECT = zeroed();
+                if DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4) >= 0
+                    && cloaked != 0
+                {
+                    h = GetWindow(h, GW_HWNDNEXT);
+                    continue;
+                }
+                let r = if DwmGetWindowAttribute(
+                    h,
+                    DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                    (&mut bounds as *mut RECT).cast(),
+                    size_of::<RECT>() as u32,
+                ) >= 0
+                    && bounds.right > bounds.left
+                    && bounds.bottom > bounds.top
+                {
+                    rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top)
+                } else {
+                    pos(h)
+                };
                 let x = (r.x - screen.x).max(0);
                 let y = (r.y - screen.y).max(0);
                 let w = (r.x + r.w - screen.x).min(screen.w) - x;
@@ -81,12 +103,37 @@ pub fn candidates(screen: Area) -> Vec<(HWND, Area)> {
     }
 }
 /// 用保存的父窗口句柄逐层命中，限制深度且不穿越遮挡的顶层窗口。
-pub fn child_bounds(mut h: HWND, screen: Area, p: (i32, i32), mut parent: Area) -> Area {
+pub fn child_bounds(mut h: HWND, screen: Area, p: (i32, i32), mut parent: Area, scrolling: bool) -> Area {
     unsafe {
+        let mut viewport = parent;
+        let mut scrollable = None;
         for _ in 0..16 {
             let mut pt = POINT { x: screen.x + p.0, y: screen.y + p.1 };
             if h.is_null() || ScreenToClient(h, &mut pt) == 0 {
                 break;
+            }
+            if scrolling {
+                // 滚动区只取客户区，优先使用带纵向滚动条的容器，避免吸附到行内小按钮。
+                let mut client: RECT = zeroed();
+                let mut origin = POINT { x: 0, y: 0 };
+                if GetClientRect(h, &mut client) != 0 && ClientToScreen(h, &mut origin) != 0 {
+                    let left = origin.x - screen.x;
+                    let top = origin.y - screen.y;
+                    let x = parent.x.max(left);
+                    let y = parent.y.max(top);
+                    let r = rect(
+                        x,
+                        y,
+                        (left + client.right).min(parent.x + parent.w) - x,
+                        (top + client.bottom).min(parent.y + parent.h) - y,
+                    );
+                    if r.w >= 128 && r.h >= 120 && r.hit(p.0, p.1) {
+                        viewport = r;
+                        if GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_VSCROLL != 0 {
+                            scrollable = Some(r)
+                        }
+                    }
+                }
             }
             let child = ChildWindowFromPointEx(h, pt, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT | CWP_SKIPDISABLED);
             if child.is_null() || child == h {
@@ -102,8 +149,12 @@ pub fn child_bounds(mut h: HWND, screen: Area, p: (i32, i32), mut parent: Area) 
             h = child;
             parent = next;
         }
+        if scrolling {
+            scrollable.unwrap_or(viewport)
+        } else {
+            parent
+        }
     }
-    parent
 }
 pub fn device(x: i32, y: i32) -> String {
     unsafe {
@@ -465,6 +516,10 @@ pub fn date(ms: u64) -> String {
 }
 /// 原生多行编辑框保留输入法、选区、粘贴和系统撤销行为。Esc 取消，Ctrl+Enter 确认。
 pub fn input(title: &str, value: &str, multi: bool) -> Option<String> {
+    input_dialog(title, value, multi, false)
+}
+/// 快捷键在编辑框有焦点时录入，仍然允许手工输入。只有确认后才修改全局注册。
+pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) -> Option<String> {
     unsafe {
         let (area, ratio) = monitor(true);
         let w = (430. * ratio) as i32;
@@ -564,6 +619,22 @@ pub fn input(title: &str, value: &str, multi: bool) -> Option<String> {
             {
                 accept = true;
                 break;
+            }
+            if record_keys && GetFocus() == edit && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_HOTKEY) {
+                let key = if m.message == WM_HOTKEY { ((m.lParam as u32) >> 16) & 0xffff } else { m.wParam as u32 };
+                let mask = if m.message == WM_HOTKEY {
+                    m.lParam as u32 & 15
+                } else {
+                    u32::from(GetKeyState(18) < 0)
+                        | u32::from(GetKeyState(17) < 0) << 1
+                        | u32::from(GetKeyState(16) < 0) << 2
+                        | u32::from(GetKeyState(91) < 0 || GetKeyState(92) < 0) << 3
+                };
+                if (112..=135).contains(&key) || mask & 11 != 0 && matches!(key,48..=57 | 65..=90) {
+                    SetWindowTextW(edit, wide(&crate::desk::key_label(key, mask)).as_ptr());
+                    SendMessageW(edit, 0x00B1, 0, -1);
+                    continue;
+                }
             }
             if m.message == WM_HOTKEY {
                 continue;
