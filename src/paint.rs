@@ -1,0 +1,663 @@
+//! 使用预乘透明度位图。分层窗口、缩略图、选区与导出共用像素格式，绘制完才交换画面。
+use crate::model::wide;
+use std::result::Result::Ok;
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    io,
+    mem::{size_of, zeroed},
+    path::Path,
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    core::GUID,
+    Win32::{
+        Foundation::*,
+        Graphics::{Gdi::*, GdiPlus::*},
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+pub const WHITE: u32 = 0xffffffff;
+#[cfg(test)]
+mod gif_test {
+    use super::*;
+
+    #[test]
+    fn two_frames() {
+        let _g = Runtime::start().unwrap();
+        // 两个 1×1 帧，独立验收播放顺序、帧间延时和解码后的文件释放。
+        let data=b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\xff\x00\x21\xf9\x04\x00\x0a\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x21\xf9\x04\x00\x14\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b";
+        let path = std::env::temp_dir().join(format!("rack-test-{}-{}.gif", std::process::id(), crate::model::now()));
+        std::fs::write(&path, data).unwrap();
+        let mut gif = Gif::read(&path.to_string_lossy()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(gif.delay(), 100);
+        let green = gif.step(false).unwrap().pixels()[0];
+        assert_eq!(gif.delay(), 200);
+        let red = gif.step(true).unwrap().pixels()[0];
+        assert_ne!(green, red);
+    }
+}
+/// 动图保留压缩流和当前帧，按需取帧，避免一次性展开所有帧或长期锁住原文件。
+pub struct Gif {
+    stream: *mut c_void,
+    image: *mut GpBitmap,
+    delays: Vec<u32>,
+    frame: usize,
+    pub paused: bool,
+    pub speed: f32,
+}
+impl Drop for Gif {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.image.is_null() {
+                GdipDisposeImage(self.image.cast());
+            }
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*(*(self.stream as *mut *mut usize)).add(2));
+            release(self.stream);
+        }
+    }
+}
+impl Gif {
+    pub fn read(path: &str) -> Option<Self> {
+        if !path.to_ascii_lowercase().ends_with(".gif") || std::fs::metadata(path).ok()?.len() > 64 * 1024 * 1024 {
+            return None;
+        }
+        let data = std::fs::read(path).ok()?;
+        unsafe {
+            let stream = SHCreateMemStream(data.as_ptr(), data.len() as u32);
+            if stream.is_null() {
+                return None;
+            }
+            let mut gif = Self { stream, image: null_mut(), delays: vec![], frame: 0, paused: false, speed: 1. };
+            if GdipCreateBitmapFromStream(stream, &mut gif.image) != 0 {
+                return None;
+            }
+            let image = gif.image.cast();
+            let mut count = 0;
+            if GdipImageGetFrameCount(image, &FrameDimensionTime, &mut count) != 0 || !(2..=8000).contains(&count) {
+                return None;
+            }
+            gif.delays = vec![100; count as usize];
+            let mut size = 0;
+            if GdipGetPropertyItemSize(image, PropertyTagFrameDelay, &mut size) == 0
+                && (size_of::<PropertyItem>() as u32..=131072).contains(&size)
+            {
+                let mut buf = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+                let prop = buf.as_mut_ptr().cast::<PropertyItem>();
+                if GdipGetPropertyItem(image, PropertyTagFrameDelay, size, prop) == 0
+                    && !(*prop).value.is_null()
+                    && (*prop).length >= count * 4
+                {
+                    for (i, d) in gif.delays.iter_mut().enumerate() {
+                        let delay = (*prop).value.cast::<u32>().add(i).read_unaligned();
+                        if delay != 0 {
+                            *d = delay.saturating_mul(10).clamp(20, 60000)
+                        }
+                    }
+                }
+            }
+            Some(gif)
+        }
+    }
+    pub fn delay(&self) -> u32 {
+        (self.delays[self.frame] as f32 / self.speed).max(15.) as u32
+    }
+    pub fn step(&mut self, back: bool) -> io::Result<Canvas> {
+        let n = self.delays.len();
+        self.frame = (self.frame + if back { n - 1 } else { 1 }) % n;
+        unsafe {
+            check(GdipImageSelectActiveFrame(self.image.cast(), &FrameDimensionTime, self.frame as u32) == 0)?;
+        }
+        Canvas::decoded(self.image, 32768)
+    }
+}
+pub const INK: u32 = 0xff1b3045;
+pub const MUTED: u32 = 0xff586e81;
+pub const BLUE: u32 = 0xff1667be;
+pub const PALE: u32 = 0xffe6f1fe;
+pub const HAIR: u32 = 0xffdce5ef;
+pub const RED: u32 = 0xffbd4036;
+const PARGB: i32 = 0xe200b;
+const PNG: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+
+pub struct Runtime(usize);
+impl Runtime {
+    pub fn start() -> io::Result<Self> {
+        unsafe {
+            let mut id = 0;
+            let input = GdiplusStartupInput { GdiplusVersion: 1, SuppressExternalCodecs: 1, ..zeroed() };
+            if GdiplusStartup(&mut id, &input, null_mut()) != 0 {
+                return Err(io::Error::other("Windows 图形组件无法启动"));
+            }
+            Ok(Self(id))
+        }
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe { GdiplusShutdown(self.0) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> Area {
+    Area { x, y, w, h }
+}
+impl Area {
+    pub fn hit(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    pub fn inset(self, n: i32) -> Self {
+        rect(self.x + n, self.y + n, self.w - 2 * n, self.h - 2 * n)
+    }
+    pub fn fit(self, w: i32, h: i32) -> Self {
+        let k = (self.w as f32 / w.max(1) as f32).min(self.h as f32 / h.max(1) as f32);
+        let (a, b) = ((w as f32 * k).round() as i32, (h as f32 * k).round() as i32);
+        rect(self.x + (self.w - a) / 2, self.y + (self.h - b) / 2, a.max(1), b.max(1))
+    }
+    pub fn shifted(self, dx: i32, dy: i32) -> Self {
+        rect(self.x + dx, self.y + dy, self.w, self.h)
+    }
+    pub fn between(a: (i32, i32), b: (i32, i32)) -> Self {
+        rect(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
+    }
+}
+/// 每个画布拥有独立 DIB，像素内存由 Windows 释放，位图和绘图上下文必须先释放。
+pub struct Canvas {
+    pub w: i32,
+    pub h: i32,
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    raw: *mut u32,
+    image: *mut GpBitmap,
+    g: *mut GpGraphics,
+    family: *mut GpFontFamily,
+    fonts: HashMap<(i32, bool), *mut GpFont>,
+    fmt: *mut GpStringFormat,
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            for f in self.fonts.values() {
+                GdipDeleteFont(*f);
+            }
+            if !self.family.is_null() {
+                GdipDeleteFontFamily(self.family);
+            }
+            if !self.fmt.is_null() {
+                GdipDeleteStringFormat(self.fmt);
+            }
+            if !self.g.is_null() {
+                GdipDeleteGraphics(self.g);
+            }
+            if !self.image.is_null() {
+                GdipDisposeImage(self.image.cast());
+            }
+            if !self.old.is_null() {
+                SelectObject(self.dc, self.old);
+            }
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp);
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+fn check(ok: bool) -> io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other("图像尺寸无效、数据损坏或内存不足"))
+    }
+}
+impl Canvas {
+    pub fn scale(&mut self, ratio: f32) {
+        unsafe {
+            GdipResetWorldTransform(self.g);
+            GdipScaleWorldTransform(self.g, ratio, ratio, MatrixOrderAppend);
+        }
+    }
+    pub fn new(w: i32, h: i32) -> io::Result<Self> {
+        unsafe {
+            check(w > 0 && h > 0 && w <= 32768 && h <= 32768 && (w as i64 * h as i64) <= 80_000_000)?;
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            };
+            let dc = CreateCompatibleDC(null_mut());
+            let mut c = Self {
+                w,
+                h,
+                dc,
+                bmp: null_mut(),
+                old: null_mut(),
+                raw: null_mut(),
+                image: null_mut(),
+                g: null_mut(),
+                family: null_mut(),
+                fonts: HashMap::new(),
+                fmt: null_mut(),
+            };
+            check(!dc.is_null())?;
+            let mut raw = null_mut();
+            c.bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut raw, null_mut(), 0);
+            check(!c.bmp.is_null() && !raw.is_null())?;
+            c.raw = raw.cast();
+            c.old = SelectObject(dc, c.bmp);
+            check(GdipCreateBitmapFromScan0(w, h, w * 4, PARGB, c.raw.cast(), &mut c.image) == 0)?;
+            check(GdipGetImageGraphicsContext(c.image.cast(), &mut c.g) == 0)?;
+            GdipSetSmoothingMode(c.g, SmoothingModeAntiAlias);
+            GdipSetTextRenderingHint(c.g, TextRenderingHintAntiAliasGridFit);
+            GdipSetInterpolationMode(c.g, InterpolationModeBilinear);
+            Ok(c)
+        }
+    }
+    pub fn pixels(&self) -> &[u32] {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            std::slice::from_raw_parts(self.raw, (self.w * self.h) as usize)
+        }
+    }
+    pub fn data(&mut self) -> &mut [u32] {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            std::slice::from_raw_parts_mut(self.raw, (self.w * self.h) as usize)
+        }
+    }
+    pub fn area(&self) -> Area {
+        rect(0, 0, self.w, self.h)
+    }
+    pub fn clear(&mut self, color: u32) {
+        self.data().fill(color)
+    }
+    /// 对已预乘的缓存小图做逐行合成，免去拖动每一帧都重新绘制阴影、字体和缩略图。
+    pub fn overlay(&mut self, img: &Canvas, x: i32, y: i32) {
+        let w = self.w as usize;
+        let left = (-x).max(0);
+        let end = img.w.min(self.w - x);
+        if end <= left {
+            return;
+        }
+        let bottom = img.h.min(self.h - y);
+        let src = img.pixels();
+        let dst = self.data();
+        for j in (-y).max(0)..bottom {
+            let from = (j * img.w + left) as usize;
+            let to = (y + j) as usize * w + (x + left) as usize;
+            let n = (end - left) as usize;
+            for (&p, d) in src[from..from + n].iter().zip(&mut dst[to..to + n]) {
+                let a = p >> 24;
+                if a == 255 {
+                    *d = p
+                } else if a != 0 {
+                    let inv = 256 - a;
+                    let rb = (((*d & 0x00ff00ff) * inv) >> 8) & 0x00ff00ff;
+                    let ga = (((*d >> 8) & 0x00ff00ff) * inv) & 0xff00ff00;
+                    *d = p.wrapping_add(rb | ga)
+                }
+            }
+        }
+    }
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            if GdipSaveImageToFile(self.image.cast(), wide(&path.to_string_lossy()).as_ptr(), &PNG, null()) != 0 {
+                return Err(io::Error::other("PNG 写入失败"));
+            }
+            Ok(())
+        }
+    }
+    fn decoded(bitmap: *mut GpBitmap, limit: i32) -> io::Result<Self> {
+        unsafe {
+            let (mut w, mut h) = (0, 0);
+            check(
+                !bitmap.is_null()
+                    && GdipGetImageWidth(bitmap.cast(), &mut w) == 0
+                    && GdipGetImageHeight(bitmap.cast(), &mut h) == 0,
+            )?;
+            check(w > 0 && h > 0 && w <= 32768 && h <= 32768 && u64::from(w) * u64::from(h) <= 80_000_000)?;
+            let target = rect(0, 0, limit.min(w as i32), limit.min(h as i32)).fit(w as i32, h as i32);
+            let out = Self::new(target.w, target.h)?;
+            GdipSetInterpolationMode(out.g, InterpolationModeHighQualityBicubic);
+            check(GdipDrawImageRectI(out.g, bitmap.cast(), 0, 0, out.w, out.h) == 0)?;
+            GdipFlush(out.g, FlushIntentionSync);
+            Ok(out)
+        }
+    }
+    pub fn load(path: &str, limit: i32) -> io::Result<Self> {
+        unsafe {
+            let mut b = null_mut();
+            if GdipCreateBitmapFromFile(wide(path).as_ptr(), &mut b) != 0 {
+                return Err(io::Error::other("无法读取图片"));
+            }
+            let v = Self::decoded(b, limit);
+            GdipDisposeImage(b.cast());
+            v
+        }
+    }
+    pub fn memory(bytes: &[u8], limit: i32) -> io::Result<Self> {
+        unsafe {
+            let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+            check(!stream.is_null())?;
+            let mut bitmap = null_mut();
+            let v = if GdipCreateBitmapFromStream(stream, &mut bitmap) == 0 {
+                let image = Self::decoded(bitmap, limit);
+                GdipDisposeImage(bitmap.cast());
+                image
+            } else {
+                Err(io::Error::other("格式无法解码"))
+            };
+            // IStream 继承 IUnknown，位图销毁后释放内存流。
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*(*(stream as *mut *mut usize)).add(2));
+            release(stream);
+            v
+        }
+    }
+    pub fn file_icon(path: &str) -> io::Result<Self> {
+        unsafe {
+            let mut info: SHFILEINFOW = zeroed();
+            check(
+                SHGetFileInfoW(
+                    wide(path).as_ptr(),
+                    0,
+                    &mut info,
+                    size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_LARGEICON,
+                ) != 0,
+            )?;
+            let mut b = null_mut();
+            let ok = GdipCreateBitmapFromHICON(info.hIcon, &mut b);
+            DestroyIcon(info.hIcon);
+            check(ok == 0)?;
+            let v = Self::decoded(b, 80);
+            GdipDisposeImage(b.cast());
+            v
+        }
+    }
+    pub fn from_bitmap(handle: HBITMAP) -> io::Result<Self> {
+        unsafe {
+            let mut b = null_mut();
+            check(GdipCreateBitmapFromHBITMAP(handle, null_mut(), &mut b) == 0)?;
+            let v = Self::decoded(b, 32768);
+            GdipDisposeImage(b.cast());
+            v
+        }
+    }
+    pub fn bitmap(&self) -> HBITMAP {
+        unsafe {
+            let mut b = null_mut();
+            GdipCreateHBITMAPFromBitmap(self.image.cast(), &mut b, WHITE);
+            b
+        }
+    }
+    /// 只有用户在系统对话框确认后才建立打印任务，按可打印区域等比居中。
+    pub fn print(&self, owner: HWND) -> io::Result<()> {
+        unsafe {
+            use windows_sys::{
+                core::w,
+                Win32::{Storage::Xps::*, UI::Controls::Dialogs::*},
+            };
+            let mut dialog = PRINTDLGW {
+                lStructSize: size_of::<PRINTDLGW>() as u32,
+                hwndOwner: owner,
+                nCopies: 1,
+                Flags: PD_RETURNDC
+                    | PD_NOSELECTION
+                    | PD_NOPAGENUMS
+                    | PD_HIDEPRINTTOFILE
+                    | PD_USEDEVMODECOPIESANDCOLLATE,
+                ..zeroed()
+            };
+            let accepted = PrintDlgW(&mut dialog) != 0;
+            if !dialog.hDevMode.is_null() {
+                GlobalFree(dialog.hDevMode);
+            }
+            if !dialog.hDevNames.is_null() {
+                GlobalFree(dialog.hDevNames);
+            }
+            if !accepted {
+                return Ok(());
+            }
+            let dc = dialog.hDC;
+            let page =
+                rect(0, 0, GetDeviceCaps(dc, HORZRES as i32), GetDeviceCaps(dc, VERTRES as i32)).fit(self.w, self.h);
+            let doc = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: w!("晾衣架图片"), ..zeroed() };
+            SetStretchBltMode(dc, HALFTONE);
+            let opened = StartDocW(dc, &doc) > 0;
+            let ok = opened
+                && StartPage(dc) > 0
+                && StretchBlt(dc, page.x, page.y, page.w, page.h, self.dc, 0, 0, self.w, self.h, SRCCOPY) != 0
+                && EndPage(dc) > 0
+                && EndDoc(dc) > 0;
+            if opened && !ok {
+                AbortDoc(dc);
+            }
+            DeleteDC(dc);
+            if ok {
+                Ok(())
+            } else {
+                Err(io::Error::other("打印失败，请检查打印机"))
+            }
+        }
+    }
+    pub fn capture(area: Area) -> io::Result<Self> {
+        unsafe {
+            let mut c = Self::new(area.w, area.h)?;
+            let dc = GetDC(null_mut());
+            check(!dc.is_null())?;
+            let ok = BitBlt(c.dc, 0, 0, area.w, area.h, dc, area.x, area.y, SRCCOPY | CAPTUREBLT);
+            ReleaseDC(null_mut(), dc);
+            check(ok != 0)?;
+            GdiFlush();
+            for p in c.data() {
+                *p |= 0xff000000;
+            }
+            Ok(c)
+        }
+    }
+    pub fn crop(&self, r: Area) -> io::Result<Self> {
+        check(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0 && r.x + r.w <= self.w && r.y + r.h <= self.h)?;
+        let mut c = Self::new(r.w, r.h)?;
+        let src = self.pixels();
+        let dst = c.data();
+        for y in 0..r.h {
+            let a = (r.y + y) * self.w + r.x;
+            dst[(y * r.w) as usize..((y + 1) * r.w) as usize].copy_from_slice(&src[a as usize..(a + r.w) as usize]);
+        }
+        Ok(c)
+    }
+    pub fn blit(&mut self, img: &Self, r: Area) {
+        unsafe {
+            if r.w == img.w && r.h == img.h && r.x == 0 && r.y == 0 && self.w == r.w && self.h == r.h {
+                self.data().copy_from_slice(img.pixels());
+                return;
+            }
+            GdipDrawImageRectI(self.g, img.image.cast(), r.x, r.y, r.w, r.h);
+        }
+    }
+    pub fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) -> io::Result<()> {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            let b = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            if UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                &POINT { x, y },
+                &SIZE { cx: self.w, cy: self.h },
+                self.dc,
+                &POINT { x: 0, y: 0 },
+                0,
+                &b,
+                ULW_ALPHA,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+    pub fn fill(&mut self, r: Area, col: u32) {
+        unsafe {
+            if r.w <= 0 || r.h <= 0 {
+                return;
+            }
+            let mut b = null_mut();
+            GdipCreateSolidFill(col, &mut b);
+            GdipFillRectangleI(self.g, b.cast(), r.x, r.y, r.w, r.h);
+            GdipDeleteBrush(b.cast());
+        }
+    }
+    pub fn rounded(&mut self, r: Area, radius: i32, col: u32) {
+        unsafe {
+            if r.w <= 0 || r.h <= 0 {
+                return;
+            }
+            let d = (radius * 2).min(r.w).min(r.h);
+            if d <= 1 {
+                self.fill(r, col);
+                return;
+            }
+            let mut p = null_mut();
+            let mut b = null_mut();
+            GdipCreatePath(FillModeAlternate, &mut p);
+            GdipCreateSolidFill(col, &mut b);
+            for (x, y, a) in [
+                (r.x, r.y, 180.),
+                (r.x + r.w - d, r.y, 270.),
+                (r.x + r.w - d, r.y + r.h - d, 0.),
+                (r.x, r.y + r.h - d, 90.),
+            ] {
+                GdipAddPathArcI(p, x, y, d, d, a, 90.);
+            }
+            GdipClosePathFigure(p);
+            GdipFillPath(self.g, b.cast(), p);
+            GdipDeletePath(p);
+            GdipDeleteBrush(b.cast());
+        }
+    }
+    pub fn stroke(&mut self, points: &[(i32, i32)], width: f32, col: u32) {
+        unsafe {
+            let mut pen = null_mut();
+            GdipCreatePen1(col, width, UnitPixel, &mut pen);
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            if let [a, b] = points {
+                GdipDrawLineI(self.g, pen, a.0, a.1, b.0, b.1);
+            } else {
+                let v: Vec<Point> = points.iter().map(|&(x, y)| Point { X: x, Y: y }).collect();
+                GdipDrawLinesI(self.g, pen, v.as_ptr(), v.len() as i32);
+            }
+            GdipDeletePen(pen);
+        }
+    }
+    pub fn outline(&mut self, r: Area, ellipse: bool, width: f32, col: u32) {
+        unsafe {
+            let mut pen = null_mut();
+            GdipCreatePen1(col, width, UnitPixel, &mut pen);
+            if ellipse {
+                GdipDrawEllipseI(self.g, pen, r.x, r.y, r.w, r.h);
+            } else {
+                GdipDrawRectangleI(self.g, pen, r.x, r.y, r.w, r.h);
+            }
+            GdipDeletePen(pen);
+        }
+    }
+    pub fn text(&mut self, text: &str, r: Area, px: i32, color: u32, bold: bool, center: bool) {
+        unsafe {
+            if text.is_empty() || r.w <= 0 || r.h <= 0 {
+                return;
+            }
+            if self.family.is_null() {
+                for face in ["Microsoft YaHei UI", "Segoe UI"] {
+                    if GdipCreateFontFamilyFromName(wide(face).as_ptr(), null_mut(), &mut self.family) == 0 {
+                        break;
+                    }
+                }
+                if self.family.is_null() {
+                    return;
+                }
+                GdipCreateStringFormat(StringFormatFlagsNoWrap, 0, &mut self.fmt);
+                GdipSetStringFormatLineAlign(self.fmt, StringAlignmentCenter);
+                GdipSetStringFormatTrimming(self.fmt, StringTrimmingEllipsisCharacter);
+            }
+            let f = self.fonts.entry((px, bold)).or_insert_with(|| {
+                let mut f = null_mut();
+                GdipCreateFont(self.family, px as f32, bold as i32, UnitPixel, &mut f);
+                f
+            });
+            let mut b = null_mut();
+            GdipCreateSolidFill(color, &mut b);
+            let label = wide(text);
+            GdipSetStringFormatAlign(self.fmt, if center { StringAlignmentCenter } else { StringAlignmentNear });
+            let box_ = RectF { X: r.x as f32, Y: r.y as f32, Width: r.w as f32, Height: r.h as f32 };
+            GdipDrawString(self.g, label.as_ptr(), (label.len() - 1) as i32, *f, &box_, self.fmt, b.cast());
+            GdipDeleteBrush(b.cast());
+        }
+    }
+    pub fn button(&mut self, r: Area, label: &str, active: bool, hover: bool) {
+        self.rounded(
+            r,
+            8,
+            if active {
+                BLUE
+            } else if hover {
+                0xffdcecff
+            } else {
+                0xfff0f4f8
+            },
+        );
+        self.text(label, r, 14, if active { WHITE } else { INK }, active, true)
+    }
+    pub fn shadow(&mut self, r: Area, radius: i32) {
+        for n in (1..=5).rev() {
+            self.rounded(r.inset(-n).shifted(0, 2), radius + n, 0x0720364b)
+        }
+    }
+    pub fn card(&mut self, r: Area) {
+        self.shadow(r, 12);
+        self.rounded(r, 12, HAIR);
+        self.rounded(r.inset(1), 11, WHITE)
+    }
+    pub fn rotate(&self, op: u8) -> io::Result<Self> {
+        let (w, h) = (self.w, self.h);
+        let mut out = if op < 2 { Self::new(h, w)? } else { Self::new(w, h)? };
+        let src = self.pixels();
+        let dst = out.data();
+        for y in 0..h {
+            for x in 0..w {
+                let to = match op {
+                    0 => x * h + h - 1 - y,
+                    1 => (w - 1 - x) * h + y,
+                    2 => y * w + w - 1 - x,
+                    _ => (h - 1 - y) * w + x,
+                };
+                dst[to as usize] = src[(y * w + x) as usize];
+            }
+        }
+        Ok(out)
+    }
+}

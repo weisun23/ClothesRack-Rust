@@ -1,0 +1,7 @@
+/.toolchain/
+/target/
+/previews/
+/releases/
+/*.log
+/.idea/
+/.vs/

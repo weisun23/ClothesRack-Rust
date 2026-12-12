@@ -1,0 +1,10 @@
+晾衣架 · ClothesRack Rust 预览版
+
+本项目是原 Windows 社区移植版 ClothesRack 的 Rust 重写。保留经确认的 Windows 独立图标、材质和界面素材。
+Windows 版本 https://github.com/weisun23/ClothesRack
+上游 Tendedero https://github.com/alejandrobujan/tendedero
+Copyright (c) 2026 Alejandro Buján
+本项目使用独立的名称与图标，未获上游作者背书。原许可条款见 LICENSE。
+
+程序通过 windows-sys 调用 Windows 系统组件，使用 serde 和 serde_json 读写配置。
+编译依赖与版本见 Cargo.lock，第三方许可随发布包一并提供。

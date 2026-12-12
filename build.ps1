@@ -1,0 +1,47 @@
+param([switch]$Verify)
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
+$local = Join-Path $PSScriptRoot '.toolchain'
+if (Test-Path -LiteralPath "$local/cargo/bin/rustc.exe") {
+    $env:CARGO_HOME = Join-Path $local 'cargo'
+    $env:RUSTUP_HOME = Join-Path $local 'rustup'
+    $env:Path = "$local/cargo/bin;$env:Path"
+}
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo test --locked --bin ClothesRack
+if ($LASTEXITCODE -ne 0) { throw 'Rust 测试未通过' }
+cargo build --locked --release --bins
+if ($LASTEXITCODE -ne 0) { throw '发布构建失败' }
+New-Item -ItemType Directory -Path 'releases' -Force | Out-Null
+$licenses = @([IO.File]::ReadAllText("$PSScriptRoot/NOTICE"), [IO.File]::ReadAllText("$PSScriptRoot/LICENSE"))
+$metadata = cargo metadata --locked --filter-platform x86_64-pc-windows-gnu --format-version 1 | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw '依赖元数据读取失败' }
+foreach ($package in $metadata.packages) {
+    if (-not $package.source) { continue }
+    $folder = Split-Path -Parent $package.manifest_path
+    $licenses += "$($package.name) $($package.version)"
+    $files = Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match '^license-(mit|unicode)$' }
+    if (-not $files) { throw "没有找到 $($package.name) 的许可文件" }
+    foreach ($f in $files) { $licenses += [IO.File]::ReadAllText($f.FullName) }
+}
+[IO.File]::WriteAllText("$PSScriptRoot/releases/LICENSE.txt", ($licenses -join ([Environment]::NewLine * 2)))
+& ./target/release/pack.exe
+if ($LASTEXITCODE -ne 0) { throw '版本和图标嵌入失败' }
+$dir = Join-Path $PSScriptRoot ('previews/verify-' + [Guid]::NewGuid().ToString('N'))
+if ($Verify) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+foreach ($name in @('ClothesRack','ClothesRackSetup')) {
+    $exe = Join-Path $PSScriptRoot "releases/$name.exe"
+    if ($Verify) {
+        $process = Start-Process -FilePath $exe -ArgumentList '--verify' -WorkingDirectory $dir -WindowStyle Hidden -PassThru
+        if (-not $process.WaitForExit(150000)) { throw "验证未完成，请检查 $dir" }
+        if ($process.ExitCode -ne 0) { throw "$name 验证失败，请检查 $dir" }
+    }
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath "$exe.sha256" -Value "$hash  $name.exe" -Encoding ascii
+    Write-Output "$name.exe  $hash"
+}
+if ($Verify) {
+    $installed = Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'ClothesRack.exe'
+    if ($installed.Count -ne 1 -or (Get-FileHash -LiteralPath $installed.FullName).Hash -ne (Get-FileHash -LiteralPath 'releases/ClothesRack.exe').Hash) { throw '安装后哈希不一致' }
+    Write-Output "已验证 $dir"
+}
