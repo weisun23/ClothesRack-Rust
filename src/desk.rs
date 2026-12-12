@@ -117,6 +117,8 @@ pub struct Ui {
     pub index: usize,
     pub focus: usize,
     pub selected: HashSet<usize>,
+    // 后台收集时列表头部会插入项目。等待日期读取期间也只记住原有项目的身份。
+    pub pending_selection: HashSet<Item>,
     pub target: usize,
     pub pending: bool,
     pub filter: usize,
@@ -133,6 +135,7 @@ pub struct Ui {
     pub flash: Option<String>,
     pub cache: HashMap<String, Canvas>,
     pub thumbs: usize,
+    logo: Option<Canvas>,
     pub requests: Vec<String>,
     pub visible_images: HashSet<String>,
     pub unreadable: HashSet<String>,
@@ -145,13 +148,24 @@ pub struct Ui {
     pub conflict: bool,
     pub page_size: usize,
     // 拖动期间位置不变的挂件只栅格化一次，切换状态或关闭后丢弃。
-    sprites: HashMap<(usize, usize, i32, i32), Canvas>,
+    sprites: HashMap<(usize, usize, i32, i32, usize, bool), Canvas>,
     pub scale: f32,
 }
 const COLORS: [u32; 8] =
     [0xff8f9eab, 0xffbf9055, 0xffc6bfb1, 0xff859baf, 0xff424e5e, 0xffaa652d, 0xff8fa1b2, 0xff6482b2];
 const CLIPS: [u32; 6] = [0xffd9938f, 0xffedc76f, 0xff9ab997, 0xff8aaaca, 0xffc0a4ce, 0xffdea677];
 const RAIN: [u32; 7] = [0xffe96e76, 0xfff3a65c, 0xffffd760, 0xff8ac584, 0xff67bed2, 0xff7b94d8, 0xffb794d1];
+/// 首页、快捷键设置使用同一套按键名称。
+pub fn key_label(k: u32, m: u32) -> String {
+    format!(
+        "{}{}{}{}{}",
+        if m & 2 != 0 { "Ctrl+" } else { "" },
+        if m & 1 != 0 { "Alt+" } else { "" },
+        if m & 4 != 0 { "Shift+" } else { "" },
+        if m & 8 != 0 { "Win+" } else { "" },
+        if (112..=135).contains(&k) { format!("F{}", k - 111) } else { char::from_u32(k).unwrap_or('?').to_string() }
+    )
+}
 /// 首页线形图标直接以当前 DPI 绘制，避免依赖系统符号字体。
 fn glyph(c: &mut Canvas, i: usize, x: i32, y: i32) {
     let color = if i.is_multiple_of(2) { 0xff175ba0 } else { 0xff107664 };
@@ -270,6 +284,11 @@ impl Ui {
     pub fn reset_sprites(&mut self) {
         self.sprites.clear()
     }
+    pub fn remember_selection(&mut self) {
+        if !self.loading_dates {
+            self.pending_selection = self.selected.iter().filter_map(|i| self.list.get(*i).cloned()).collect();
+        }
+    }
     pub fn refresh(&mut self, state: &State) {
         self.row = self.row.min(state.rack().rods.len() - 1);
         self.target = self.target.min(state.rack().rods.len() - 1);
@@ -347,6 +366,14 @@ impl Ui {
         self.index = self.index.min(self.list.len().saturating_sub(1) / self.page_size.max(1));
         self.focus = self.index * self.page_size;
         self.selected.clear();
+        if !self.pending_selection.is_empty() {
+            for (i, item) in self.list.iter().enumerate() {
+                if self.pending_selection.contains(item) {
+                    self.selected.insert(i);
+                }
+            }
+            self.pending_selection.clear();
+        }
     }
     pub fn row_at(&self, s: &State, x: i32, y: i32, w: i32) -> Option<usize> {
         let f = x as f32 / w.max(1) as f32;
@@ -367,8 +394,24 @@ impl Ui {
             .filter(|(r, a)| matches!(a,Act::Card(k,i) if *k==row&&Some((*k,*i))!=except&&r.x+r.w/2<x))
             .count()
     }
+    pub fn clear_thumbs(&mut self) {
+        self.cache.clear();
+        self.thumbs = 0;
+        self.reset_sprites();
+    }
+    /// 路径可能被新截图复用，缩略图、解码状态和日期索引一起失效。
+    pub fn remove_thumb(&mut self, path: &str) {
+        if let Some(pic) = self.cache.remove(path) {
+            self.thumbs = self.thumbs.saturating_sub(pic.pixels().len() * 4);
+        }
+        self.unreadable.remove(path);
+        self.dates.remove(path);
+    }
     /// 优先回收当前页面之外的缩略图。超宽屏下可见图片数也有上限，避免循环解码。
     pub fn cache_thumb(&mut self, path: String, image: Canvas) {
+        if let Some(old) = self.cache.remove(&path) {
+            self.thumbs = self.thumbs.saturating_sub(old.pixels().len() * 4);
+        }
         self.thumbs += image.pixels().len() * 4;
         if self.thumbs > 28_000_000 {
             self.cache.retain(|k, _| self.visible_images.contains(k) || k.starts_with("asset"));
@@ -517,7 +560,7 @@ impl Ui {
                 let arriving = self.arrival.as_ref().filter(|(item, _)| item == it).map(|(_, t)| *t);
                 if self.pull != 0. || self.arrival.is_some() || self.motion.is_some() || !self.burst.is_empty() {
                     let k = self.scale.max(0.1);
-                    let key = (ri, i, cw, ch);
+                    let key = (ri, i, cw, ch, id, compact);
                     if !self.sprites.contains_key(&key) {
                         if let Ok(mut tile) =
                             Canvas::new(((cw + 18) as f32 * k).ceil() as i32, ((ch + 30) as f32 * k).ceil() as i32)
@@ -618,21 +661,25 @@ impl Ui {
                     _ => include_bytes!("../assets/envelope-classic.png"),
                 };
                 if let Ok(img) = Canvas::memory(bytes, 124) {
-                    self.cache.insert(key.clone(), img);
+                    self.cache_thumb(key.clone(), img);
                 }
             }
-            let r = rect(x - 29, y - 5, 58, 60);
+            let r = rect(x - 29, y - 7, 58, 70);
             if let Some(img) = self.cache.get(&key) {
+                // 篮子自带挂钩，五套图片顶部透明边距在当前显示尺寸下为 4–6 像素。
                 let d = r.fit(img.w, img.h);
-                c.blit(img, rect(d.x, y - 4, d.w, d.h));
+                let top = if n == 0 { y - 7 } else { y - 4 };
+                c.blit(img, rect(d.x, top, d.w, d.h));
             }
             if n == 1 {
                 clip(c, id, 1, x, y, true)
             }
             if count > 0 {
-                let badge = rect(x - 12, y + 47, 25, 16);
+                let label = if count > 99999 { "99999+".to_owned() } else { count.to_string() };
+                let width = (label.len() as i32 * 7 + 12).max(25);
+                let badge = rect(x - width / 2, y + if n == 0 { 44 } else { 47 }, width, 16);
                 c.rounded(badge, 7, INK);
-                c.text(&count.to_string(), badge, 11, WHITE, true, true)
+                c.text(&label, badge, 11, WHITE, true, true)
             }
             self.hits.push((r, act));
         }
@@ -710,8 +757,16 @@ impl Ui {
         let hot = self.hot;
         c.rounded(rect(10, 10, 167, 547), 12, 0xfff2f6fb);
         c.fill(rect(166, 10, 11, 547), 0xfff2f6fb);
-        c.text("晾衣架", rect(30, 29, 133, 31), 23, INK, true, false);
-        c.text("RUST    /    2.0  α", rect(31, 60, 132, 19), 11, MUTED, true, false);
+        // 复用安装包中的多分辨率图标，避免为每次悬停重绘重复解码。
+        if self.logo.is_none() {
+            self.logo = Canvas::memory(include_bytes!("../assets/ClothesRack.ico"), 96).ok();
+        }
+        if let Some(icon) = &self.logo {
+            c.blit(icon, rect(24, 30, 44, 44));
+        }
+        c.text("晾衣架", rect(74, 25, 95, 33), 21, INK, true, false);
+        c.text(concat!("Rust   v", env!("CARGO_PKG_VERSION")), rect(75, 56, 95, 20), 11, MUTED, false, false);
+        c.fill(rect(26, 83, 134, 1), HAIR);
         for (i, (page, name)) in [
             (Page::Home, "快捷操作"),
             (Page::Images, "图片篮子"),
@@ -731,10 +786,56 @@ impl Ui {
             if page == p || hot == Act::Go(page) {
                 c.rounded(r, 9, if page == p { 0xffdbeafe } else { WHITE });
             }
-            c.text(name, r.shifted(14, 0), 15, if page == p { BLUE } else { INK }, page == p, false);
+            let color = if page == p { BLUE } else { MUTED };
+            let x = r.x + 13;
+            let y = r.y + 11;
+            let line = |c: &mut Canvas, coords: &[(i32, i32)]| {
+                let pts: Vec<_> = coords.iter().map(|(a, b)| (x + a, y + b)).collect();
+                c.stroke(&pts, 1.6, color);
+            };
+            match page {
+                Page::Home => {
+                    for (u, v) in [(0, 0), (10, 0), (0, 10), (10, 10)] {
+                        c.rounded(rect(x + u, y + v, 7, 7), 2, color);
+                    }
+                }
+                Page::Images => {
+                    c.outline(rect(x, y + 1, 17, 15), false, 1.6, color);
+                    line(c, &[(1, 13), (6, 8), (9, 11), (12, 8), (17, 13)]);
+                    c.rounded(rect(x + 10, y + 4, 3, 3), 1, color);
+                }
+                Page::Texts => {
+                    c.outline(rect(x, y + 2, 17, 13), false, 1.6, color);
+                    line(c, &[(0, 3), (8, 10), (17, 3)]);
+                }
+                Page::Search => {
+                    c.outline(rect(x, y, 13, 13), true, 1.7, color);
+                    line(c, &[(11, 11), (17, 17)]);
+                }
+                Page::Scenes => {
+                    line(c, &[(0, 5), (8, 1), (17, 5), (8, 9), (0, 5)]);
+                    line(c, &[(0, 9), (8, 13), (17, 9)]);
+                    line(c, &[(0, 13), (8, 17), (17, 13)]);
+                }
+                Page::Themes => {
+                    c.outline(rect(x, y, 17, 17), true, 1.6, color);
+                    c.rounded(rect(x + 3, y + 5, 5, 5), 2, color);
+                    c.rounded(rect(x + 9, y + 3, 4, 4), 2, color);
+                    c.rounded(rect(x + 10, y + 9, 4, 4), 2, color);
+                }
+                _ => {
+                    for (v, u) in [(2, 4), (8, 12), (14, 6)] {
+                        line(c, &[(0, v), (17, v)]);
+                        c.rounded(rect(x + u - 2, y + v - 2, 5, 5), 2, color);
+                    }
+                }
+            }
+            c.text(name, rect(r.x + 41, r.y, 100, r.h), 15, if page == p { BLUE } else { INK }, page == p, false);
             self.hits.push((r, Act::Go(page)));
         }
-        c.text(&s.rack().name, rect(31, 457, 130, 27), 13, MUTED, false, false);
+        c.fill(rect(26, 434, 134, 1), HAIR);
+        c.text("当前场景", rect(28, 443, 123, 21), 11, MUTED, false, false);
+        c.text(&s.rack().name, rect(28, 462, 132, 26), 14, INK, true, false);
         let mut btn =
             |c: &mut Canvas, a: Act, r: Area, t: &str, primary: bool| button(c, &mut self.hits, a, r, t, primary, hot);
         btn(c, Act::Go(Page::Rack), rect(24, 497, 139, 39), "展开挂架", true);
@@ -784,18 +885,22 @@ impl Ui {
                 }
                 btn(Act::Root, rect(205, 504, 132, 32), "数据目录", false);
                 btn(Act::Quit, rect(695, 504, 99, 32), "退出", false);
-                c.text(
-                    if self.conflict {
-                        "部分快捷键已被占用，可在偏好设置中修改，或从此页操作。"
-                    } else {
-                        "使用托盘图标打开菜单，拖动卡片排序，右键查看更多操作。"
-                    },
-                    rect(205, 458, 590, 29),
-                    13,
-                    if self.conflict { RED } else { MUTED },
-                    false,
-                    false,
-                );
+                let keys = if self.conflict {
+                    "部分快捷键已占用，点此修改快捷键".to_owned()
+                } else if !s.shortcuts {
+                    "全局快捷键已关闭，点此设置".to_owned()
+                } else {
+                    format!(
+                        "展开挂架  {}       截图  {}       贴图  Ctrl+Alt+V",
+                        key_label(s.shortcut_key, s.shortcut_mod),
+                        key_label(s.capture_key, s.capture_mod)
+                    )
+                };
+                let r = rect(205, 454, 589, 36);
+                c.rounded(r, 8, if hot == Act::Key { PALE } else { 0xfff6f9fc });
+                c.text(&keys, rect(214, 454, 535, 36), 12, if self.conflict { RED } else { MUTED }, false, false);
+                c.text("修改", rect(749, 454, 40, 36), 12, BLUE, true, true);
+                self.hits.push((r, Act::Key));
             }
             Page::Themes => {
                 c.text("整套挂架共用同一种材质，切换后即刻保存。", rect(204, 95, 584, 30), 14, MUTED, false, false);
@@ -836,16 +941,23 @@ impl Ui {
                     ("导入图片时保存副本", s.copy_imports),
                     ("开机启动", self.startup),
                 ];
-                for (i, (label, on)) in flags.into_iter().enumerate() {
-                    let r = rect(204 + (i % 2) as i32 * 304, 95 + (i / 2) as i32 * 36, 284, 33);
+                // 按用途排列，动作编号沿用原有开关映射。
+                for (col, title) in ["收集与提醒", "挂架与交互"].iter().enumerate() {
+                    let x = 204 + col as i32 * 304;
+                    c.rounded(rect(x, 96, 286, 283), 10, 0xfff6f9fc);
+                    c.text(title, rect(x + 12, 99, 245, 28), 13, BLUE, true, false);
+                }
+                for (pos, i) in [2, 3, 5, 4, 14, 0, 1, 15, 8, 7, 6, 10, 11, 12, 9, 13].into_iter().enumerate() {
+                    let (label, on) = flags[i];
+                    let r = rect(210 + (pos / 8) as i32 * 304, 128 + (pos % 8) as i32 * 31, 274, 30);
                     let a = if i == 15 { Act::Autostart } else { Act::Switch(i) };
                     if hot == a {
                         c.rounded(r, 7, PALE)
                     }
                     c.text(label, r.shifted(5, 0), 14, INK, false, false);
-                    let x = r.x + 238;
-                    c.rounded(rect(x, r.y + 7, 36, 20), 10, if on { BLUE } else { 0xffa8b8c6 });
-                    c.rounded(rect(x + if on { 18 } else { 2 }, r.y + 9, 16, 16), 8, WHITE);
+                    let x = r.x + 231;
+                    c.rounded(rect(x, r.y + 5, 36, 20), 10, if on { BLUE } else { 0xffa8b8c6 });
+                    c.rounded(rect(x + if on { 18 } else { 2 }, r.y + 7, 16, 16), 8, WHITE);
                     self.hits.push((r, a))
                 }
                 let mut btn = |c: &mut Canvas, a, r, t: &str| button(c, &mut self.hits, a, r, t, false, hot);
@@ -1053,7 +1165,34 @@ impl Ui {
                     );
                     return;
                 }
-                let mut btn = |a, r, t: &str| button(c, &mut self.hits, a, r, t, false, hot);
+                // 不可操作时同时移除命中区域，手动图片只能清记录，不能被移入回收站。
+                let mut btn = |a, r, t: &str| {
+                    let enabled = match a {
+                        Act::Prev => self.index > 0,
+                        Act::Next => self.index + 1 < pages,
+                        Act::SelectAll => total > 0,
+                        Act::Hang | Act::Forget => selected > 0,
+                        Act::Delete => {
+                            if text {
+                                selected > 0
+                            } else {
+                                owned > 0
+                            }
+                        }
+                        Act::Date => !s.texts.is_empty(),
+                        _ => true,
+                    };
+                    if !enabled {
+                        c.rounded(r, 8, 0xfff6f8fb);
+                        c.text(t, r, 14, 0xff8b9bad, false, true)
+                    } else if a == Act::Delete {
+                        c.rounded(r, 8, if hot == a { 0xffffdad5 } else { 0xffffefec });
+                        c.text(t, r, 14, RED, true, true);
+                        self.hits.push((r, a));
+                    } else {
+                        button(c, &mut self.hits, a, r, t, a == Act::Hang, hot)
+                    }
+                };
                 if pages > 1 && p != Page::Search {
                     let all = (self.index * n..((self.index + 1) * n).min(total)).all(|i| self.selected.contains(&i));
                     btn(Act::SelectPage, rect(535, 462, 98, 30), if all { "取消本页" } else { "本页全选" });
@@ -1079,6 +1218,7 @@ impl Ui {
                         (true, 0) => "删除所选".to_owned(),
                         (true, _) => format!("删除 {selected} 条"),
                         (false, 0) => "截图移回收站".to_owned(),
+                        (false, _) if owned == 0 => "仅可清记录".to_owned(),
                         (false, _) => format!("移回收站 {owned} 张"),
                     };
                     btn(Act::Delete, rect(651, 506, 140, 33), &label)
@@ -1151,6 +1291,35 @@ pub fn is_local(p: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incoming_items_never_change_selection_identity() {
+        let mut ui = Ui { page: Page::Images, page_size: 12, ..Default::default() };
+        let mut state = State::default();
+        state.collect("原图".into(), true, false);
+        ui.refresh(&state);
+        ui.selected.insert(0);
+        ui.remember_selection();
+        state.collect("新图".into(), true, false);
+        ui.days = 2;
+        ui.refresh(&state);
+        assert!(ui.selected.is_empty() && ui.loading_dates);
+        ui.remember_selection();
+        ui.dates = state.images.iter().map(|p| (p.clone(), crate::native::date(now()))).collect();
+        ui.refresh(&state);
+        assert_eq!(ui.selected, HashSet::from([1]));
+        assert_eq!(ui.list[1].path(), "原图");
+        ui.refresh(&state);
+        assert!(ui.selected.is_empty());
+        ui.page = Page::Texts;
+        let id = state.add_text("原便签".into()).unwrap();
+        ui.refresh(&state);
+        ui.selected.insert(0);
+        ui.remember_selection();
+        state.add_text("新便签".into());
+        ui.refresh(&state);
+        assert_eq!(ui.selected, HashSet::from([1]));
+        assert_eq!(ui.list[1], Item::Note(id));
+    }
     #[test]
     fn large_history_preserves_page() {
         let mut ui = Ui { page: Page::Images, days: 2, page_size: 12, index: 8, ..Default::default() };

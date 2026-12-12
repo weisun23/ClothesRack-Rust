@@ -17,7 +17,7 @@ use windows_sys::{
 };
 const KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ClothesRackRust");
 const ID: &str = "ClothesRack.Rust.2";
-const PRODUCT: &str = "晾衣架 Rust 预览版";
+const PRODUCT: &str = "晾衣架 Rust";
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -86,7 +86,7 @@ fn stop_window(hwnd: HWND, exe: &Path) -> io::Result<()> {
         GetWindowThreadProcessId(hwnd, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x100000, 0, pid);
         if process.is_null() {
-            return Err(fail("请先关闭正在运行的 Rust 预览版"));
+            return Err(fail("请先关闭正在运行的晾衣架 Rust"));
         }
         let mut buf = [0u16; 32768];
         let mut n = buf.len() as u32;
@@ -98,7 +98,7 @@ fn stop_window(hwnd: HWND, exe: &Path) -> io::Result<()> {
             && WaitForSingleObject(process, 6000) == WAIT_OBJECT_0;
         CloseHandle(process);
         if !done {
-            return Err(fail("请完成截图或编辑并退出 Rust 预览版，再继续安装。"));
+            return Err(fail("请完成截图或编辑并退出晾衣架 Rust，再继续安装。"));
         }
         Ok(())
     }
@@ -192,7 +192,7 @@ fn desktop() -> io::Result<PathBuf> {
         }
         let home = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
         CoTaskMemFree(p.cast());
-        Ok(PathBuf::from(home).join("晾衣架 Rust 预览版.lnk"))
+        Ok(PathBuf::from(home).join("晾衣架 Rust.lnk"))
     }
 }
 /// 通过系统 ShellLink 创建快捷方式。已存在的用户同名链接不会被覆盖。
@@ -226,6 +226,28 @@ fn shortcut(exe: &Path, dest: &Path) -> io::Result<()> {
         }
         Ok(())
     }
+}
+/// 只迁移安装器登记且内容未被修改的旧链接。桌面重定向到其他卷时也不覆盖同名文件。
+fn install_link(dir: &Path, link: &Path) -> io::Result<()> {
+    use std::io::Write;
+    if link.try_exists()? {
+        return Ok(());
+    }
+    let old = link.with_file_name("晾衣架 Rust 预览版.lnk");
+    let backup = dir.join(".shortcut");
+    if old.try_exists()? {
+        let Some(content) =
+            fs::read(&backup).ok().filter(|data| !data.is_empty() && fs::read(&old).is_ok_and(|v| &v == data))
+        else {
+            return Ok(());
+        };
+        fs::File::create_new(link)?.write_all(&content)?;
+        fs::remove_file(old)?;
+    } else {
+        shortcut(&dir.join("ClothesRack.exe"), link)?;
+        fs::write(backup, fs::read(link)?)?;
+    }
+    Ok(())
 }
 fn ours(dir: &Path) -> bool {
     fs::read_to_string(dir.join(".clothesrack-rust")).is_ok_and(|v| v == ID)
@@ -294,10 +316,8 @@ fn install_checked(dir: &Path, system: bool, commit: impl FnOnce() -> io::Result
     result?;
     if system {
         if let Ok(link) = desktop() {
-            if !link.exists() && shortcut(&exe, &link).is_ok() {
-                if let Ok(content) = fs::read(&link) {
-                    let _ = fs::write(dir.join(".shortcut"), content);
-                }
+            if let Err(e) = install_link(dir, &link) {
+                eprintln!("桌面快捷方式未更新 {e}");
             }
         }
     }
@@ -305,12 +325,14 @@ fn install_checked(dir: &Path, system: bool, commit: impl FnOnce() -> io::Result
 }
 fn remove(dir: &Path) -> io::Result<()> {
     if !ours(dir) || dir.is_symlink() {
-        return Err(fail("找不到此预览版的安装标志，已停止卸载。"));
+        return Err(fail("找不到晾衣架 Rust 的安装标志，已停止卸载。"));
     }
     stop_owned(&dir.join("ClothesRack.exe"))?;
     if let (Ok(link), Ok(copy)) = (desktop(), fs::read(dir.join(".shortcut"))) {
-        if fs::read(&link).is_ok_and(|v| v == copy) {
-            fs::remove_file(link)?
+        for path in [link.with_file_name("晾衣架 Rust 预览版.lnk"), link] {
+            if !copy.is_empty() && fs::read(&path).is_ok_and(|v| v == copy) {
+                fs::remove_file(path)?
+            }
         }
     }
     remove_program_files(dir)?;
@@ -407,8 +429,32 @@ fn run(mode: &str) -> io::Result<()> {
         fs::create_dir(&root)?;
         install(&root, false)?;
         let exe = root.join("ClothesRack.exe");
-        shortcut(&exe, &root.join("预览版.lnk"))?;
+        let old = root.join("晾衣架 Rust 预览版.lnk");
+        let link = root.join("晾衣架 Rust.lnk");
+        shortcut(&exe, &old)?;
+        let original = fs::read(&old)?;
+        fs::write(root.join(".shortcut"), &original)?;
+        fs::write(&link, "个人链接")?;
+        install_link(&root, &link)?;
+        if fs::read_to_string(&link)? != "个人链接" || fs::read(&old)? != original {
+            return Err(fail("个人快捷方式保护失败"));
+        }
+        fs::remove_file(&link)?;
+        fs::write(&old, "已修改")?;
+        install_link(&root, &link)?;
+        if link.exists() || fs::read_to_string(&old)? != "已修改" {
+            return Err(fail("修改过的旧快捷方式未保留"));
+        }
+        fs::write(&old, &original)?;
+        install_link(&root, &link)?;
+        if old.exists() || fs::read(link)? != original {
+            return Err(fail("旧快捷方式迁移失败"));
+        }
         verify_running(&root, &exe)?;
+        // 可选传入历史主程序来演练实际文件升级。只读取样本，绝不启动外部提供的文件。
+        if let Some(previous) = std::env::args_os().nth(2) {
+            fs::copy(previous, &exe)?;
+        }
         install(&root, false)?;
         if fs::read(exe)? != asset(101)? {
             return Err(fail("升级验证失败"));
@@ -455,7 +501,7 @@ fn run(mode: &str) -> io::Result<()> {
         }
         fs::write(
             root.join("result.txt"),
-            "临时安装、快捷方式、不同路径进程保护、运行实例正常退出、重复安装、主程序逐字节、登记失败的文件与临时注册表回滚、再次升级、卸载程序文件并保留个人文件通过",
+            "临时安装、Alpha 快捷方式迁移与个人链接保护、不同路径进程保护、运行实例正常退出、重复安装、主程序逐字节、登记失败的文件与临时注册表回滚、再次升级、卸载程序文件并保留个人文件通过",
         )?;
         return Ok(());
     }
@@ -469,7 +515,7 @@ fn run(mode: &str) -> io::Result<()> {
         return Ok(());
     }
     if mode == "--remove" {
-        if !message("确定卸载 Rust 预览版？个人数据和原晾衣架会保留。", MB_YESNO | MB_DEFBUTTON2) {
+        if !message("确定卸载晾衣架 Rust？个人数据和原晾衣架会保留。", MB_YESNO | MB_DEFBUTTON2) {
             return Ok(());
         }
         remove(&dir)?;
@@ -528,17 +574,17 @@ fn run(mode: &str) -> io::Result<()> {
     if !silent
         && !message(
             &format!(
-            "安装晾衣架 Rust 预览版 {}？\n\n{}\n\n与 1.x 独立安装，不自动迁移资料。已有 Rust 预览版会先尝试正常退出。",
-            env!("CARGO_PKG_VERSION"),
-            dir.display()
-        ),
+                "安装晾衣架 Rust {}？\n\n{}\n\n与 1.x 独立安装，不自动迁移资料。已安装的 Rust 版会先尝试正常退出。",
+                env!("CARGO_PKG_VERSION"),
+                dir.display()
+            ),
             MB_YESNO | MB_ICONINFORMATION,
         )
     {
         return Ok(());
     }
     install(&dir, true)?;
-    if !silent && message("已安装。现在启动晾衣架 Rust 预览版吗？", MB_YESNO | MB_ICONINFORMATION) {
+    if !silent && message("已安装。现在启动晾衣架 Rust 吗？", MB_YESNO | MB_ICONINFORMATION) {
         Command::new(dir.join("ClothesRack.exe")).spawn()?;
     }
     Ok(())

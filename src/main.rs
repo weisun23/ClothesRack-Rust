@@ -35,7 +35,6 @@ use windows_sys::{
     },
 };
 const PULSE: usize = 1;
-const FRAME: usize = 2;
 const INFO: usize = 3;
 const FILES: usize = 4;
 const LATER: usize = 5;
@@ -138,18 +137,12 @@ fn run() -> io::Result<()> {
         if !args.iter().any(|x| x == "--background") {
             app.command(command_id(&args[1..]).unwrap_or(0))?
         }
-        let mut m = zeroed();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            match app.event(&m) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => {
-                    app.report(&e);
-                    continue;
-                }
+        loop {
+            match app.dispatch(None) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => app.report(&e),
             }
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
         }
         app.remember_window();
         while app.recycling.is_some() {
@@ -273,6 +266,7 @@ struct App {
     discard_scan: bool,
     folder_offline: bool,
     decoding: Option<std::thread::JoinHandle<Vec<Thumb>>>,
+    discard_thumbs: bool,
     date_reader: Option<std::sync::mpsc::Receiver<Vec<(String, String)>>>,
     recycling: Option<Recycling>,
     h: HWND,
@@ -308,7 +302,11 @@ struct App {
     outside: bool,
     trigger_blocked: bool,
     away: Option<Instant>,
-    timer: Instant,
+    // 同一刷新周期仅提交鼠标最后一次位置，不因输入密集重置动画时钟。
+    frame_pending: bool,
+    frame_at: Instant,
+    frame_period: Duration,
+    frame_clock: HANDLE,
     notified: u32,
     // 剪贴板读取串行进行，切换场景或暂停收集时废弃尚未提交的结果。
     reading: Option<(u32, std::thread::JoinHandle<Option<Collected>>)>,
@@ -335,6 +333,9 @@ impl Drop for App {
             let _ = job.join();
         }
         unsafe {
+            if !self.frame_clock.is_null() {
+                CloseHandle(self.frame_clock);
+            }
             DestroyWindow(self.tip);
             DestroyWindow(self.h);
         }
@@ -356,6 +357,7 @@ impl App {
         ui.page_size = 12;
         Ok(Self {
             decoding: None,
+            discard_thumbs: false,
             date_reader: None,
             recycling: None,
             h,
@@ -391,7 +393,17 @@ impl App {
             outside: false,
             trigger_blocked: false,
             away: None,
-            timer: Instant::now(),
+            frame_pending: false,
+            frame_at: Instant::now(),
+            frame_period: Duration::from_secs_f64(1. / 60.),
+            frame_clock: unsafe {
+                CreateWaitableTimerExW(
+                    null(),
+                    null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                )
+            },
             notified: 0,
             reading: None,
             read_cancelled: false,
@@ -506,6 +518,7 @@ impl App {
             self.ui.refresh(&self.s);
             return Err(e);
         }
+        self.ui.reset_sprites();
         self.ui.refresh(&self.s);
         Ok(())
     }
@@ -522,6 +535,7 @@ impl App {
         match pin::persist(&self.root, &mut self.pins, self.group, &self.deferred_pins) {
             Ok(()) => self.pins_dirty = false,
             Err(e) => {
+                self.pins_dirty = true;
                 records::log(&self.root, &format!("贴图备份失败 {e}"));
                 self.flash("贴图备份失败，请另存重要图片")
             }
@@ -605,6 +619,7 @@ impl App {
         self.ui.hits.clear();
         self.ui.list.clear();
         self.ui.requests.clear();
+        self.discard_thumbs = self.decoding.is_some();
         self.ui.visible_images.clear();
         self.ui.unreadable.clear();
         self.date_reader = None;
@@ -614,6 +629,7 @@ impl App {
         self.ui.burst.clear();
         self.ui.arrival = None;
         self.ui.selected.clear();
+        self.ui.pending_selection.clear();
         self.ui.pull = 0.;
         self.ui.lift = 0.;
         self.down = None;
@@ -625,13 +641,15 @@ impl App {
         self.trigger_blocked = true;
         self.edge = None;
         self.pins.retain(|p| !p.preview);
-        self.timer(FRAME, 0);
+        self.frame_pending = false;
+        if !self.frame_clock.is_null() {
+            unsafe { CancelWaitableTimer(self.frame_clock) };
+        }
         self.timer(HOVER, 0);
         self.timer(CACHE, 10000);
         self.timer(PULSE, 85);
         if self.ui.thumbs > 6_000_000 {
-            self.ui.cache.clear();
-            self.ui.thumbs = 0;
+            self.ui.clear_thumbs();
         }
     }
     fn stop_capture(&mut self) {
@@ -666,6 +684,17 @@ impl App {
         };
         if page == Page::Rack {
             self.dpi = k.min(screen.w as f32 / 460.);
+            let mut mode: DEVMODEW = unsafe { zeroed() };
+            mode.dmSize = std::mem::size_of_val(&mode) as u16;
+            let display = wide(&device(screen.x, screen.y));
+            let hz = if unsafe { EnumDisplaySettingsW(display.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0
+                && mode.dmDisplayFrequency > 1
+            {
+                mode.dmDisplayFrequency.clamp(30, 165)
+            } else {
+                60
+            };
+            self.frame_period = Duration::from_secs_f64(1. / f64::from(hz));
             self.area = rect(
                 screen.x,
                 screen.y,
@@ -726,8 +755,51 @@ impl App {
         Ok(())
     }
     fn animate(&mut self) {
-        self.timer = Instant::now();
-        self.timer(FRAME, 12)
+        self.frame_pending = true;
+    }
+    /// 主循环与隔离验收共用同一个消息泵。仅动画期间等待单次高精度时钟，旧系统退回消息超时。
+    fn dispatch(&mut self, until: Option<Instant>) -> io::Result<bool> {
+        unsafe {
+            if self.frame_pending && self.frame_at.elapsed() >= self.frame_period {
+                self.frame_pending = false;
+                self.tick_frame()?;
+            }
+            // 每次提交后至少让出一次消息处理机会，慢帧和连续移动都不能饿死另一方。
+            let mut msg: MSG = zeroed();
+            if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                let mut wait = until.map_or(INFINITE, |t| {
+                    t.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128 - 1) as u32 + 1
+                });
+                let mut count = 0;
+                if self.frame_pending {
+                    let left = self.frame_period.saturating_sub(self.frame_at.elapsed());
+                    let due = -((left.as_nanos() / 100).max(1) as i64);
+                    if left.is_zero() {
+                        return Ok(true);
+                    }
+                    if !self.frame_clock.is_null() && SetWaitableTimer(self.frame_clock, &due, 0, None, null(), 0) != 0
+                    {
+                        count = 1;
+                    } else {
+                        wait = wait.min(left.as_millis() as u32 + 1);
+                    }
+                }
+                if MsgWaitForMultipleObjectsEx(count, &self.frame_clock, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                    == WAIT_FAILED
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(true);
+            }
+            if msg.message == WM_QUIT {
+                return Ok(false);
+            }
+            if !self.event(&msg)? {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Ok(true)
+        }
     }
     fn paint(&mut self) -> io::Result<()> {
         let a = self.area;
@@ -842,6 +914,7 @@ impl App {
             false,
         );
         if self.decoding.is_none() && !self.ui.requests.is_empty() {
+            self.discard_thumbs = false;
             let paths = std::mem::take(&mut self.ui.requests);
             self.decoding = Some(std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
                 paths
@@ -866,6 +939,10 @@ impl App {
         let rows = job.join().map_err(|_| io::Error::other("缩略图解码异常"))?;
         if !matches!(self.ui.page, Page::Images | Page::Rack) {
             return Ok(());
+        }
+        // 上一窗口或同名旧文件的解码结果不能覆盖刚收到的截图，重新按可见区域调度。
+        if self.discard_thumbs {
+            return self.paint();
         }
         for thumb in rows {
             if !self.ui.visible_images.contains(&thumb.path) || self.ui.cache.contains_key(&thumb.path) {
@@ -903,8 +980,8 @@ impl App {
         Ok(())
     }
     fn tick_frame(&mut self) -> io::Result<()> {
-        let dt = self.timer.elapsed().as_secs_f32().min(0.06);
-        self.timer = Instant::now();
+        let dt = self.frame_at.elapsed().as_secs_f32().min(0.035);
+        self.frame_at = Instant::now();
         if self.slide.is_some_and(|t| t.elapsed().as_millis() > 160) {
             self.slide = None;
             move_to(self.h, self.area.x, self.area.y)
@@ -928,20 +1005,28 @@ impl App {
             }
         }
         let want = if self.ui.hovered.is_some() { 1. } else { 0. };
-        self.ui.lift += (want - self.ui.lift) * (dt * 24.).min(1.);
+        self.ui.lift += (want - self.ui.lift) * (1. - (-32. * dt).exp());
         if (want - self.ui.lift).abs() < 0.005 {
             self.ui.lift = want;
         }
         if self.ui.arrival.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() >= 380) {
             self.ui.arrival = None
         }
-        if self.release.is_none() && self.ui.arrival.is_none() && self.ui.lift == want {
+        if self.release.is_some() || self.ui.arrival.is_some() || self.ui.lift != want || self.slide.is_some() {
+            self.animate();
+        }
+        if self.release.is_none()
+            && self.ui.arrival.is_none()
+            && self.ui.lift == want
+            && !self.pulling
+            && self.ui.motion.is_none()
+            && self.ui.hot == Act::None
+        {
             if let Some(t) = self.slide {
                 let dy = -((1. - t.elapsed().as_secs_f32() / 0.16).clamp(0., 1.)).powi(3) * self.area.h as f32;
                 move_to(self.h, self.area.x, self.area.y + dy as i32);
                 return Ok(());
             }
-            self.timer(FRAME, 0);
         }
         self.paint()
     }
@@ -1200,10 +1285,12 @@ impl App {
         };
         self.invalidate_undo();
         self.s.screenshots.insert(file.clone());
-        self.ui.cache.remove(&file);
-        self.ui.unreadable.remove(&file);
-        self.ui.dates.remove(&file);
+        if self.decoding.is_some() && self.ui.visible_images.contains(&file) {
+            self.discard_thumbs = true;
+        }
+        self.ui.remove_thumb(&file);
         let hang = self.s.collect(file.clone(), external.is_none(), self.s.auto_hang);
+        self.ui.remember_selection();
         if let Err(error) = self.save() {
             if external.is_none() {
                 if let Err(e) = fs::remove_file(&file) {
@@ -1336,6 +1423,7 @@ impl App {
                 self.s.add_text(text);
                 if self.s.texts.len() != len {
                     self.invalidate_undo();
+                    self.ui.remember_selection();
                     self.change()?;
                     if self.s.text_feedback {
                         self.flash("文字已收进信封")
@@ -1489,12 +1577,10 @@ impl App {
             batch.finished += 1;
             self.ui.clearing.remove(item.path());
             if job.join().unwrap_or(false) {
-                self.s.forget(&item);
+                self.s.forget(std::slice::from_ref(&item));
                 self.invalidate_undo();
                 batch.selected.remove(item.path());
-                if batch.basket {
-                    self.ui.cache.remove(item.path());
-                }
+                self.ui.remove_thumb(item.path());
                 if let Err(error) = self.save() {
                     self.ui.clearing.clear();
                     return Err(error);
@@ -1578,12 +1664,13 @@ impl App {
         }
         let (owned, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|it| self.s.can_recycle(&self.root, it));
         self.undo = owned.is_empty().then(|| self.s.clone());
-        for it in rest {
-            if matches!(it, Item::Note(_)) {
-                self.s.forget(&it)
-            } else {
-                self.s.rack_mut().remove(&it)
-            }
+        // 只取下外部图片，绝不从图片篮子或其他场景清除其引用。
+        let (notes, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|it| matches!(it, Item::Note(_)));
+        if !notes.is_empty() {
+            self.s.forget(&notes)
+        }
+        for it in others {
+            self.s.rack_mut().remove(&it)
         }
         self.save()?;
         if !owned.is_empty() {
@@ -1751,7 +1838,7 @@ impl App {
                     if !self.s.relink(&it, new) {
                         self.flash("目标重复或类型不一致")
                     } else {
-                        self.ui.cache.remove(it.path());
+                        self.ui.remove_thumb(it.path());
                         self.change()?
                     }
                 }
@@ -2058,7 +2145,7 @@ impl App {
                 if let Some(path) = choose(false, "json") {
                     let next = State::read(Path::new(&path), true)?;
                     if confirm(&format!(
-                        "备份中有 {} 个场景、{} 张图片和 {} 条文字。替换预览版当前配置和记录？原文件不会被删除。",
+                        "备份中有 {} 个场景、{} 张图片和 {} 条文字。替换 Rust 版当前配置和记录？原文件不会被删除。",
                         next.scenes.len(),
                         next.images.len(),
                         next.texts.len()
@@ -2074,7 +2161,7 @@ impl App {
                         self.group = self.s.rack().active_group.unwrap_or_default();
                         self.last_pin.clear();
                         self.ui.row = self.s.rack().default;
-                        self.ui.cache.clear();
+                        self.ui.clear_thumbs();
                         self.save()?;
                         self.sync();
                         self.paint()?;
@@ -2181,22 +2268,8 @@ impl App {
                 self.paint()?
             }
             Act::Key => {
-                let label = |k: u32, m: u32| {
-                    format!(
-                        "{}{}{}{}{}",
-                        if m & 2 != 0 { "Ctrl+" } else { "" },
-                        if m & 1 != 0 { "Alt+" } else { "" },
-                        if m & 4 != 0 { "Shift+" } else { "" },
-                        if m & 8 != 0 { "Win+" } else { "" },
-                        if (112..=135).contains(&k) {
-                            format!("F{}", k - 111)
-                        } else {
-                            char::from_u32(k).unwrap_or('?').to_string()
-                        }
-                    )
-                };
-                let k1 = format!("展开挂架   {}", label(self.s.shortcut_key, self.s.shortcut_mod));
-                let k2 = format!("区域截图   {}", label(self.s.capture_key, self.s.capture_mod));
+                let k1 = format!("展开挂架   {}", desk::key_label(self.s.shortcut_key, self.s.shortcut_mod));
+                let k2 = format!("区域截图   {}", desk::key_label(self.s.capture_key, self.s.capture_mod));
                 let cmd = popup(
                     self.h,
                     &[
@@ -2223,7 +2296,8 @@ impl App {
                     } else {
                         (&mut self.s.capture_key, &mut self.s.capture_mod)
                     };
-                    let Some(v) = input("快捷键 · 例如 Ctrl+Shift+S", &label(*key, *mods), false) else {
+                    let Some(v) = input("快捷键 · 例如 Ctrl+Shift+S", &desk::key_label(*key, *mods), false)
+                    else {
                         return Ok(());
                     };
                     let (code, mask) = parse_hotkey(&v, other)?;
@@ -2293,6 +2367,7 @@ impl App {
                 if let Some(q) = input("输入关键词，清空以显示全部", &self.ui.query, false) {
                     self.ui.query = q;
                     self.ui.index = 0;
+                    self.ui.pending_selection.clear();
                     self.ui.refresh(&self.s);
                     self.paint()?
                 }
@@ -2305,6 +2380,7 @@ impl App {
                 if n != 0 {
                     self.ui.days = n as usize - 1;
                     self.ui.index = 0;
+                    self.ui.pending_selection.clear();
                     self.ui.refresh(&self.s);
                     self.paint()?
                 }
@@ -2327,6 +2403,7 @@ impl App {
                         self.ui.filter = mode as usize - 1
                     }
                     self.ui.index = 0;
+                    self.ui.pending_selection.clear();
                     self.ui.refresh(&self.s);
                     self.paint()?
                 }
@@ -2418,12 +2495,14 @@ impl App {
                 } else {
                     self.undo = Some(self.s.clone());
                     let mut count = 0;
-                    for it in selected {
-                        if a == Act::Forget {
-                            self.s.forget(&it);
-                            count += 1
-                        } else if self.s.rack_mut().place(it, self.ui.target, usize::MAX) {
-                            count += 1
+                    if a == Act::Forget {
+                        count = selected.len();
+                        self.s.forget(&selected);
+                    } else {
+                        for it in selected {
+                            if self.s.rack_mut().place(it, self.ui.target, usize::MAX) {
+                                count += 1
+                            }
                         }
                     }
                     self.change()?;
@@ -2515,8 +2594,7 @@ impl App {
         self.watch = Default::default();
         self.ui.row = self.s.rack().default;
         self.ui.refresh(&self.s);
-        self.ui.cache.clear();
-        self.ui.thumbs = 0;
+        self.ui.clear_thumbs();
         self.pins_dirty = false;
         self.timer(SAVE_PINS, 0);
         records::log(
@@ -2570,12 +2648,13 @@ impl App {
                     }
                 }
             }
-            Ok(Downloaded(path)) => {
+            Ok(Downloaded(path, release)) => {
                 if confirm("安装器版本和 SHA-256 已核对。现在启动安装？") {
                     self.save_pins();
                     if self.pins_dirty {
                         return Ok(());
                     }
+                    update::validate(&path, &release)?;
                     std::process::Command::new(path).spawn()?;
                 }
             }
@@ -3899,7 +3978,8 @@ impl App {
                     if let Some((_, _, sy, _)) = self.down {
                         self.ui.pull = stretch(self.s.theme, (y - sy) as f32)
                     }
-                    return self.paint();
+                    self.animate();
+                    return Ok(());
                 }
                 if let Some((Act::Card(row, i), sx, sy, _)) = self.down {
                     if (sx - x).abs() + (sy - y).abs() > 6 || self.ui.motion.is_some() {
@@ -3922,7 +4002,8 @@ impl App {
                         self.ui.motion = Some((row, i, x, y));
                         self.ui.drop =
                             self.ui.row_at(&self.s, x, y, (self.area.w as f32 / self.dpi) as i32).map(|r| (r, x));
-                        return self.paint();
+                        self.animate();
+                        return Ok(());
                     }
                 }
                 let row = if page == Page::Rack {
@@ -3943,7 +4024,8 @@ impl App {
                         };
                         self.hovered_since = Instant::now();
                         self.timer(HOVER, if self.s.hover && matches!(a, Act::Card(..)) { 380 } else { 0 });
-                        self.animate()
+                        self.animate();
+                        return Ok(());
                     }
                     self.paint()?
                 }
@@ -3958,9 +4040,12 @@ impl App {
                 }
                 if self.pulling {
                     self.pulling = false;
+                    self.frame_pending = false;
                     self.ui.pull = stretch(self.s.theme, (y - sy) as f32);
                     let row = self.ui.row;
                     if y - sy >= 180 {
+                        // 快速拖出后直接松手时，最后一帧可能仍待提交，先按释放点生成快照。
+                        self.paint()?;
                         let items = self.s.rack().rods[row].items.clone();
                         let snapshot = self
                             .ui
@@ -4137,7 +4222,6 @@ impl App {
                 THUMBNAILS => self.accept_thumbs()?,
                 DATES => self.accept_dates()?,
                 PULSE => self.pulse()?,
-                FRAME => self.tick_frame()?,
                 INFO => {
                     hide(self.tip);
                     self.timer(INFO, 0)
@@ -4146,8 +4230,7 @@ impl App {
                 CACHE => {
                     self.timer(CACHE, 0);
                     if self.ui.page == Page::Hidden {
-                        self.ui.cache.clear();
-                        self.ui.thumbs = 0;
+                        self.ui.clear_thumbs();
                     }
                 }
                 FILES => {
@@ -4342,8 +4425,14 @@ impl App {
             SHUT if self.ed.is_some() => self.close_editor()?,
             SHUT => self.close(),
             id if id == WM_APP + 13 => {
-                if !self.captured {
-                    unsafe { PostQuitMessage(0) }
+                // 安装器只可请求正常退出。编辑、回收或贴图保存失败时保留当前进程。
+                if !self.captured && self.ed.is_none() && self.recycling.is_none() {
+                    if self.pins_dirty {
+                        self.save_pins();
+                    }
+                    if !self.pins_dirty {
+                        unsafe { PostQuitMessage(0) }
+                    }
                 }
             }
             id if id == WM_APP + 10 && !self.captured => match m.lParam as u32 {

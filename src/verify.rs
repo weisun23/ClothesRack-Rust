@@ -45,20 +45,8 @@ fn settle_thumbs(app: &mut App) -> io::Result<()> {
 }
 fn pump(app: &mut App, ms: u64) -> io::Result<()> {
     let until = Instant::now() + Duration::from_millis(ms);
-    unsafe {
-        while Instant::now() < until {
-            let mut msg = zeroed();
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if msg.message == WM_QUIT {
-                    return Err(io::Error::other("窗口提前退出"));
-                }
-                if !app.event(&msg)? {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            MsgWaitForMultipleObjects(0, null(), 0, 12, QS_ALLINPUT);
-        }
+    while Instant::now() < until {
+        assert_ok(app.dispatch(Some(until))?, "窗口提前退出")?;
     }
     Ok(())
 }
@@ -90,11 +78,6 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let _runtime = paint::Runtime::start()?;
     let ico = icon();
     init(ico)?;
-    let setup = std::env::current_exe()?.with_file_name("ClothesRackSetup.exe");
-    if setup.is_file() && setup.parent().is_some_and(|p| p.ends_with("releases")) {
-        update::verify_package(&setup)?;
-        writeln!(report, "通过 安装器产品、版本、SHA-256 和错误摘要拦截")?;
-    }
     let mut app = App::new(root.clone(), ico)?;
     assert_ok(transfer::register(app.h), "独立窗口无法注册拖放目标")?;
     transfer::revoke(app.h);
@@ -102,7 +85,8 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let thread = unsafe { GetWindowThreadProcessId(app.h, null_mut()) };
     assert_ok(thread != 0 && unsafe { GetThreadDesktop(thread) } == desk, "桌面隔离失败")?;
     writeln!(report, "创建隐藏窗口 {:?}，初始工作集与私有提交量 KiB {:?}", t.elapsed(), memory())?;
-    if let Some(path) = std::env::args_os().nth(2) {
+    let stress = std::env::args_os().nth(2).is_some_and(|arg| arg == "--stress");
+    if let Some(path) = std::env::args_os().nth(2).filter(|_| !stress) {
         if path == "--upgrade-test" {
             // 测试子进程只接收自己隐藏窗口的消息。安装器异常退出时也能超时结束。
             fs::write(root.join("window-id"), (app.h as usize).to_string())?;
@@ -124,7 +108,25 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             }
             return Err(io::Error::other("未收到正常退出请求"));
         }
-        let legacy = State::read(Path::new(&path), true)?;
+        // Alpha 原地升级走正常启动读写路径，保留场景身份和自有截图权限。备份导入另行测试。
+        let old_path = Path::new(&path);
+        let input = fs::read_to_string(old_path)?;
+        let json: serde_json::Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
+        if json["version"] == 2 && json["scenes"].is_array() {
+            let upgraded = root.join("原地升级");
+            fs::create_dir(&upgraded)?;
+            fs::copy(old_path, upgraded.join("state.json"))?;
+            let state = records::load(&upgraded)?;
+            records::save(&upgraded, &state)?;
+            assert_ok(records::load(&upgraded)? == state, "Alpha 正常启动读写后配置变化")?;
+            writeln!(
+                report,
+                "通过 Alpha 配置副本正常加载、写盘和重读一致，保留 {} 个场景、{} 张自有截图",
+                state.scenes.len(),
+                state.owned.len()
+            )?;
+        }
+        let legacy = State::read(old_path, true)?;
         assert_ok(legacy.owned.is_empty(), "不允许回收导入文件")?;
         writeln!(
             report,
@@ -140,6 +142,11 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let begin = cpu();
     pump(&mut app, 2400)?;
     writeln!(report, "空闲 2.4 秒 CPU 时间 {} ms，工作集与私有提交量 KiB {:?}", cpu() - begin, memory())?;
+    let setup = std::env::current_exe()?.with_file_name("ClothesRackSetup.exe");
+    if setup.is_file() && setup.parent().is_some_and(|p| p.ends_with("releases")) {
+        update::verify_package(&setup)?;
+        writeln!(report, "通过 正式版和 Alpha 更新器双表、版本、SHA-256 和错误摘要拦截")?;
+    }
     for i in 0..9 {
         let mut c = Canvas::new(660, 400)?;
         c.clear(WHITE);
@@ -164,6 +171,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.s.add_text(text.into());
     }
     app.save()?;
+    if stress {
+        return stability(&mut app, &mut report);
+    }
     for (page, name) in [
         (Page::Home, "首页"),
         (Page::Settings, "设置"),
@@ -177,7 +187,23 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.open(page)?;
         pump(&mut app, 210)?;
         settle_thumbs(&mut app)?;
+        if page == Page::Home {
+            assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Key), "首页缺少快捷键入口")?;
+        }
+        if page == Page::Settings {
+            for i in 0..16 {
+                let expected = if i == 15 { Act::Autostart } else { Act::Switch(i) };
+                assert_ok(app.ui.hits.iter().filter(|(_, a)| *a == expected).count() == 1, "设置开关缺漏或重复")?;
+            }
+        }
         if page == Page::Images {
+            assert_ok(
+                !app.ui
+                    .hits
+                    .iter()
+                    .any(|(_, a)| matches!(a, Act::Delete | Act::Forget | Act::Hang | Act::Prev | Act::Next)),
+                "空选择或单页操作未禁用",
+            )?;
             assert_ok(files.iter().all(|p| app.ui.cache.contains_key(p)), "缩略图未全部显示")?;
             writeln!(report, "通过 9 张图片分批解码及页面回填")?;
         }
@@ -267,6 +293,18 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let saved = records::load(&root)?;
     assert_ok(!saved.image_feedback && saved.text_feedback, "复制提醒未保存")?;
     assert_ok(!app.s.can_recycle(&app.root, &Item::File(files[0].clone())), "普通文件误判为截图")?;
+    // 用文件占住临时 Pins 目录，验证安装器请求不会强制退出未备份的实例。
+    let blocked = root.join("备份受阻");
+    fs::create_dir(&blocked)?;
+    fs::write(blocked.join("Pins"), b"blocked")?;
+    app.root = blocked;
+    app.save_pins();
+    assert_ok(app.pins_dirty, "备份失败被误判为成功")?;
+    let upgrade = MSG { hwnd: app.h, message: WM_APP + 13, ..unsafe { zeroed() } };
+    app.event(&upgrade)?;
+    pump(&mut app, 25)?;
+    assert_ok(app.pins_dirty, "有未保存贴图时仍允许升级")?;
+    app.root = root.clone();
     app.pin_item(item.clone(), false)?;
     pump(&mut app, 100)?;
     assert_ok(unsafe { IsWindowVisible(app.pins[0].hwnd) } != 0, "贴图不可见")?;
@@ -284,6 +322,10 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     assert_ok(pin::restore(&root, &app.s, &mut Vec::new())?.1.is_empty(), "关闭的贴图被错误恢复")?;
     writeln!(report, "通过 贴图原像素重载、关闭后不复活、下拉拖回取消")?;
     app.edit(Canvas::load(item.path(), 32768)?, true)?;
+    app.event(&upgrade)?;
+    pump(&mut app, 25)?;
+    assert_ok(app.ed.is_some() && !app.pins_dirty, "升级请求打断编辑或贴图重试保存失败")?;
+    writeln!(report, "通过 贴图备份失败拒绝升级、恢复后写盘、编辑中保留工作区")?;
     let output = app.ed.as_ref().unwrap().export()?;
     assert_ok(output.w == 660 && output.h == 400, "原图导出尺寸改变")?;
     app.paint()?;
@@ -292,8 +334,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     assert_ok(unsafe { IsWindowVisible(app.h) } == 0 && app.frame.is_none(), "收起未释放画布")?;
     writeln!(report, "通过 8 种材质、下拉对齐、跨杆插入、撤销、提醒开关、贴图与旋转、编辑和收起。")?;
     parity(&mut app, &root, &item, &mut report)?;
-    app.ui.cache.clear();
-    app.ui.thumbs = 0;
+    app.ui.clear_thumbs();
     let prior = app.s.clone();
     app.open(Page::Images)?;
     settle_dates(&mut app)?;
@@ -313,6 +354,74 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         DestroyIcon(ico);
     }
     Ok(())
+}
+
+/// 在隔离桌面反复创建和销毁贴图窗口，系统第一次加载字体等资源计入预热。
+fn stability(app: &mut App, report: &mut fs::File) -> io::Result<()> {
+    fn resources() -> io::Result<[u32; 3]> {
+        unsafe {
+            let proc = GetCurrentProcess();
+            let mut handles = 0;
+            if GetProcessHandleCount(proc, &mut handles) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let gdi = GetGuiResources(proc, GR_GDIOBJECTS);
+            let user = GetGuiResources(proc, GR_USEROBJECTS);
+            assert_ok(gdi > 0 && user > 0, "图形资源采样失败")?;
+            Ok([gdi, user, handles])
+        }
+    }
+    let start = Instant::now();
+    let mut baseline = [0; 3];
+    let mut committed = 0;
+    for n in 1..=216 {
+        app.open([Page::Images, Page::Settings, Page::Home, Page::Texts][n % 4])?;
+        app.timer(PULSE, 0);
+        settle_thumbs(app)?;
+        app.s.theme = n % MATERIALS.len();
+        app.open(Page::Rack)?;
+        app.timer(PULSE, 0);
+        app.slide = None;
+        settle_thumbs(app)?;
+        let x = 211;
+        let y = model::height(app.s.theme, 0, x as f32 * app.dpi / app.area.w as f32, 0.5, 0.) as i32;
+        let mouse = |app: &mut App, message, y| app.mouse(&MSG { hwnd: app.h, message, ..unsafe { zeroed() } }, x, y);
+        mouse(app, WM_LBUTTONDOWN, y)?;
+        assert_ok(app.pulling, "未命中下拉区域")?;
+        let before = app.frame_at;
+        for offset in 1..=240 {
+            mouse(app, WM_MOUSEMOVE, y + offset)?;
+        }
+        assert_ok(app.frame_pending && app.frame_at == before, "密集鼠标事件重置了帧时钟")?;
+        pump(app, 44)?;
+        assert_ok(app.frame_at > before && app.ui.pull > 0., "拖动时未提交画面")?;
+        mouse(app, WM_MOUSEMOVE, y + 6)?;
+        mouse(app, WM_LBUTTONUP, y + 6)?;
+        pump(app, 650)?;
+        assert_ok(!app.frame_pending && app.release.is_none() && app.ui.pull == 0., "回弹后仍有动画")?;
+        assert_ok(app.s.images.len() == 9 && app.s.rack().rods[0].items.len() == 3, "拖回后挂件丢失")?;
+        app.pin_item(Item::Image(app.s.images[0].clone()), true)?;
+        assert_ok(app.pins.len() == 1, "预览贴图数量异常")?;
+        app.close();
+        assert_ok(app.pins.is_empty() && app.frame.is_none() && !app.frame_pending, "残留窗口或帧请求")?;
+        if n == 16 || n % 40 == 16 {
+            let values = resources()?;
+            let (ws, private) = memory();
+            writeln!(report, "第 {n} 轮 GDI、USER、进程句柄 {values:?}，工作集 {ws} KiB，私有提交 {private} KiB")?;
+            if n == 16 {
+                baseline = values;
+                committed = private
+            } else {
+                assert_ok(values.iter().zip(baseline).all(|(v, b)| *v <= b + 5), "图形对象或进程句柄持续增长")?;
+                assert_ok(private <= committed + 16384, "私有提交增长超过 16 MiB")?;
+            }
+        }
+    }
+    writeln!(
+        report,
+        "通过 16 轮预热和 200 轮八种材质切换、窗口开合、下拉拖回、回弹停帧、预览销毁，共用时 {:.1} 秒",
+        start.elapsed().as_secs_f64()
+    )
 }
 
 /// 只对合成图片操作。走窗口实际按键及保存路径，不采集屏幕、触发全局快捷键或写剪贴板。
@@ -342,6 +451,10 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     app.ui.query = "示例".into();
     app.ui.refresh(&app.s);
     app.action(Act::SelectAll)?;
+    assert_ok(
+        !app.ui.hits.iter().any(|(_, a)| *a == Act::Delete) && app.ui.hits.iter().any(|(_, a)| *a == Act::Forget),
+        "外部原图不应开放回收",
+    )?;
     let before = app.ui.selected.clone();
     for kind in [WM_DPICHANGED, WM_DISPLAYCHANGE] {
         app.event(&MSG { hwnd: app.h, message: CHANGE, wParam: kind as usize, ..unsafe { zeroed() } })?;
@@ -371,6 +484,8 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     app.ui.index = 0;
     app.action(Act::SelectAll)?;
     assert_ok(app.ui.selected.len() == 10, "全选结果数量错误")?;
+    assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Delete), "包含本机截图时缺少回收入口")?;
+    writeln!(report, "通过 首页快捷键、设置 16 项映射、空选与单页禁用、手动图片和混合选择回收入口")?;
     settle_thumbs(app)?;
     app.frame.as_ref().unwrap().save(&root.join("批量选择.png"))?;
     app.close();
@@ -838,6 +953,14 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
     app.read_cancelled = false;
     app.accept_clip(Some(Collected::Text("测试正文".into())))?;
     assert_ok(n + 1 == app.s.texts.len(), "有效正文未收集")?;
+    app.open(Page::Images)?;
+    app.ui.days = 0;
+    app.ui.filter = 0;
+    app.ui.pending = false;
+    app.ui.index = 0;
+    app.ui.refresh(&app.s);
+    app.action(Act::Select(0))?;
+    let selected = app.ui.list[0].clone();
     let count = app.s.images.len();
     app.s.collect_image = true;
     app.s.auto_hang = false;
@@ -848,6 +971,13 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
     data[3] = INK;
     app.accept_clip(Some(Collected::Image(256, 256, data)))?;
     assert_ok(app.s.images.len() == count + 2, "重复通知或单像素变化判断错误")?;
+    assert_ok(
+        app.ui.selected.len() == 1 && app.ui.selected.contains(&2) && app.ui.list[2] == selected,
+        "插入新图导致勾选错位",
+    )?;
+    settle_thumbs(app)?;
+    app.close();
+    writeln!(report, "通过 后台连续收图保留原勾选且新图不被误选")?;
     writeln!(report, "通过 专注期间和过期读取不入库、有效便签收集、同图两秒去重、单像素差异保留")?;
     Ok(())
 }
@@ -1033,8 +1163,7 @@ fn verify_history(app: &mut App, root: &Path, report: &mut fs::File) -> io::Resu
     let t = Instant::now();
     app.s = State::read(&json, false)?;
     let read = t.elapsed().as_micros();
-    app.ui.cache.clear();
-    app.ui.thumbs = 0;
+    app.ui.clear_thumbs();
     let start = Instant::now();
     app.open(Page::Images)?;
     settle_thumbs(app)?;
@@ -1048,11 +1177,28 @@ fn verify_history(app: &mut App, root: &Path, report: &mut fs::File) -> io::Resu
     assert_ok(app.ui.cache.len() == 16, "末页缩略图数量错误")?;
     app.action(Act::SelectAll)?;
     assert_ok(app.ui.selected.len() == 10000, "大清单跨页全选遗漏")?;
+    let first_file = PathBuf::from(&app.s.images[0]);
+    let original = fs::read(&first_file)?;
+    let start = Instant::now();
+    app.action(Act::Forget)?;
+    let clear = start.elapsed().as_micros();
+    assert_ok(
+        app.s.images.is_empty() && app.ui.list.is_empty() && fs::read(first_file)? == original,
+        "仅清记录误删原件或记录未清空",
+    )?;
+    app.action(Act::Undo)?;
+    assert_ok(app.s.images == state.images && app.ui.list.len() == 10000, "批量清记录撤销不完整")?;
+    writeln!(report, "通过跨页全选并仅清 10000 条记录 {clear} µs、原件逐字节保留与撤销恢复顺序")?;
     let start = Instant::now();
     app.ui.query = "样本-09 png".into();
     app.ui.refresh(&app.s);
     let search = start.elapsed().as_micros();
     assert_ok(app.ui.list.len() == 1000 && app.s.images.len() == 10000, "大清单筛选截断或清单被修改")?;
+    app.close();
+    app.open(Page::Rack)?;
+    app.slide = None;
+    app.paint()?;
+    app.frame.as_ref().unwrap().save(&root.join("万条计数.png"))?;
     app.close();
     app.s = prior;
     app.save()?;

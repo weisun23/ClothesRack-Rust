@@ -21,7 +21,7 @@ pub struct Release {
 pub enum ResultItem {
     Current,
     Found(Release),
-    Downloaded(PathBuf),
+    Downloaded(PathBuf, Release),
 }
 pub struct Job {
     pub manual: bool,
@@ -51,9 +51,9 @@ fn version(text: &str) -> Option<(u32, u32, u32, u8, u32)> {
     let v = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?, stage, seq);
     (it.next().is_none() && clean.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))).then_some(v)
 }
-fn latest(data: &[u8]) -> io::Result<Option<Release>> {
+fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
     let all: Vec<serde_json::Value> = serde_json::from_slice(data)?;
-    let installed = version(env!("CARGO_PKG_VERSION")).unwrap();
+    let installed = version(installed).ok_or_else(|| invalid("本地版本格式异常"))?;
     let mut newest = installed;
     let mut found = None;
     for row in all {
@@ -62,7 +62,7 @@ fn latest(data: &[u8]) -> io::Result<Option<Release>> {
         if !tag.starts_with('v')
             || v <= newest
             || row["draft"] != false
-            || installed.3 == 3 && row["prerelease"] != false
+            || installed.3 == 3 && (v.3 != 3 || row["prerelease"] != false)
         {
             continue;
         }
@@ -116,7 +116,7 @@ fn digest(data: &[u8]) -> io::Result<String> {
     }
     Ok(out.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn resource(path: &Path, key: &str) -> io::Result<String> {
+fn resource(path: &Path, table: &str, key: &str) -> io::Result<String> {
     unsafe {
         let p = wide(&path.to_string_lossy());
         let n = GetFileVersionInfoSizeW(p.as_ptr(), null_mut());
@@ -129,7 +129,7 @@ fn resource(path: &Path, key: &str) -> io::Result<String> {
         }
         let mut ptr = null_mut();
         let mut size = 0;
-        let name = wide(&format!(r"\StringFileInfo\080404b0\{key}"));
+        let name = wide(&format!(r"\StringFileInfo\{table}\{key}"));
         if VerQueryValueW(data.as_ptr().cast(), name.as_ptr(), &mut ptr, &mut size) == 0
             || ptr.is_null()
             || !(1..=256).contains(&size)
@@ -151,9 +151,9 @@ pub fn validate(path: &Path, release: &Release) -> io::Result<()> {
     {
         return Err(invalid("安装器 SHA-256 校验失败"));
     }
-    if resource(path, "OriginalFilename")? != NAME
-        || resource(path, "ProductName")? != "晾衣架 Rust 预览版"
-        || resource(path, "ProductVersion")? != release.tag.trim_start_matches('v')
+    if resource(path, "080403a8", "OriginalFilename")? != NAME
+        || resource(path, "080403a8", "ProductName")? != "晾衣架 Rust"
+        || resource(path, "080403a8", "ProductVersion")? != release.tag.trim_start_matches('v')
     {
         return Err(invalid("安装器产品或版本不符"));
     }
@@ -164,7 +164,7 @@ pub fn check(manual: bool) -> Job {
         manual,
         task: thread::spawn(move || {
             let out = gh(&["api", "repos/weisun23/ClothesRack-Rust/releases?per_page=30"])?;
-            Ok(latest(&out)?.map_or(ResultItem::Current, ResultItem::Found))
+            Ok(latest(&out, env!("CARGO_PKG_VERSION"))?.map_or(ResultItem::Current, ResultItem::Found))
         }),
     }
 }
@@ -187,7 +187,7 @@ pub fn download(root: PathBuf, release: Release) -> Job {
                 &dir.to_string_lossy(),
             ])?;
             validate(&out, &release)?;
-            Ok(ResultItem::Downloaded(out))
+            Ok(ResultItem::Downloaded(out, release))
         }),
     }
 }
@@ -195,7 +195,15 @@ pub fn verify_package(path: &Path) -> io::Result<()> {
     let data = fs::read(path)?;
     let mut r =
         Release { tag: format!("v{}", env!("CARGO_PKG_VERSION")), size: data.len() as u64, digest: digest(&data)? };
+    drop(data);
     validate(path, &r)?;
+    // 另走一次 Alpha 的固定表读取路径，防止改动安装资源后旧版无法升级。
+    if resource(path, "080404b0", "ProductName")? != "晾衣架 Rust 预览版"
+        || resource(path, "080404b0", "OriginalFilename")? != NAME
+        || resource(path, "080404b0", "ProductVersion")? != env!("CARGO_PKG_VERSION")
+    {
+        return Err(invalid("安装器与 Alpha 更新器不兼容"));
+    }
     r.digest = "0".repeat(64);
     if validate(path, &r).is_ok() {
         return Err(invalid("错误哈希被接受"));
@@ -213,8 +221,16 @@ mod tests {
         assert_eq!(digest(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let asset = serde_json::json!({"name":NAME,"size":4096,"digest":format!("sha256:{}","c".repeat(64))});
         let rows = serde_json::json!([{"tag_name":"v3.0.0","draft":true,"assets":[asset.clone()]},
+        {"tag_name":"v2.5.0-rc.1","draft":false,"prerelease":false,"assets":[asset.clone()]},
+        {"tag_name":"v2.4.0","draft":false,"prerelease":true,"assets":[asset.clone()]},
         {"tag_name":"v2.2.0","draft":false,"assets":[{"name":NAME,"size":10}]},
         {"tag_name":"v2.1.0","draft":false,"prerelease":false,"assets":[asset]}]);
-        assert_eq!(latest(&serde_json::to_vec(&rows).unwrap()).unwrap().unwrap().tag, "v2.1.0");
+        let bytes = serde_json::to_vec(&rows).unwrap();
+        assert_eq!(latest(&bytes, "2.0.0").unwrap().unwrap().tag, "v2.1.0");
+        assert!(latest(&bytes, "2.1.0").unwrap().is_none());
+        let rows = serde_json::json!([{"tag_name":"v2.0.0","draft":false,"prerelease":false,"assets":[asset]}]);
+        let release = serde_json::to_vec(&rows).unwrap();
+        assert_eq!(latest(&release, "2.0.0-alpha.4").unwrap().unwrap().tag, "v2.0.0");
+        assert!(latest(&release, "2.0.0").unwrap().is_none());
     }
 }

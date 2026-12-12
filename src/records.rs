@@ -1,4 +1,4 @@
-//! 仅写入预览版目录。写盘失败时保留旧文件，并给出可恢复的错误。
+//! 仅写入 Rust 独立数据目录。写盘失败时保留旧文件，并给出可恢复的错误。
 use crate::{model::*, paint::Canvas};
 use std::{
     collections::HashMap,
@@ -280,7 +280,7 @@ mod tests {
                 let imported = State::read(&root.join("state.json"), true).unwrap();
                 assert!(!imported.can_recycle(&root, &item));
             }
-            s.forget(&item);
+            s.forget(&[item]);
             assert!(p.exists())
         }
     }

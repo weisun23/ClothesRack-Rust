@@ -33,7 +33,7 @@ pub const CANCEL_DRAG: u32 = WM_APP + 8;
 pub const PANEL_CLASS: *const u16 = w!("ClothesRack.Rust.2");
 pub fn error(msg: &str) {
     unsafe {
-        MessageBoxW(null_mut(), wide(msg).as_ptr(), w!("晾衣架 · Rust 预览版"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        MessageBoxW(null_mut(), wide(msg).as_ptr(), w!("晾衣架 · Rust"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
     }
 }
 pub fn confirm(s: &str) -> bool {
@@ -280,7 +280,7 @@ pub fn tray(h: HWND, icon: HICON, add: bool) -> bool {
             hIcon: icon,
             ..zeroed()
         };
-        let tip = wide("晾衣架 · Rust 预览版");
+        let tip = wide("晾衣架 · Rust");
         n.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &n) != 0
     }

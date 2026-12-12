@@ -40,7 +40,7 @@ pub fn web(s: &str) -> bool {
         && !rest.is_empty()
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug)]
 pub enum Item {
     Image(String),
     File(String),
@@ -327,18 +327,37 @@ impl State {
         }
         self.rack_mut().place(item, row, usize::MAX)
     }
-    pub fn forget(&mut self, it: &Item) {
-        for scene in &mut self.scenes {
-            scene.remove(it)
-        }
-        match it {
-            Item::Image(s) => {
-                self.images.retain(|i| i != s);
-                self.owned.remove(s);
-                self.screenshots.remove(s);
+    /// 一次遍历清除选中记录和各场景引用。文件和网址只从当前场景取下，保留其他场景的挂载。
+    pub fn forget(&mut self, items: &[Item]) {
+        let selected: HashSet<_> = items.iter().collect();
+        let mut images = HashSet::new();
+        let mut notes = HashSet::new();
+        for item in items {
+            match item {
+                Item::Image(path) => {
+                    images.insert(path);
+                    self.owned.remove(path);
+                    self.screenshots.remove(path);
+                }
+                Item::Note(id) => {
+                    notes.insert(id);
+                }
+                _ => {}
             }
-            Item::Note(id) => self.texts.retain(|t| &t.id != id),
-            _ => {}
+        }
+        if !images.is_empty() {
+            self.images.retain(|p| !images.contains(p));
+        }
+        if !notes.is_empty() {
+            self.texts.retain(|n| !notes.contains(&n.id));
+        }
+        for (i, scene) in self.scenes.iter_mut().enumerate() {
+            let keep =
+                |it: &Item| !selected.contains(it) || i != self.scene && matches!(it, Item::File(_) | Item::Link(_));
+            for rod in &mut scene.rods {
+                rod.items.retain(keep);
+            }
+            scene.locked.retain(keep);
         }
     }
     pub fn shared_note(&self, it: &Item) -> bool {
@@ -765,6 +784,26 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_forget_preserves_other_scenes_and_unselected_records() {
+        let mut s = State::default();
+        let note = Item::Note(s.add_text("示例".into()).unwrap());
+        let file = Item::File("保留".into());
+        let photo = Item::Image("截图".into());
+        s.collect("截图".into(), true, false);
+        s.collect("外部".into(), false, false);
+        s.scenes.push(Scene::new("其他".into()));
+        for scene in &mut s.scenes {
+            scene.rods[0].items = vec![note.clone(), photo.clone(), file.clone()];
+            scene.locked = scene.rods[0].items.clone();
+        }
+        s.forget(&[note, photo, file.clone()]);
+        assert!(s.rack().rods[0].items.is_empty() && s.rack().locked.is_empty());
+        assert!(s.owned.is_empty() && s.screenshots.is_empty() && s.texts.is_empty());
+        assert_eq!(s.images, ["外部"]);
+        assert_eq!(s.scenes[1].rods[0].items, std::slice::from_ref(&file));
+        assert_eq!(s.scenes[1].locked, [file]);
+    }
     #[test]
     fn legacy() {
         let v = serde_json::json!({"Ropes":[{"Id":"r","Name":"素材","Images":["n","w","D:\\a.png"]}],"Theme":"steel",

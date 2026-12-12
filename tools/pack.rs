@@ -31,26 +31,38 @@ fn version(file: &str) -> Vec<u8> {
     let ver = env!("CARGO_PKG_VERSION");
     let a = env!("CARGO_PKG_VERSION_MAJOR").parse::<u32>().unwrap() << 16
         | env!("CARGO_PKG_VERSION_MINOR").parse::<u32>().unwrap();
-    let revision = ver.rsplit_once('.').and_then(|(_, n)| n.parse::<u16>().ok()).unwrap_or(0);
+    // 2.0.0 的四个 Alpha 已占用修订号 1–4，正式版必须排在它们之后。
+    let revision: u16 = if ver == "2.0.0" { 5 } else { 0 };
+    let flags = if env!("CARGO_PKG_VERSION_PRE").is_empty() { 0 } else { 2 };
     let b = env!("CARGO_PKG_VERSION_PATCH").parse::<u32>().unwrap() << 16 | u32::from(revision);
-    let fixed: Vec<_> =
-        [0xfeef04bd, 0x10000, a, b, a, b, 0x3f, 2, 0x40004, 1, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let strings = [
-        ("ProductName", "晾衣架 Rust 预览版"),
-        ("FileDescription", if file.contains("Setup") { "晾衣架 Rust 安装程序" } else { "晾衣架 Rust 预览版" }),
-        ("FileVersion", ver),
-        ("ProductVersion", ver),
-        ("OriginalFilename", file),
-        ("CompanyName", "ClothesRack"),
-    ];
-    let fields = strings.iter().map(|(k, v)| block(k, true, &utf(v), vec![])).collect();
+    let fixed: Vec<_> = [0xfeef04bd, 0x10000, a, b, a, b, 0x3f, flags, 0x40004, 1, 0, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let table = |code: &str, product: &str| {
+        let strings = [
+            ("ProductName", product),
+            ("FileDescription", if file.contains("Setup") { "晾衣架 Rust 安装程序" } else { "晾衣架 Rust" }),
+            ("FileVersion", ver),
+            ("ProductVersion", ver),
+            ("OriginalFilename", file),
+            ("CompanyName", "ClothesRack"),
+        ];
+        let fields = strings.iter().map(|(k, v)| block(k, true, &utf(v), vec![])).collect();
+        block(code, true, &[], fields)
+    };
+    let mut tables = vec![table("080403a8", "晾衣架 Rust")];
+    if file.contains("Setup") {
+        // Alpha 更新器固定查询旧中文 Unicode 表并精确比对产品名。系统默认表只展示正式名称。
+        tables.push(table("080404b0", "晾衣架 Rust 预览版"));
+    }
     block(
         "VS_VERSION_INFO",
         false,
         &fixed,
         vec![
-            block("StringFileInfo", true, &[], vec![block("080404b0", true, &[], fields)]),
-            block("VarFileInfo", true, &[], vec![block("Translation", false, &[4, 8, 176, 4], vec![])]),
+            block("StringFileInfo", true, &[], tables),
+            block("VarFileInfo", true, &[], vec![block("Translation", false, &[4, 8, 168, 3], vec![])]),
         ],
     )
 }
