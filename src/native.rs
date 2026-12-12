@@ -181,7 +181,11 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isiz
     let event = match m {
         WM_CLOSE => SHUT,
         WM_CLIPBOARDUPDATE => RECLIP,
-        WM_DISPLAYCHANGE | WM_DPICHANGED => CHANGE,
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            // WM_DPICHANGED 的建议矩形只在消息期间有效，不把临时地址投递到消息队列。
+            PostMessageW(h, CHANGE, m as usize, 0);
+            return 0;
+        }
         WM_DROPFILES => DROP,
         TRAY => WM_APP + 10,
         WM_CAPTURECHANGED | WM_CANCELMODE => CANCEL_DRAG,
@@ -428,13 +432,7 @@ pub fn drop_files(a: usize) -> (POINT, Vec<String>) {
         let hd = a as HDROP;
         let mut p = zeroed();
         DragQueryPoint(hd, &mut p);
-        let mut out = vec![];
-        for i in 0..DragQueryFileW(hd, u32::MAX, null_mut(), 0).min(50) {
-            let mut path = vec![0u16; 32768];
-            if DragQueryFileW(hd, i, path.as_mut_ptr(), path.len() as u32) > 0 {
-                out.push(utf(&path))
-            }
-        }
+        let out = files(hd);
         DragFinish(hd);
         (p, out)
     }
@@ -625,6 +623,19 @@ pub fn copy_text(owner: HWND, s: &str) -> bool {
         true
     }
 }
+/// DROPFILES 的宽字符列表以双空字符结束，剪贴板和系统拖放共用同一数据布局。
+pub fn file_list(paths: &[&str]) -> Vec<u8> {
+    let mut v = vec![0u8; 20];
+    v[0] = 20;
+    v[16] = 1;
+    for path in paths {
+        for unit in path.encode_utf16().chain([0]) {
+            v.extend_from_slice(&unit.to_le_bytes())
+        }
+    }
+    v.extend_from_slice(&[0, 0]);
+    v
+}
 pub fn copy_image(owner: HWND, image: &Canvas, path: Option<&str>) -> bool {
     unsafe {
         let bmp = image.bitmap();
@@ -645,12 +656,7 @@ pub fn copy_image(owner: HWND, image: &Canvas, path: Option<&str>) -> bool {
             put(RegisterClipboardFormatW(w!("PNG")), &data);
         }
         if let Some(path) = path {
-            let mut v = vec![0u8; 20];
-            v[0] = 20;
-            v[16] = 1;
-            v.extend_from_slice(bytes(&wide(path)));
-            v.extend_from_slice(&[0, 0]);
-            put(CF_HDROP as u32, &v);
+            put(CF_HDROP as u32, &file_list(&[path]));
         }
         true
     }
@@ -699,7 +705,7 @@ fn html_body(bytes: &[u8]) -> String {
     let text = html
         .split_once("<!--StartFragment-->")
         .map(|(_, v)| v)
-        .or_else(|| html.split_once('<').map(|(_, v)| &html[html.len() - v.len() - 1..]))
+        .or_else(|| html.starts_with("Version:").then(|| html.find('<').map(|i| &html[i..])).flatten())
         .unwrap_or(&html);
     let text = text.split("<!--EndFragment-->").next().unwrap_or_default();
     let mut out = String::new();
@@ -754,6 +760,166 @@ fn clipboard_app() -> String {
             .to_ascii_lowercase()
     }
 }
+/// 只接收单图 HTML，网页正文、脚本和附带的说明文字都不能被当成截图。
+fn single_image(html: &[u8], extra: &str) -> bool {
+    let source = String::from_utf8_lossy(html);
+    let lower = source.to_ascii_lowercase();
+    if !html_body(html).trim().is_empty()
+        || ["<script", "<iframe", "<object", "<svg"].iter().any(|tag| lower.contains(tag))
+    {
+        return false;
+    }
+    let mut images =
+        lower.split('<').filter(|v| v.strip_prefix("img").is_some_and(|s| s.starts_with([' ', '\t', '\r', '\n', '>'])));
+    let Some(tag) = images.next() else { return false };
+    if images.next().is_some() {
+        return false;
+    }
+    let text = extra.trim();
+    if text.is_empty() {
+        return true;
+    }
+    if !crate::model::web(text) {
+        return false;
+    }
+    let text = text.to_ascii_lowercase();
+    let Some((_, src)) = tag.split_once("src=") else { return false };
+    let src = src
+        .trim_start_matches(['\'', '"'])
+        .split(['\'', '"', ' ', '>'])
+        .next()
+        .unwrap_or_default()
+        .replace("&amp;", "&");
+    text == src
+}
+/// 资源管理器复制文件通常也会携带缩略图，必须有明确的聊天软件格式和来源。
+fn chat_image(owner: &str, paths: &[String], wechat_formats: bool, mixed: bool) -> bool {
+    !mixed
+        && paths.len() == 1
+        && crate::model::is_image(&paths[0])
+        && (matches!(owner, "qq" | "tim") || wechat_formats && matches!(owner, "wechat" | "weixin"))
+}
+/// 原生剪贴板 DIB 没有 BMP 文件头。校验行跨度、位域与调色板后，保留 V5 显式透明度。
+fn decode_dib(raw: &[u8]) -> Option<Canvas> {
+    if !(40..=64 * 1024 * 1024).contains(&raw.len()) {
+        return None;
+    }
+    let word = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+    let header = word(0) as usize;
+    let w = word(4) as i32;
+    let signed = word(8) as i32;
+    let h = signed.checked_abs()?;
+    let depth = (word(12) >> 16) as usize;
+    let mode = word(16);
+    if !matches!(header, 40 | 52 | 56 | 108 | 124)
+        || raw.len() < header
+        || !(1..=32768).contains(&w)
+        || !(1..=32768).contains(&h)
+        || w as u64 * h as u64 > 24_000_000
+        || word(12) & 0xffff != 1
+        || !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32)
+        || !matches!(mode, 0 | 3 | 6)
+        || mode != 0 && !matches!(depth, 16 | 32)
+    {
+        return None;
+    }
+    let used = word(32) as usize;
+    if depth <= 8 && used > 1 << depth {
+        return None;
+    }
+    let palette = if used == 0 && depth <= 8 { 1 << depth } else { used };
+    let masks = if header == 40 && mode != 0 {
+        if mode == 6 {
+            16
+        } else {
+            12
+        }
+    } else {
+        0
+    };
+    if header == 124 && word(116) != 0 {
+        return None;
+    }
+    let offset = header + masks + palette * 4;
+    let stride = (w as usize * depth).div_ceil(32) * 4;
+    let end = offset + stride * h as usize;
+    if end > raw.len() {
+        return None;
+    }
+    if mode != 0 {
+        let mut seen = 0u32;
+        for i in 0..if header >= 56 || mode == 6 { 4 } else { 3 } {
+            if 44 + i * 4 > header + masks {
+                return None;
+            }
+            let mask = word(40 + i * 4);
+            if i == 3 && mode == 3 && mask == 0 {
+                continue;
+            }
+            if mask == 0 || mask & seen != 0 || (mask as u64) >= (1u64 << depth) {
+                return None;
+            }
+            let norm = mask >> mask.trailing_zeros();
+            if norm & norm.wrapping_add(1) != 0 {
+                return None;
+            }
+            seen |= mask;
+        }
+    }
+    if depth == 32 && (mode == 0 || word(40) == 0xff0000 && word(44) == 0xff00 && word(48) == 255) {
+        let alpha = (header >= 56 || mode == 6 && header == 40) && word(52) == 0xff000000;
+        let mut c = Canvas::new(w, h).ok()?;
+        for (y, dst) in c.data().chunks_exact_mut(w as usize).enumerate() {
+            let row = if signed < 0 { y } else { h as usize - 1 - y };
+            for (x, px) in dst.iter_mut().enumerate() {
+                let color = word(offset + row * stride + x * 4);
+                let a = if alpha { color >> 24 } else { 255 };
+                let channel = |shift: u32| (((color >> shift & 255) * a + 127) / 255) << shift;
+                *px = a << 24 | channel(16) | channel(8) | channel(0)
+            }
+        }
+        return Some(c);
+    }
+    let mut bmp = vec![0u8; 14];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&((end + 14) as u32).to_le_bytes());
+    bmp[10..14].copy_from_slice(&((offset + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(&raw[..end]);
+    Canvas::memory(&bmp, 32768).ok()
+}
+pub(super) fn decode_image(format: u32, data: &[u8]) -> Option<Canvas> {
+    if format == CF_DIBV5 as u32 || format == CF_DIB as u32 {
+        decode_dib(data)
+    } else {
+        Canvas::memory(data, 32768).ok()
+    }
+}
+/// 工作线程不能转交 Windows 画布或系统句柄，只向消息线程发送自有像素或文字。
+pub enum Collected {
+    Image(i32, i32, Vec<u32>),
+    Text(String),
+}
+pub fn clipboard_read(
+    sequence: u32,
+    pictures: bool,
+    text: bool,
+) -> io::Result<std::thread::JoinHandle<Option<Collected>>> {
+    std::thread::Builder::new().name("clipboard".into()).spawn(move || unsafe {
+        if OleInitialize(null()) < 0 {
+            return None;
+        }
+        let result = if sequence == GetClipboardSequenceNumber() {
+            read_clip(true, pictures, text).map(|clip| match clip {
+                Clip::Image(img) => Collected::Image(img.w, img.h, img.pixels().to_vec()),
+                Clip::Text(s) => Collected::Text(s),
+            })
+        } else {
+            None
+        };
+        OleUninitialize();
+        result
+    })
+}
 pub fn read_clip(auto: bool, pictures: bool, text: bool) -> Option<Clip> {
     unsafe {
         let lock = clipboard(null_mut())?;
@@ -766,80 +932,83 @@ pub fn read_clip(auto: bool, pictures: bool, text: bool) -> Option<Clip> {
             .map(|k| RegisterClipboardFormatW(wide(k).as_ptr()));
         let has_image =
             has(CF_BITMAP as u32) || has(CF_DIB as u32) || has(CF_DIBV5 as u32) || formats.iter().any(|&n| has(n));
+        let has_text = has(CF_UNICODETEXT as u32) || has(CF_TEXT as u32);
+        let rich = has(RegisterClipboardFormatW(w!("Rich Text Format")));
+        let mut fallback = None;
         if has(CF_HDROP as u32) {
             let files = files(GetClipboardData(CF_HDROP as u32));
-            if auto {
-                if !pictures
-                    || files.len() != 1
-                    || !has_image
-                    || has(html)
-                    || has(CF_UNICODETEXT as u32)
-                    || !crate::model::is_image(&files[0])
-                {
-                    return None;
+            if !auto {
+                drop(lock);
+                if files.len() == 1 && pictures && crate::model::is_image(&files[0]) {
+                    if let Ok(img) = Canvas::load(&files[0], 32768) {
+                        return Some(Clip::Image(img));
+                    }
                 }
-                let owner = clipboard_app();
-                if !matches!(owner.as_str(), "qq" | "tim")
-                    && !(matches!(owner.as_str(), "weixin" | "wechat") && has(formats[1]) && has(CF_DIB as u32))
-                {
-                    return None;
-                }
+                return (text && !files.is_empty()).then(|| Clip::Text(files.join("\n")));
             }
-            drop(lock);
-            if files.len() == 1 && pictures && crate::model::is_image(&files[0]) {
-                if let Ok(img) = Canvas::load(&files[0], 32768) {
-                    return Some(Clip::Image(img));
-                }
-            }
-            return (!auto && text && !files.is_empty()).then(|| Clip::Text(files.join("\n")));
-        }
-        if has_image {
-            if !pictures {
+            if !pictures
+                || !has_image
+                || !chat_image(
+                    &clipboard_app(),
+                    &files,
+                    has(formats[1]) && has(CF_DIB as u32),
+                    has_text || has(html) || rich,
+                )
+            {
                 return None;
             }
-            if auto
-                && (has(RegisterClipboardFormatW(w!("Rich Text Format"))) || has(CF_UNICODETEXT as u32) && !has(html))
-            {
+            fallback = files.into_iter().next().filter(|p| Path::new(p).is_absolute() && !p.starts_with(r"\\"));
+        }
+        if has_image {
+            if !pictures || auto && (rich || has_text && !has(html)) {
                 return None;
             }
             if auto && has(html) {
                 let raw = block_data(GetClipboardData(html), 1024 * 1024)?;
-                if !html_body(&raw).trim().is_empty()
-                    || String::from_utf8_lossy(&raw).to_ascii_lowercase().matches("<img").count() != 1
-                {
+                let extra = if has_text {
+                    unicode(&block_data(GetClipboardData(CF_UNICODETEXT as u32), 65536)?)
+                } else {
+                    String::new()
+                };
+                if !single_image(&raw, &extra) {
                     return None;
                 }
             }
-            let mut payloads = vec![];
-            let mut total = 0;
-            for format in formats {
-                if has(format) {
-                    if let Some(bytes) = block_data(GetClipboardData(format), 64 * 1024 * 1024 - total) {
-                        total += bytes.len();
-                        payloads.push(bytes);
+            // 按优先级逐个尝试，避免一次复制 PNG、DIBV5 和 DIB 的全部像素。
+            // 重新获取剪贴板锁时核对序号，拒绝把下一次复制的内容拼到本次结果里。
+            let mut guard = Some(lock);
+            let mut seq = GetClipboardSequenceNumber();
+            for format in formats.into_iter().chain([CF_DIBV5 as u32, CF_DIB as u32]) {
+                if guard.is_none() {
+                    guard = Some(clipboard(null_mut())?);
+                    if GetClipboardSequenceNumber() != seq {
+                        return None;
                     }
+                }
+                if !has(format) {
+                    continue;
+                }
+                let Some(data) = block_data(GetClipboardData(format), 64 * 1024 * 1024) else { continue };
+                seq = GetClipboardSequenceNumber();
+                drop(guard.take());
+                if let Some(img) = decode_image(format, &data) {
+                    return Some(Clip::Image(img));
                 }
             }
-            if !payloads.is_empty() {
-                let seq = GetClipboardSequenceNumber();
-                drop(lock);
-                for data in payloads {
-                    if let Ok(img) = Canvas::memory(&data, 32768) {
-                        return Some(Clip::Image(img));
-                    }
-                }
-                let _retry = clipboard(null_mut())?;
+            if guard.is_none() {
+                guard = Some(clipboard(null_mut())?);
                 if GetClipboardSequenceNumber() != seq {
                     return None;
                 }
-                let bmp = GetClipboardData(CF_BITMAP as u32);
-                return if bmp.is_null() { None } else { Canvas::from_bitmap(bmp).ok().map(Clip::Image) };
             }
             let bmp = GetClipboardData(CF_BITMAP as u32);
             if !bmp.is_null() {
-                return Canvas::from_bitmap(bmp).ok().map(Clip::Image);
+                if let Ok(img) = Canvas::from_bitmap(bmp) {
+                    return Some(Clip::Image(img));
+                }
             }
-            return None;
+            drop(guard);
+            return fallback.and_then(|path| Canvas::load(&path, 32768).ok()).map(Clip::Image);
         }
         if text && has(CF_UNICODETEXT as u32) {
             let s = unicode(&block_data(GetClipboardData(CF_UNICODETEXT as u32), 4_000_002)?);
@@ -856,9 +1025,89 @@ pub fn read_clip(auto: bool, pictures: bool, text: bool) -> Option<Clip> {
         None
     }
 }
+
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+    #[test]
+    fn single_web_picture() {
+        let html = b"Version:1.0\n<!--StartFragment--><a><IMG src='https://example.org/a.png'></a><!--EndFragment-->";
+        assert!(single_image(html, ""));
+        assert!(single_image(html, "https://example.org/a.png"));
+        for text in ["额外正文", "https://example.org/b.png"] {
+            assert!(!single_image(html, text))
+        }
+        for body in ["<script>x</script><img src='a'>", "图文<img src='a'>", "<img src='a'><IMG src='b'>", "<imgx>"] {
+            assert!(!single_image(body.as_bytes(), ""))
+        }
+    }
+    #[test]
+    fn chat_and_bitmap_fallback() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let files = vec![r"D:\不存在的临时目录\示例.png".to_owned()];
+        for owner in ["qq", "tim", "weixin", "wechat"] {
+            assert!(chat_image(owner, &files, true, false));
+            assert!(!chat_image(owner, &files, true, true));
+            assert!(!chat_image(owner, &[files[0].clone(), files[0].clone()], true, false));
+        }
+        assert!(!chat_image("explorer", &files, true, false));
+        assert!(!chat_image("wechat", &files, false, false));
+        assert!(!chat_image("qq", &["示例.txt".into()], true, false));
+        let mut img = Canvas::new(19, 13).unwrap();
+        img.clear(0xff1a3355);
+        img.data()[4] = 0x80008000;
+        let out = decode_image(0xc000, &[0, 1]).or_else(|| decode_image(0xc001, &img.png().unwrap())).unwrap();
+        assert_eq!(img.pixels(), out.pixels());
+    }
+    #[test]
+    fn dib_orientation_alpha_and_bounds() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let mut raw = vec![0u8; 132];
+        for (i, v) in [
+            (0, 124u32),
+            (4, 1),
+            (8, (-2i32) as u32),
+            (12, 0x00200001),
+            (16, 3),
+            (20, 8),
+            (40, 0xff0000),
+            (44, 0xff00),
+            (48, 0xff),
+            (52, 0xff000000),
+            (124, 0x80ff0000),
+            (128, 0x0000ff00),
+        ] {
+            raw[i..i + 4].copy_from_slice(&v.to_le_bytes())
+        }
+        assert_eq!(decode_dib(&raw).unwrap().pixels(), [0x80800000, 0]);
+        raw[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(decode_dib(&raw).unwrap().pixels(), [0, 0x80800000]);
+        for (i, v) in [
+            (0, 100u32),
+            (4, u32::MAX),
+            (8, 0x80000000),
+            (12, 0x00100002),
+            (16, 2),
+            (32, 0xffff_ffff),
+            (40, 0xff00),
+            (116, 1),
+        ] {
+            let mut bad = raw.clone();
+            bad[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            assert!(decode_dib(&bad).is_none())
+        }
+        for n in 0..raw.len() {
+            assert!(decode_dib(&raw[..n]).is_none())
+        }
+        let mut rgb = vec![0; 44];
+        rgb[0] = 40;
+        rgb[4] = 1;
+        rgb[8] = 1;
+        rgb[12] = 1;
+        rgb[14] = 32;
+        rgb[42] = 0xff;
+        assert_eq!(decode_dib(&rgb).unwrap().pixels(), [0xffff0000])
+    }
     #[test]
     fn fragments() {
         let html =

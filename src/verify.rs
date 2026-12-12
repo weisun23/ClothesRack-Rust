@@ -26,7 +26,16 @@ fn assert_ok(b: bool, name: &str) -> io::Result<()> {
         Err(io::Error::other(name.to_owned()))
     }
 }
+fn settle_dates(app: &mut App) -> io::Result<()> {
+    let start = Instant::now();
+    while app.date_reader.is_some() && start.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(6));
+        app.accept_dates()?
+    }
+    assert_ok(!app.ui.loading_dates && app.date_reader.is_none(), "日期筛选超时")
+}
 fn settle_thumbs(app: &mut App) -> io::Result<()> {
+    settle_dates(app)?;
     let start = Instant::now();
     while app.decoding.is_some() && start.elapsed() < Duration::from_secs(12) {
         std::thread::sleep(Duration::from_millis(8));
@@ -287,11 +296,16 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     app.ui.thumbs = 0;
     let prior = app.s.clone();
     app.open(Page::Images)?;
+    settle_dates(&mut app)?;
     assert_ok(app.decoding.is_some(), "未启动后台解码")?;
     app.close();
     settle_thumbs(&mut app)?;
     assert_ok(app.ui.cache.is_empty() && app.s.images == prior.images, "收起后旧结果覆盖或篡改记录")?;
     writeln!(report, "通过 关闭窗口后丢弃后台解码结果，原始清单保持不变")?;
+    verify_interactions(&mut app, &root, &mut report)?;
+    verify_migration(&mut app, &root, &mut report)?;
+    verify_background(&mut app, &root, &mut report)?;
+    verify_history(&mut app, &root, &mut report)?;
     writeln!(report, "验收结束工作集与私有提交量 KiB {:?}", memory())?;
     drop(app);
     unsafe {
@@ -317,11 +331,25 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     app.ui.filter = 2;
     app.ui.pending = true;
     app.ui.refresh(&app.s);
+    app.paint()?;
+    settle_dates(app)?;
     assert_ok(app.ui.list == [source.clone()], "手动图片筛选出错")?;
     app.close();
     app.open(Page::Images)?;
     assert_ok((app.ui.target, app.ui.days, app.ui.filter, app.ui.pending) == (2, 2, 2, true), "目标杆和筛选未恢复")?;
+    settle_dates(app)?;
+    app.ui.query = "示例".into();
+    app.ui.refresh(&app.s);
     app.action(Act::SelectAll)?;
+    let before = app.ui.selected.clone();
+    for kind in [WM_DPICHANGED, WM_DISPLAYCHANGE] {
+        app.event(&MSG { hwnd: app.h, message: CHANGE, wParam: kind as usize, ..unsafe { zeroed() } })?;
+        assert_ok(
+            app.ui.query == "示例" && app.ui.selected == before && before.len() == 1 && app.ui.target == 2,
+            "显示变化重置了页面状态",
+        )?;
+    }
+    app.ui.query.clear();
     app.action(Act::Hang)?;
     assert_ok(app.ui.list.is_empty() && app.s.rack().locate(&source).is_some_and(|p| p.0 == 2), "待挂列表错误")?;
     app.ui.filter = 1;
@@ -345,7 +373,7 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     settle_thumbs(app)?;
     app.frame.as_ref().unwrap().save(&root.join("批量选择.png"))?;
     app.close();
-    writeln!(report, "通过 篮子来源、日期和待挂筛选，窗口越界回退，记住目标杆、本页全选、跨页保留和全选挂载")?;
+    writeln!(report, "通过 篮子来源、异步日期和待挂筛选，显示变化保留查询与勾选，窗口越界回退，记住目标杆、本页全选、跨页保留和全选挂载")?;
 
     assert_ok(app.s.rack_mut().group_name(1, "设计校对"), "贴图组新建失败")?;
     app.select_group(1)?;
@@ -615,7 +643,7 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     // 仅自动收集独立工作区内的手动测试图，确保下拉验收不会提交任何系统回收操作。
     let path = root.join("飞入测试.png");
     fs::copy(&plain, &path)?;
-    app.fresh(Canvas::load(&plain, 32768)?, Some(path.clone()), true)?;
+    app.accept_image(records::fingerprint(&Canvas::load(&plain, 32768)?), None, Some(path.clone()), true)?;
     assert_ok(app.ui.page == Page::Rack && app.ui.arrival.is_some() == animations(), "飞入动画没有跟随系统动画设置")?;
     settle_thumbs(app)?;
     app.ui.arrival = None;
@@ -664,5 +692,307 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     }
     app.close();
     writeln!(report, "通过 外部测试图飞入、棉麻/实木/不锈钢/彩虹下拉释放、移除便签、文件保留和原序撤销")?;
+    Ok(())
+}
+/// 使用合成工作区测试拖放、重复通知、切换专注和布局。落点以当前窗口的物理像素表示。
+fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let folder = root.join("测试文件夹");
+    fs::create_dir(&folder)?;
+    let text = folder.join("文件.txt");
+    let link = folder.join("快捷方式.lnk");
+    fs::write(&text, "示例原件")?;
+    fs::write(&link, b"test fixture")?;
+    let folder = folder.to_string_lossy().into_owned();
+    let text = text.to_string_lossy().into_owned();
+    let link = link.to_string_lossy().into_owned();
+    let (screen, _) = monitor(false);
+    app.probe_edge(Some(rect(screen.x, screen.y, screen.w, 6)))?;
+    app.timer(PULSE, 0);
+    assert_ok(app.drag_entered.is_none(), "普通按住鼠标被误认为拖入")?;
+    let point = POINT { x: 160, y: 2 };
+    assert_ok(transfer::verify_drop(app.h, point, &[], Some("普通文字"), false)? == 0, "普通文字不应自动展开")?;
+    assert_ok(transfer::verify_drop(app.h, point, &[&text], None, false)? != 0, "文件拖入未命中上沿")?;
+    pump(app, 30)?;
+    assert_ok(app.drag_entered.is_some(), "OLE 格式认可后未开始停留计时")?;
+    app.probe_edge(None)?;
+    assert_ok(app.drag_entered.is_none() && unsafe { IsWindowVisible(app.h) } == 0, "取消拖入后接收带仍显示")?;
+    app.s.theme = 6;
+    app.s
+        .rack_mut()
+        .rods
+        .push(Rod { name: "目标杆".into(), items: vec![Item::Link("https://example.org/last".into())] });
+    app.open(Page::Rack)?;
+    app.slide = None;
+    app.timer(PULSE, 0);
+    app.paint()?;
+    let point = |x: i32, y: i32, k: f32| POINT { x: (x as f32 * k).round() as i32, y: (y as f32 * k).round() as i32 };
+    let gap = point(222, 49, app.dpi);
+    let before = app.s.clone();
+    assert_ok(transfer::verify_drop(app.h, gap, &[&text], None, true)? == 0, "间隙命中活动杆")?;
+    pump(app, 30)?;
+    assert_ok(app.s == before, "间隙放下后意外挂载")?;
+    let target = point(225, 64, app.dpi);
+    assert_ok(
+        transfer::verify_drop(app.h, target, &[&text, &link, &folder, &text], None, true)? != 0,
+        "混合文件未提交",
+    )?;
+    pump(app, 50)?;
+    let expected = vec![
+        Item::File(text.clone()),
+        Item::File(link.clone()),
+        Item::File(folder.clone()),
+        Item::Link("https://example.org/last".into()),
+    ];
+    assert_ok(
+        app.s.rack().rods[1].items == expected && app.s.images == before.images,
+        "混合拖入的目标、顺序或去重错误",
+    )?;
+    let first = point(200, 35, app.dpi);
+    transfer::verify_drop(app.h, first, &[&text], None, true)?;
+    pump(app, 40)?;
+    assert_ok(app.s.rack().locate(&Item::File(text.clone())) == Some((0, 0)), "跨杆拖放未按落点插入")?;
+    transfer::verify_drop(app.h, target, &[], Some("https://example.org/new"), true)?;
+    pump(app, 40)?;
+    assert_ok(app.s.rack().rods[1].items[0] == Item::Link("https://example.org/new".into()), "网页拖入顺序错误")?;
+    assert_ok(
+        Path::new(&folder).is_dir() && fs::read_to_string(&text)? == "示例原件" && fs::read(&link)? == b"test fixture",
+        "外部文件被改写",
+    )?;
+    app.close();
+    settle_thumbs(app)?;
+    writeln!(
+        report,
+        "通过 OLE 文件列表和网址对象、边缘取消、杆间拒绝、文件夹、快捷方式样本、重复项、跨杆落点和原件保护"
+    )?;
+    let n = app.s.texts.len();
+    app.s.collect_text = true;
+    app.s.focus_until = u64::MAX;
+    app.accept_clip(Some(Collected::Text("暂停内容".into())))?;
+    app.s.focus_until = 0;
+    app.read_cancelled = true;
+    app.accept_clip(Some(Collected::Text("过期内容".into())))?;
+    assert_ok(n == app.s.texts.len(), "调度过期误收")?;
+    app.read_cancelled = false;
+    app.accept_clip(Some(Collected::Text("测试正文".into())))?;
+    assert_ok(n + 1 == app.s.texts.len(), "有效正文未收集")?;
+    let count = app.s.images.len();
+    app.s.collect_image = true;
+    app.s.auto_hang = false;
+    let mut data = vec![WHITE; 256 * 256];
+    for _ in 0..2 {
+        app.accept_clip(Some(Collected::Image(256, 256, data.clone())))?
+    }
+    data[3] = INK;
+    app.accept_clip(Some(Collected::Image(256, 256, data)))?;
+    assert_ok(app.s.images.len() == count + 2, "重复通知或单像素变化判断错误")?;
+    writeln!(report, "通过 专注期间和过期读取不入库、有效便签收集、同图两秒去重、单像素差异保留")?;
+    Ok(())
+}
+/// 旧版资料全部现场合成，包括同编号不同正文的便签、锁定图片、外部文件和两个独立贴图组。
+fn verify_migration(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let source = root.join("旧版样本");
+    fs::create_dir_all(source.join("Captures"))?;
+    fs::create_dir_all(source.join("PinGroups"))?;
+    let original = source.join("Captures/截图_旧.png");
+    let mut image = Canvas::new(144, 99)?;
+    image.clear(0xff0c7a9e);
+    image.save(&original)?;
+    let bytes = fs::read(&original)?;
+    let external = source.join("示例.txt");
+    fs::write(&external, "外部文件")?;
+    let pin = source.join("PinGroups/12345678123456781234567812345678.png");
+    fs::copy(&original, &pin)?;
+    let id = app.s.texts[0].id.clone();
+    let legacy = serde_json::json!({
+        "Workspaces":[{"Id":"space","Name":"旧版资料"}],"ActiveWorkspaceId":"space",
+        "Ropes":[{"Id":"r","Name":"原杆","Images":[original,external,"note"]}],"DefaultRope":"r",
+        "LockedItems":[original],"Collection":[original],"ScreenshotSources":{(original.to_string_lossy().to_string()):true},
+        "Texts":[{"Id":id,"Content":"迁移测试便签","CreatedUtc":"/Date(1710000000000)/"}],"NoteMounts":{"note":id},
+        "Theme":"wood","CollectClipboard":true,"CollectTextClipboard":true
+    });
+    let config = source.join("state.json");
+    let raw = serde_json::to_vec(&legacy)?;
+    fs::write(&config, &raw)?;
+    let groups = source.join("PinGroups/groups.json");
+    let mut list = serde_json::json!([
+        {"Workspace":"space","Name":"第一组","Active":false,"Pins":[]},
+        {"Workspace":"space","Name":"参考图","Active":true,"Pins":[{"Id":"../invalid","X":-1080.0,"Y":200.0,"Scale":0.75}]}
+    ]);
+    fs::write(&groups, serde_json::to_vec(&list)?)?;
+    app.s.collect_image = false;
+    app.s.collect_text = false;
+    app.save()?;
+    let prior = app.s.clone();
+    assert_ok(
+        app.migrate(&source, State::read(&config, true)?).is_err() && app.s == prior && records::load(root)? == prior,
+        "无效贴图组污染当前资料",
+    )?;
+    list[1]["Pins"][0]["Id"] = "12345678-1234-5678-1234-567812345678".into();
+    let manifest = serde_json::to_vec(&list)?;
+    fs::write(&groups, &manifest)?;
+    app.migrate(&source, State::read(&config, true)?)?;
+    let kept = records::load(root)?;
+    let scene = kept.scenes.last().unwrap();
+    let items = &scene.rods[0].items;
+    assert_ok(
+        kept.scenes[..prior.scenes.len()] == prior.scenes
+            && kept.scenes.len() == prior.scenes.len() + 1
+            && kept.scene == prior.scene,
+        "迁移覆盖已有场景",
+    )?;
+    assert_ok(
+        scene.groups == ["第一组", "参考图"]
+            && scene.active_group == Some(1)
+            && app.pins.iter().any(|p| p.scene == scene.id && p.group == 1 && p.img.pixels() == image.pixels()),
+        "旧版贴图组或像素错误",
+    )?;
+    assert_ok(
+        kept.screenshots.contains(items[0].path())
+            && scene.locked.contains(&items[0])
+            && fs::read(items[0].path())? == bytes
+            && Path::new(items[0].path()) != original
+            && !kept.can_recycle(root, &items[0]),
+        "复制、来源或原件保护错误",
+    )?;
+    assert_ok(
+        Path::new(items[1].path()) == external
+            && items[2].path() != id
+            && items[2].name(&kept) == "迁移测试便签"
+            && !kept.collect_image
+            && !kept.collect_text,
+        "文件、便签冲突或采集开关处理错误",
+    )?;
+    assert_ok(
+        app.migrate(&source, State::read(&config, true)?).is_err() && records::load(root)? == kept,
+        "重复迁移被接受",
+    )?;
+    let (_, pins) = pin::restore(root, &kept, &mut vec![])?;
+    assert_ok(
+        pins.iter().any(|p| p.scene == scene.id && p.group == 1 && p.img.pixels() == image.pixels()),
+        "迁移后贴图不能恢复",
+    )?;
+    assert_ok(
+        fs::read(&config)? == raw
+            && fs::read(groups)? == manifest
+            && fs::read(pin)? == bytes
+            && fs::read(original)? == bytes,
+        "旧版样本被修改",
+    )?;
+    writeln!(report, "通过 1.x 模拟迁移、便签编号冲突、贴图组重载、原件逐字节、重复迁移拒绝和无效清单保护")?;
+    Ok(())
+}
+/// 不启动真实目录监听，向后台投递临时文件，检查异步结果在失效边界被丢弃。
+fn verify_background(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let dir = root.join("监视样本");
+    fs::create_dir(&dir)?;
+    app.folder = Some(dir.clone());
+    app.s.auto_hang = false;
+    let mut frame = Canvas::new(192, 96)?;
+    frame.clear(0xff119988);
+    let existing = dir.join("基线.png");
+    frame.save(&existing)?;
+    let wait = |app: &mut App| -> io::Result<()> {
+        let start = Instant::now();
+        while app.scanning.is_some() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(6));
+            app.accept_scan()?;
+        }
+        assert_ok(app.scanning.is_none(), "后台扫描超时")
+    };
+    let n = app.s.images.len();
+    app.scan_folder()?;
+    wait(app)?;
+    assert_ok(app.s.images.len() == n, "启动补收了历史文件")?;
+    frame.save(&dir.join("切换前.png"))?;
+    app.scan_folder()?;
+    app.discard_scan = true;
+    app.s.focus_until = u64::MAX;
+    app.watch = Default::default();
+    wait(app)?;
+    frame.save(&dir.join("专注.png"))?;
+    app.s.focus_until = 0;
+    app.scan_folder()?;
+    wait(app)?;
+    assert_ok(app.s.images.len() == n, "专注或过期任务误收")?;
+    frame.data()[29] = WHITE;
+    let valid = dir.join("恢复后.png");
+    frame.save(&valid)?;
+    app.scan_folder()?;
+    wait(app)?;
+    assert_ok(
+        app.s.images.len() == n + 1 && Path::new(&app.s.images[0]) == valid && !app.s.owned.contains(&app.s.images[0]),
+        "恢复后收集或原件保护失败",
+    )?;
+    app.folder = None;
+    writeln!(report, "通过 后台文件解码、专注暂停、丢弃旧扫描、恢复后接收新图和外部原件保护")?;
+    // 仅测试合成长图停止状态，提前置为停止，避免触发桌面采集和系统热键。
+    let (m, _) = monitor(false);
+    let mut stitch = Stitch::start(&frame);
+    stitch.stop("模拟停止");
+    app.long = Some((stitch, rect(m.x, m.y, 192, 96), null_mut()));
+    app.ui.page = Page::Long;
+    app.captured = true;
+    app.stop_long("显示器变化，可保存已拼部分")?;
+    app.sample()?;
+    let output = app.long.as_ref().unwrap().0.output()?;
+    assert_ok(
+        output.pixels() == frame.pixels()
+            && app.ui.hits.iter().any(|(_, a)| *a == Act::Copy)
+            && unsafe { IsWindowVisible(app.h) } != 0,
+        "长图中断后部分像素丢失或无法完成",
+    )?;
+    app.frame.as_ref().unwrap().save(&root.join("长图保留.png"))?;
+    app.long = None;
+    app.close();
+    writeln!(report, "通过 长图停止时保留已拼像素、显示器变化后找回操作栏和完成入口")?;
+    Ok(())
+}
+/// 测试一万条历史记录的清单处理与实际翻页，所有路径为隔离工作区的临时样本。
+fn verify_history(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let prior = app.s.clone();
+    let mut state = State::default();
+    let folder = root.join("万条记录");
+    fs::create_dir(&folder)?;
+    let mut c = Canvas::new(64, 48)?;
+    c.clear(0xff2277cb);
+    let seed = folder.join("样张.png");
+    c.save(&seed)?;
+    for n in 0..10000 {
+        let path = folder.join(format!("样本-{n:05}.png"));
+        // 只需首尾两页的图片文件，其他记录用于验证大清单搜索与分页，无需写一万张图片。
+        if !(12..9996).contains(&n) {
+            fs::copy(&seed, &path)?;
+        }
+        state.images.push(path.to_string_lossy().into_owned())
+    }
+    let json = folder.join("批量.json");
+    state.save(&json)?;
+    let t = Instant::now();
+    app.s = State::read(&json, false)?;
+    let read = t.elapsed().as_micros();
+    app.ui.cache.clear();
+    app.ui.thumbs = 0;
+    let start = Instant::now();
+    app.open(Page::Images)?;
+    settle_thumbs(app)?;
+    let first = start.elapsed().as_micros();
+    assert_ok(app.ui.list.len() == 10000 && app.ui.cache.len() == 12, "首屏加载超过实际所需的图片")?;
+    let last = Instant::now();
+    app.ui.index = 833;
+    app.paint()?;
+    settle_thumbs(app)?;
+    let last = last.elapsed().as_micros();
+    assert_ok(app.ui.cache.len() == 16, "末页缩略图数量错误")?;
+    app.action(Act::SelectAll)?;
+    assert_ok(app.ui.selected.len() == 10000, "大清单跨页全选遗漏")?;
+    let start = Instant::now();
+    app.ui.query = "样本-09 png".into();
+    app.ui.refresh(&app.s);
+    let search = start.elapsed().as_micros();
+    assert_ok(app.ui.list.len() == 1000 && app.s.images.len() == 10000, "大清单筛选截断或清单被修改")?;
+    app.close();
+    app.s = prior;
+    app.save()?;
+    writeln!(report,"通过 10000 条合成路径，读取 {read} µs，首屏 12 张含解码 {first} µs，末页 4 张 {last} µs，双关键词筛选 {search} µs，缓存共 16 张")?;
     Ok(())
 }

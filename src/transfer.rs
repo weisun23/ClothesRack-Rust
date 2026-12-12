@@ -1,4 +1,4 @@
-//! 原生 OLE 拖放。跨应用只协商复制，不移动源文件。主窗口异步领取内容，不跨线程持有 COM 指针。
+//! 原生 OLE 拖放。接收时只协商链接或复制，不移动原件。主窗口异步领取内容，不跨线程持有 COM 指针。
 use crate::native::*;
 use std::{
     cell::RefCell,
@@ -25,9 +25,45 @@ pub enum Content {
     Files(Vec<String>),
     Url(String),
 }
-thread_local! {static INBOX:RefCell<Option<(POINT,Content)>>=const{RefCell::new(None)};}
+thread_local! {
+    static INBOX:RefCell<std::collections::VecDeque<(POINT,Content)>>=const{RefCell::new(std::collections::VecDeque::new())};
+    // 消息循环之外的 OLE 回调只读本次绘制的落点快照，避免重入可变的 App。
+    static ZONE:RefCell<Zone>=const{RefCell::new(Zone::Off)};
+}
+enum Zone {
+    Off,
+    Edge,
+    Panel,
+    Rack(i32, f32, usize, usize),
+}
+pub fn target(page: crate::desk::Page, width: i32, dpi: f32, theme: usize, count: usize, edge: bool) {
+    use crate::desk::Page;
+    ZONE.with(|z| {
+        *z.borrow_mut() = match page {
+            Page::Hidden if edge => Zone::Edge,
+            Page::Rack => Zone::Rack(width, dpi, theme, count),
+            Page::Home | Page::Images => Zone::Panel,
+            _ => Zone::Off,
+        }
+    })
+}
+fn effect(allowed: u32) -> u32 {
+    if allowed & DROPEFFECT_LINK != 0 {
+        DROPEFFECT_LINK
+    } else {
+        allowed & DROPEFFECT_COPY
+    }
+}
+fn available(pt: POINT, release: bool) -> bool {
+    ZONE.with(|zone| match *zone.borrow() {
+        Zone::Off => false,
+        Zone::Panel => true,
+        Zone::Edge => !release,
+        Zone::Rack(w, dpi, theme, count) => crate::desk::drop_row(w, dpi, theme, count, pt.x, pt.y).is_some(),
+    })
+}
 pub fn take() -> Option<(POINT, Content)> {
-    INBOX.with(|q| q.take())
+    INBOX.with(|q| q.borrow_mut().pop_front())
 }
 fn format(kind: u16) -> FORMATETC {
     FORMATETC { cfFormat: kind, ptd: null_mut(), dwAspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL as u32 }
@@ -37,7 +73,10 @@ unsafe fn slot(p: Obj, i: usize) -> usize {
 }
 unsafe fn set_text(p: Obj, kind: u16, value: &str) -> io::Result<()> {
     let raw = crate::model::wide(value);
-    let handle = GlobalAlloc(GMEM_MOVEABLE, raw.len() * 2);
+    set_data(p, kind, std::slice::from_raw_parts(raw.as_ptr().cast(), raw.len() * 2))
+}
+unsafe fn set_data(p: Obj, kind: u16, raw: &[u8]) -> io::Result<()> {
+    let handle = GlobalAlloc(GMEM_MOVEABLE, raw.len());
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
@@ -153,17 +192,21 @@ unsafe extern "system" fn enter(p: *mut Target, obj: Obj, keys: u32, pt: POINT, 
         return E_POINTER;
     }
     let supports: unsafe extern "system" fn(Obj, *const FORMATETC) -> i32 = transmute(slot(obj, 5));
-    (*p).accept = [CF_HDROP, url_format(), CF_UNICODETEXT].iter().any(|k| supports(obj, &format(*k)) == S_OK);
+    (*p).accept = [CF_HDROP, url_format()].iter().any(|k| supports(obj, &format(*k)) == S_OK)
+        || supports(obj, &format(CF_UNICODETEXT)) == S_OK && matches!(content(obj), Some(Content::Url(_)));
     over(p, keys, pt, e)
 }
 unsafe extern "system" fn over(p: *mut Target, _keys: u32, mut pt: POINT, e: *mut u32) -> i32 {
     if e.is_null() {
         return E_POINTER;
     }
-    *e = if (*p).accept { *e & DROPEFFECT_COPY } else { 0 };
-    if *e != 0 {
-        ScreenToClient((*p).hwnd, &mut pt);
-        PostMessageW((*p).hwnd, OVER, 1, ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize);
+    let negotiated = effect(*e);
+    *e = 0;
+    if (*p).accept && negotiated != 0 && ScreenToClient((*p).hwnd, &mut pt) != 0 {
+        if available(pt, false) {
+            *e = negotiated
+        }
+        PostMessageW((*p).hwnd, OVER, usize::from(*e != 0), ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize);
     }
     S_OK
 }
@@ -176,18 +219,19 @@ unsafe extern "system" fn receive(p: *mut Target, obj: Obj, _keys: u32, mut pt: 
     if e.is_null() {
         return E_POINTER;
     }
-    let allow = (*p).accept && *e & DROPEFFECT_COPY != 0;
+    let negotiated = effect(*e);
+    let allow = (*p).accept && negotiated != 0 && ScreenToClient((*p).hwnd, &mut pt) != 0 && available(pt, true);
     *e = 0;
     leave(p);
     if allow {
         if let Some(data) = content(obj) {
-            ScreenToClient((*p).hwnd, &mut pt);
             INBOX.with(|v| {
-                v.replace(Some((pt, data)));
+                let mut inbox = v.borrow_mut();
+                if inbox.len() < 16 && PostMessageW((*p).hwnd, RECEIVE, 0, 0) != 0 {
+                    inbox.push_back((pt, data));
+                    *e = negotiated
+                }
             });
-            if PostMessageW((*p).hwnd, RECEIVE, 0, 0) != 0 {
-                *e = DROPEFFECT_COPY
-            }
         }
     }
     S_OK
@@ -206,9 +250,80 @@ pub fn revoke(h: HWND) {
         RevokeDragDrop(h);
     }
 }
+/// 向隔离桌面的真实窗口投递系统 IDataObject，使用正式的 OLE 回调与消息队列，不写剪贴板。
+pub(super) fn verify_drop(
+    hwnd: HWND,
+    mut point: POINT,
+    paths: &[&str],
+    url: Option<&str>,
+    release_now: bool,
+) -> io::Result<u32> {
+    unsafe {
+        let mut data = null_mut();
+        if SHCreateDataObject(null(), 0, null(), null_mut(), &DATA, &mut data) < 0 {
+            return Err(io::Error::other("测试拖放对象创建失败"));
+        }
+        let result = (|| {
+            if let Some(url) = url {
+                set_text(data, CF_UNICODETEXT, url)?
+            } else {
+                set_data(data, CF_HDROP, &file_list(paths))?
+            }
+            ClientToScreen(hwnd, &mut point);
+            let mut target = Target { table: &TABLE, refs: AtomicU32::new(1), hwnd, accept: false };
+            let mut negotiated = DROPEFFECT_LINK | DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            enter(&mut target, data, 1, point, &mut negotiated);
+            if release_now {
+                receive(&mut target, data, 0, point, &mut negotiated);
+            }
+            Ok(negotiated)
+        })();
+        let release: unsafe extern "system" fn(Obj) -> u32 = transmute(slot(data, 2));
+        release(data);
+        result
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moves_are_never_requested() {
+        assert_eq!(effect(DROPEFFECT_MOVE), 0);
+        assert_eq!(effect(DROPEFFECT_MOVE | DROPEFFECT_COPY), DROPEFFECT_COPY);
+        assert_eq!(effect(DROPEFFECT_COPY | DROPEFFECT_LINK), DROPEFFECT_LINK)
+    }
+    #[test]
+    fn ole_uses_only_synthetic_pixels() {
+        let _runtime = crate::paint::Runtime::start().unwrap();
+        let mut img = crate::paint::Canvas::new(67, 47).unwrap();
+        img.clear(0xff994422);
+        img.data()[9] = 0x80008000;
+        unsafe {
+            assert!(OleInitialize(null()) >= 0);
+            let mut o = null_mut();
+            assert_eq!(SHCreateDataObject(null(), 0, null(), null_mut(), &DATA, &mut o), S_OK);
+            let png = RegisterClipboardFormatW(windows_sys::core::w!("PNG")) as u16;
+            let alt = RegisterClipboardFormatW(windows_sys::core::w!("image/png")) as u16;
+            set_data(o, png, b"broken").unwrap();
+            set_data(o, alt, &img.png().unwrap()).unwrap();
+            let get: unsafe extern "system" fn(Obj, *const FORMATETC, *mut STGMEDIUM) -> i32 = transmute(slot(o, 3));
+            let mut recovered = None;
+            for id in [png, alt] {
+                let mut m: STGMEDIUM = zeroed();
+                assert_eq!(get(o, &format(id), &mut m), S_OK);
+                let bytes = block_data(m.u.hGlobal, 1024 * 1024).unwrap();
+                ReleaseStgMedium(&mut m);
+                if let Some(image) = decode_image(id as u32, &bytes) {
+                    recovered = Some(image);
+                    break;
+                }
+            }
+            let done: unsafe extern "system" fn(Obj) -> u32 = transmute(slot(o, 2));
+            done(o);
+            OleUninitialize();
+            assert_eq!(img.pixels(), recovered.unwrap().pixels())
+        }
+    }
     #[test]
     fn text_url() {
         unsafe {

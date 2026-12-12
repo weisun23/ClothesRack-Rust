@@ -4,34 +4,51 @@ use std::{collections::HashMap, io};
 pub struct Stitch {
     w: usize,
     h: usize,
-    rows: Vec<u64>,
+    rows: Vec<[u64; 4]>,
     pixels: Vec<u32>,
     pub frames: usize,
+    pub stopped: bool,
+    pub unmatched: bool,
     pub status: &'static str,
 }
-fn lines(img: &Canvas) -> Vec<u64> {
+/// 按四列分别取样。任一小块的固定悬浮按钮或滚动条不会使整行失去匹配证据。
+fn lines(img: &Canvas) -> Vec<[u64; 4]> {
     let w = img.w as usize;
     let skip = (w / 12).min(20);
+    let width = w - 2 * skip;
     img.pixels()
         .chunks_exact(w)
-        .map(|line| {
-            let mut hash = 14695981039346656037u64;
-            let mut last = 0;
-            let mut changes = 0;
-            for &p in line[skip..w - skip].iter().step_by((w / 140).max(1)) {
-                if p != last {
-                    changes += 1;
-                    last = p
+        .map(|row| {
+            std::array::from_fn(|i| {
+                let part = &row[skip + width * i / 4..skip + width * (i + 1) / 4];
+                let Some(&first) = part.first() else { return 0 };
+                let mut hash = 14695981039346656037u64;
+                let mut varied = false;
+                for &p in part.iter().step_by((w / 140).max(1)) {
+                    varied |= p != first;
+                    hash = (hash ^ p as u64).wrapping_mul(1099511628211)
                 }
-                hash = (hash ^ p as u64).wrapping_mul(1099511628211);
-            }
-            if changes < 2 {
-                0
-            } else {
-                hash | 1
-            }
+                if varied {
+                    hash | 1
+                } else {
+                    0
+                }
+            })
         })
         .collect()
+}
+/// 空白不投票。只有一个非空块时要求精确一致，多块时允许一处遮挡。
+fn aligned(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    let mut same = 0;
+    let mut different = 0;
+    for (&x, &y) in a.iter().zip(b) {
+        if x != y {
+            different += 1
+        } else if x != 0 {
+            same += 1
+        }
+    }
+    (same > 0 && different == 0) || (same >= 2 && different == 1)
 }
 impl Stitch {
     pub fn start(img: &Canvas) -> Self {
@@ -41,6 +58,8 @@ impl Stitch {
             rows: lines(img),
             pixels: img.pixels().to_vec(),
             frames: 1,
+            stopped: false,
+            unmatched: false,
             status: "向下滚动 · F8 完成 · Esc 取消",
         }
     }
@@ -52,7 +71,16 @@ impl Stitch {
         c.data().copy_from_slice(&self.pixels);
         Ok(c)
     }
+    pub fn stop(&mut self, message: &'static str) {
+        self.stopped = true;
+        self.unmatched = true;
+        self.status = message;
+    }
     pub fn push(&mut self, img: &Canvas) -> bool {
+        if self.stopped {
+            return false;
+        }
+        self.unmatched = true;
         if img.w as usize != self.w || img.h as usize != self.h {
             self.status = "选区变化，请重新框选";
             return false;
@@ -61,6 +89,7 @@ impl Stitch {
         let old = &self.rows;
         let Some(first) = (0..self.h).find(|&y| old[y] != next[y]) else {
             self.status = "画面未变 · F8 完成";
+            self.unmatched = false;
             return false;
         };
         let end = (first..self.h).rfind(|&y| old[y] != next[y]).unwrap() + 1;
@@ -69,21 +98,32 @@ impl Stitch {
         if limit == 0 {
             return false;
         }
-        let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (y, &key) in old.iter().enumerate().take(end).skip(first) {
-            if key != 0 {
-                let row = index.entry(key).or_default();
-                if row.len() <= 12 {
-                    row.push(y)
+        let mut index: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
+        for (y, row) in old.iter().enumerate().take(end).skip(first) {
+            for (col, &sig) in row.iter().enumerate() {
+                if sig == 0 {
+                    continue;
+                }
+                let bucket = index.entry((col, sig)).or_default();
+                if bucket.len() <= 12 {
+                    bucket.push(y)
                 }
             }
         }
         let mut votes = vec![0u32; limit + 1];
-        for (y, key) in next.iter().enumerate().take(end).skip(first) {
-            if let Some(rows) = index.get(key).filter(|v| v.len() <= 12) {
-                for &prev in rows {
-                    if prev > y && prev - y <= limit {
-                        votes[prev - y] += 1
+        let mut seen = vec![0; limit + 1];
+        for (y, row) in next.iter().enumerate().take(end).skip(first) {
+            for (col, &sig) in row.iter().enumerate() {
+                if sig == 0 {
+                    continue;
+                }
+                if let Some(candidates) = index.get(&(col, sig)).filter(|v| v.len() <= 12) {
+                    for &prior in candidates {
+                        let d = prior.saturating_sub(y);
+                        if (1..=limit).contains(&d) && seen[d] != y + 1 && aligned(&old[prior], row) {
+                            seen[d] = y + 1;
+                            votes[d] += 1
+                        }
                     }
                 }
             }
@@ -101,11 +141,11 @@ impl Stitch {
             let mid = (first + end - d) / 2;
             let mut best = None;
             for y in first..end - d {
-                if old[y + d] == 0 && next[y] == 0 {
+                if old[y + d] == [0; 4] && next[y] == [0; 4] {
                     continue;
                 }
                 evidence += 1;
-                if old[y + d] == next[y] {
+                if aligned(&old[y + d], &next[y]) {
                     matched += 1;
                     if best.is_none_or(|p: usize| p.abs_diff(mid) > y.abs_diff(mid)) {
                         best = Some(y)
@@ -122,13 +162,23 @@ impl Stitch {
         let Some(cut) = seam else { return false };
         let new_h = self.height() + dy;
         if new_h > 32000 || new_h * self.w > 15_000_000 {
-            self.status = "已到长度上限 · F8 完成";
+            self.stop("已到长度上限 · F8 完成");
             return false;
+        }
+        // 留出下次更新的容量，同时不让 Vec 倍增到像素上限以上。
+        let target = new_h * self.w;
+        if target > self.pixels.capacity() {
+            let reserve = (target + self.w * self.h).min(15_000_000).min(self.w * 32000);
+            if self.pixels.try_reserve_exact(reserve - self.pixels.len()).is_err() {
+                self.stop("内存不足，按 F8 保存已有部分");
+                return false;
+            }
         }
         self.pixels.truncate((new_h - self.h + cut) * self.w);
         self.pixels.extend_from_slice(&img.pixels()[cut * self.w..]);
         self.rows = next;
         self.frames += 1;
+        self.unmatched = false;
         self.status = "已拼接 · 继续滚动或按 F8";
         true
     }
@@ -136,6 +186,83 @@ impl Stitch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 构造带固定页眉页脚、稀疏段落、重复背景的视口，不从桌面采样。
+    fn view(offset: usize, h: usize, period: usize, fixed: usize, thin: bool) -> Canvas {
+        let mut c = Canvas::new(352, h as i32).unwrap();
+        for (y, row) in c.data().as_chunks_mut::<352>().0.iter_mut().enumerate() {
+            let line = if y < fixed {
+                y + 40000
+            } else if y >= h - fixed {
+                h - y + 50000
+            } else {
+                (offset + y) % period
+            };
+            row.fill(0xffffffff);
+            if thin && line % 23 > 8 {
+                continue;
+            }
+            for (x, p) in row.iter_mut().enumerate() {
+                if thin && (!(75..246).contains(&x) || (x + line) % 9 < 4) {
+                    continue;
+                }
+                *p = 0xff000000 | ((line * 46817 + x * 173 + line * x * 13) as u32 & 0xffffff)
+            }
+        }
+        c
+    }
+    #[test]
+    fn rejects_ambiguous_and_reverse() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        for (period, delta) in [(16, 5), (200, 250)] {
+            let first = view(0, 600, period, 0, false);
+            let mut s = Stitch::start(&first);
+            assert!(!s.push(&view(delta, 600, period, 0, false)), "周期 {period} 对应多个滚动距离");
+            assert_eq!(s.pixels, first.pixels());
+        }
+        let mut s = Stitch::start(&view(0, 196, 10000, 0, false));
+        assert!(s.push(&view(79, 196, 10000, 0, false)));
+        for f in [view(12, 196, 10000, 0, false), view(502, 196, 10000, 0, false), view(119, 195, 10000, 0, false)] {
+            assert!(!s.push(&f));
+            assert_eq!(s.frames, 2)
+        }
+        assert!(s.push(&view(119, 196, 10000, 0, false)));
+        assert_eq!(s.pixels, view(0, 315, 10000, 0, false).pixels())
+    }
+    #[test]
+    fn fixed_bars_sparse_and_dynamic_edge() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        for thin in [true, false] {
+            let mut s = Stitch::start(&view(0, 428, 10000, 29, thin));
+            for step in [1, 12, 183, 307, 450] {
+                let f = view(step, 428, 10000, 29, thin);
+                assert!(s.push(&f), "稀疏={thin} 偏移={step}");
+                assert!(!s.push(&f));
+            }
+            assert_eq!(s.pixels, view(0, 878, 10000, 29, thin).pixels());
+        }
+        let mut s = Stitch::start(&view(0, 320, 10000, 0, false));
+        let mut f = view(70, 320, 10000, 0, false);
+        for row in f.data().as_chunks_mut::<352>().0 {
+            row[290..300].fill(0xffaabbcc)
+        }
+        assert!(s.push(&f), "小面积固定浮标不应破坏整行的匹配");
+        for (got, want) in
+            s.pixels.as_chunks::<352>().0.iter().zip(view(0, 390, 10000, 0, false).pixels().as_chunks::<352>().0)
+        {
+            assert_eq!(&got[..290], &want[..290])
+        }
+    }
+    #[test]
+    fn keeps_pixels_when_stopped() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let mut s = Stitch::start(&view(0, 320, 10000, 0, false));
+        assert!(s.push(&view(80, 320, 10000, 0, false)));
+        let prior = s.output().unwrap();
+        s.stop("显示参数已变化");
+        assert!(!s.push(&view(160, 320, 10000, 0, false)));
+        assert!(s.stopped && s.unmatched);
+        assert_eq!(s.pixels, prior.pixels());
+    }
     #[test]
     fn scroll() {
         let _rt = crate::paint::Runtime::start().unwrap();

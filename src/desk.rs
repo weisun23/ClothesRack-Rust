@@ -62,6 +62,7 @@ pub enum Act {
     Undo,
     Export,
     Import,
+    Migrate,
     Root,
     Key,
     Copy,
@@ -116,6 +117,9 @@ pub struct Ui {
     pub pending: bool,
     pub filter: usize,
     pub days: usize,
+    // 只缓存当前篮子会话需要的本地日期，分页和搜索不重复读取磁盘。
+    pub dates: HashMap<String, String>,
+    pub loading_dates: bool,
     pub pull: f32,
     pub anchor: f32,
     pub lift: f32,
@@ -266,57 +270,75 @@ impl Ui {
         self.row = self.row.min(state.rack().rods.len() - 1);
         self.target = self.target.min(state.rack().rods.len() - 1);
         self.list.clear();
+        self.loading_dates = false;
         if !matches!(self.page, Page::Images | Page::Texts | Page::Search) {
             return;
         }
         let q = self.query.to_lowercase();
-        let since = if self.days == 0 {
+        let words: Vec<_> = q.split_whitespace().collect();
+        let matches = |v: &str| {
+            if words.is_empty() {
+                return true;
+            }
+            let lower = v.to_lowercase();
+            words.iter().all(|w| lower.contains(w))
+        };
+        let since = if self.page != Page::Images || self.days == 0 {
             String::new()
         } else {
             crate::native::date(now().saturating_sub([0, 0, 6, 29][self.days.min(3)] * 86400000))
         };
-        let add = |out: &mut Vec<Item>, item: Item| {
-            if q.is_empty()
-                || q.split_whitespace()
-                    .all(|t| item.name(state).to_lowercase().contains(t) || item.path().to_lowercase().contains(t))
-            {
-                out.push(item)
-            }
+        let mounted: HashSet<_> = if self.pending && self.page == Page::Images {
+            state
+                .rack()
+                .rods
+                .iter()
+                .flat_map(|r| r.items.iter())
+                .filter_map(|it| if let Item::Image(s) = it { Some(s) } else { None })
+                .collect()
+        } else {
+            HashSet::new()
         };
         if self.page != Page::Texts {
-            for s in &state.images {
-                let it = Item::Image(s.clone());
+            for path in &state.images {
                 if self.page == Page::Images
-                    && (self.pending && state.rack().locate(&it).is_some()
-                        || self.filter == 1 && !state.screenshots.contains(s)
-                        || self.filter == 2 && state.screenshots.contains(s)
-                        || !since.is_empty()
-                            && std::fs::metadata(s)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok())
-                                .is_none_or(|age| crate::native::date(age.as_millis() as u64) < since))
+                    && (mounted.contains(path)
+                        || self.filter == 1 && !state.screenshots.contains(path)
+                        || self.filter == 2 && state.screenshots.contains(path))
                 {
                     continue;
                 }
-                add(&mut self.list, it);
+                if !matches(path) {
+                    continue;
+                }
+                if !since.is_empty() {
+                    if let Some(day) = self.dates.get(path) {
+                        if day < &since {
+                            continue;
+                        }
+                    } else {
+                        self.loading_dates = true;
+                        continue;
+                    }
+                }
+                self.list.push(Item::Image(path.clone()))
             }
         }
         if self.page != Page::Images {
-            for t in &state.texts {
-                if q.split_whitespace().all(|k| t.content.to_lowercase().contains(k)) {
-                    self.list.push(Item::Note(t.id.clone()));
+            self.list.extend(state.texts.iter().filter(|t| matches(&t.content)).map(|t| Item::Note(t.id.clone())));
+        }
+        if self.page == Page::Search {
+            for item in state.rack().rods.iter().flat_map(|row| &row.items) {
+                if matches!(item, Item::File(_) | Item::Link(_)) && matches(item.path()) {
+                    self.list.push(item.clone())
                 }
             }
         }
-        if self.page == Page::Search {
-            for r in &state.rack().rods {
-                for i in &r.items {
-                    if matches!(i, Item::File(_) | Item::Link(_)) {
-                        add(&mut self.list, i.clone())
-                    }
-                }
-            }
+        // 日期索引未完成时不接受选择，避免用户按全选时漏掉未返回的结果。
+        if self.loading_dates {
+            self.list.clear();
+            self.selected.clear();
+            return;
         }
         self.index = self.index.min(self.list.len().saturating_sub(1) / self.page_size.max(1));
         self.focus = self.index * self.page_size;
@@ -835,12 +857,13 @@ impl Ui {
                         &format!("{value} {}", if i < 3 { "%" } else { "px" }),
                     )
                 }
-                btn(c, Act::Key, rect(204, 472, 130, 34), "快捷键");
-                btn(c, Act::Export, rect(348, 472, 134, 34), "备份配置");
-                btn(c, Act::Import, rect(496, 472, 139, 34), "导入旧版备份");
-                btn(c, Act::Root, rect(649, 472, 141, 34), "数据目录");
+                btn(c, Act::Key, rect(204, 472, 102, 34), "快捷键");
+                btn(c, Act::Export, rect(314, 472, 105, 34), "备份配置");
+                btn(c, Act::Import, rect(427, 472, 112, 34), "导入备份");
+                btn(c, Act::Migrate, rect(547, 472, 127, 34), "迁移 1.x 资料");
+                btn(c, Act::Root, rect(682, 472, 108, 34), "数据目录");
                 c.text(
-                    "默认关闭剪贴板收集。导入备份只保留引用，旧版的文件不会被删除。",
+                    "迁移会合并场景并复制旧版图片和贴图。导入备份会替换配置，只保留文件引用。",
                     rect(205, 513, 587, 25),
                     12,
                     MUTED,
@@ -915,7 +938,13 @@ impl Ui {
                 let total = self.list.len();
                 if total == 0 {
                     c.text(
-                        if self.query.is_empty() { "这里还没有内容" } else { "没有匹配的结果" },
+                        if self.loading_dates {
+                            "正在按日期筛选…"
+                        } else if self.query.is_empty() {
+                            "这里还没有内容"
+                        } else {
+                            "没有匹配的结果"
+                        },
                         rect(205, 218, 580, 72),
                         20,
                         MUTED,
@@ -977,6 +1006,9 @@ impl Ui {
                         c.rounded(check.inset(2), 4, WHITE)
                     }
                     self.hits.push((check, Act::Select(i)));
+                }
+                if self.loading_dates {
+                    return;
                 }
                 let pages = total.div_ceil(n).max(1);
                 let selected = self.selected.len();
@@ -1096,6 +1128,59 @@ pub fn text_pin(s: &str) -> io::Result<Canvas> {
     }
     Ok(c)
 }
+/// 外部拖入只看杆线的实际坐标。避开相邻杆之间的空隙，不让前排大图抢走下一杆的落点。
+pub fn drop_row(width: i32, dpi: f32, theme: usize, count: usize, x: i32, y: i32) -> Option<usize> {
+    if x < 0 || x >= width || y < 0 || dpi <= 0. {
+        return None;
+    }
+    let t = x as f32 / width as f32;
+    let dip = y as f32 / dpi;
+    (0..count)
+        .map(|r| (r, (height(theme, r, t, 0.5, 0.) - dip).abs()))
+        .filter(|(_, distance)| *distance <= 12.)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|v| v.0)
+}
 pub fn is_local(p: &str) -> bool {
     Path::new(p).is_absolute() && Path::new(p).exists()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn large_history_preserves_page() {
+        let mut ui = Ui { page: Page::Images, days: 2, page_size: 12, index: 8, ..Default::default() };
+        let mut state = State::default();
+        for n in 0..10000 {
+            state.images.push(format!(r"D:\示例\图片-{n}.png"))
+        }
+        ui.refresh(&state);
+        assert!(ui.loading_dates && ui.list.is_empty());
+        assert_eq!(ui.index, 8);
+        let today = crate::native::date(now());
+        ui.dates = state.images.iter().map(|p| (p.clone(), today.clone())).collect();
+        ui.refresh(&state);
+        assert_eq!(ui.index, 8);
+        assert_eq!(ui.list.len(), 10000);
+        ui.query = "图片-4 png".into();
+        ui.refresh(&state);
+        assert_eq!(ui.list.len(), 1111);
+        assert_eq!(ui.cache.len(), 0);
+        assert_eq!(state.images.len(), 10000);
+    }
+    #[test]
+    fn drop_position_is_physical() {
+        for (x, dpi) in [(640, 1.), (960, 1.5), (1280, 2.)] {
+            let w = x * 2;
+            for theme in 0..8 {
+                let y = height(theme, 1, 0.5, 0.5, 0.);
+                for offset in [-10., 0., 10.] {
+                    assert_eq!(drop_row(w, dpi, theme, 3, x, ((y + offset) * dpi).round() as i32), Some(1))
+                }
+                assert_eq!(drop_row(w, dpi, theme, 3, x, ((y + 14.) * dpi).round() as i32), None);
+                assert_eq!(drop_row(w, dpi, theme, 3, -1, 0), None);
+                assert_eq!(drop_row(w, dpi, theme, 3, w, 0), None)
+            }
+        }
+    }
 }

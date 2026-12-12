@@ -90,6 +90,9 @@ pub struct Scene {
     pub locked: Vec<Item>,
     #[serde(default)]
     pub id: u64,
+    /// 对应 1.x 的工作场景编号，用于关联独立贴图和阻止重复迁移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_id: Option<String>,
     #[serde(default = "default_groups")]
     pub groups: Vec<String>,
     #[serde(default)]
@@ -127,6 +130,7 @@ impl Scene {
             default: 0,
             locked: vec![],
             id: now(),
+            legacy_id: None,
             groups: vec!["默认组".into()],
             active_group: None,
             basket_target: None,
@@ -391,7 +395,7 @@ impl State {
         }
         changed
     }
-    fn validate(&mut self) -> io::Result<()> {
+    pub fn validate(&mut self) -> io::Result<()> {
         if self.version != 2
             || self.scene >= self.scenes.len()
             || self.scenes.len() > 8
@@ -403,6 +407,10 @@ impl State {
         self.basket_days = self.basket_days.min(3);
         self.basket_page = self.basket_page.min(self.images.len());
         self.screenshots.extend(self.owned.iter().cloned());
+        let note_ids: HashSet<_> = self.texts.iter().map(|t| &t.id).collect();
+        if note_ids.len() != self.texts.len() || self.texts.iter().any(|t| t.id.is_empty()) {
+            return Err(io::Error::other("便签编号为空或重复"));
+        }
         let mut ids = HashSet::new();
         for scene in &mut self.scenes {
             if !ids.insert(scene.id) {
@@ -435,7 +443,7 @@ impl State {
                 if row.items.len() > CAPACITY
                     || row.items.iter().any(|it| match it {
                         Item::Link(s) => !web(s),
-                        Item::Note(id) => !self.texts.iter().any(|t| &t.id == id),
+                        Item::Note(id) => !note_ids.contains(id),
                         _ => !Path::new(it.path()).is_absolute() || it.path().contains('\0'),
                     })
                 {
@@ -583,6 +591,7 @@ impl State {
                 w
             };
             let mut scene = Scene::new(w["Name"].as_str().unwrap_or("默认场景").into());
+            scene.legacy_id = w["Id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
             while s.scenes.iter().any(|s| s.id == scene.id) {
                 scene.id += 1
             }
@@ -621,9 +630,97 @@ impl State {
         s.validate()?;
         Ok(s)
     }
+    /// 写入文件前确认场景容量和旧版身份。只有未使用的默认场景可以被替换。
+    pub fn legacy_start(&self, old: &Self, has_pins: bool) -> io::Result<usize> {
+        let empty = !has_pins
+            && self.scenes.len() == 1
+            && self.rack().rods.len() == 1
+            && self.rack().rods[0].items.is_empty()
+            && self.rack().groups == ["默认组"]
+            && self.images.is_empty()
+            && self.texts.is_empty()
+            && self.rack().legacy_id.is_none()
+            && self.rack().name == Self::default().rack().name
+            && self.rack().rods[0].name == "默认绳子";
+        let start = if empty { 0 } else { self.scenes.len() };
+        if old.scenes.len() + start > 8 {
+            return Err(io::Error::other("合并后超过 8 个场景，未修改资料"));
+        }
+        let mut sources: HashSet<_> = self.scenes.iter().filter_map(|s| s.legacy_id.as_deref()).collect();
+        for scene in &old.scenes {
+            let id = scene.legacy_id.as_deref().ok_or_else(|| io::Error::other("缺少旧版场景编号，请使用导入备份"))?;
+            if !sources.insert(id) {
+                return Err(io::Error::other("包含已迁移或重复的场景，未修改资料"));
+            }
+        }
+        Ok(start)
+    }
+    /// 已有资料只追加场景，保留本机采集、更新和快捷键偏好。
+    pub fn merge_legacy(&self, mut old: Self, start: usize) -> io::Result<Self> {
+        old.collect_image = self.collect_image;
+        old.collect_text = self.collect_text;
+        old.update_notice = self.update_notice;
+        old.watch = self.watch;
+        if start == 0 {
+            old.validate()?;
+            return Ok(old);
+        }
+        let mut merged = self.clone();
+        let mut next = now();
+        let mut ids: HashSet<_> = self.texts.iter().map(|t| t.id.clone()).collect();
+        let mut notes = HashMap::new();
+        for mut note in old.texts {
+            let source = note.id.clone();
+            if !ids.insert(source.clone()) {
+                loop {
+                    next += 1;
+                    note.id = next.to_string();
+                    if ids.insert(note.id.clone()) {
+                        break;
+                    }
+                }
+            }
+            if notes.insert(source, note.id.clone()).is_some() {
+                return Err(io::Error::other("旧版便签编号重复"));
+            }
+            merged.texts.push(note)
+        }
+        merged.texts.sort_by_key(|t| std::cmp::Reverse(t.created));
+        let mut images: HashSet<_> = self.images.iter().cloned().collect();
+        for p in old.images {
+            if images.insert(p.clone()) {
+                merged.images.push(p)
+            }
+        }
+        merged.screenshots.extend(old.screenshots);
+        for mut scene in old.scenes {
+            for item in scene.rods.iter_mut().flat_map(|r| &mut r.items).chain(&mut scene.locked) {
+                if let Item::Note(id) = item {
+                    if let Some(new) = notes.get(id) {
+                        *id = new.clone()
+                    }
+                }
+            }
+            if merged.scenes.iter().any(|s| s.name == scene.name) {
+                scene.name.push_str(" · 1.x")
+            }
+            merged.scenes.push(scene)
+        }
+        merged.validate()?;
+        Ok(merged)
+    }
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let temp = path.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_vec(self)?)?;
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err(io::Error::other("配置超过 64 MiB，已保留上次保存的版本"));
+        }
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
         let ok = unsafe {
             MoveFileExW(
                 wide(&temp.to_string_lossy()).as_ptr(),
@@ -681,6 +778,31 @@ mod tests {
         assert_eq!(s.rack().rods[0].items[0].name(&s), "示例");
         assert_eq!(s.texts[0].created, 123456);
         assert!(s.owned.is_empty());
+    }
+    #[test]
+    fn migration_capacity_and_preferences() {
+        let current = State::default();
+        let mut old = State { theme: 6, collect_image: true, collect_text: true, ..Default::default() };
+        for i in 0..8 {
+            let mut scene = Scene::new(format!("场景 {i}"));
+            scene.id = 100 + i;
+            scene.legacy_id = Some(format!("workspace-{i}"));
+            if i == 0 {
+                old.scenes[0] = scene
+            } else {
+                old.scenes.push(scene)
+            }
+        }
+        assert!(current.legacy_start(&old, true).is_err());
+        let start = current.legacy_start(&old, false).unwrap();
+        let merged = current.merge_legacy(old, start).unwrap();
+        assert_eq!(merged.scenes.len(), 8);
+        assert_eq!(merged.theme, 6);
+        assert!(!merged.collect_image && !merged.collect_text);
+        let mut bad = State::default();
+        bad.add_text("测试".into());
+        bad.texts.push(bad.texts[0].clone());
+        assert!(bad.validate().is_err());
     }
     #[test]
     fn display_and_group_limits() {

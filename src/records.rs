@@ -15,6 +15,67 @@ pub fn root() -> io::Result<PathBuf> {
     fs::create_dir_all(path.join("Captures"))?;
     Ok(path)
 }
+/// 1.x 迁移只拷贝指定数据目录中的普通文件，拒绝目录联接和越界引用。
+pub fn legacy_file(dir: &Path, name: &str) -> io::Result<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    if name.is_empty() || name.contains(['/', '\\', ':']) || matches!(name, "." | "..") {
+        return Err(io::Error::other("旧版文件名无效"));
+    }
+    let file = dir.join(name);
+    if fs::symlink_metadata(dir)?.file_attributes() & 0x400 != 0
+        || fs::symlink_metadata(&file)?.file_attributes() & 0x400 != 0
+        || !file.is_file()
+    {
+        return Err(io::Error::other("旧版资料含有链接或无效文件"));
+    }
+    Ok(file)
+}
+/// 引用同一张图的篮子、杆和锁定项只复制一次。手动文件和软件保留原路径。
+pub fn copy_legacy_images(source: &Path, archive: &Path, state: &mut State) -> io::Result<usize> {
+    let captures = source.join("Captures");
+    let mut mapped = HashMap::<String, String>::new();
+    let copies = archive.join("Images");
+    fs::create_dir(&copies)?;
+    let mut relocate = |path: &mut String| -> io::Result<()> {
+        let p = Path::new(path);
+        if p.parent() != Some(captures.as_path()) || !is_image(path) {
+            return Ok(());
+        }
+        if let Some(replacement) = mapped.get(path) {
+            *path = replacement.clone();
+            return Ok(());
+        }
+        let name = p.file_name().and_then(|v| v.to_str()).ok_or_else(|| io::Error::other("旧版图片路径无效"))?;
+        let from = legacy_file(&captures, name)?;
+        let dest = copies.join(name);
+        if !dest.exists() {
+            fs::copy(&from, &dest)?;
+            if fs::metadata(&from)?.len() != fs::metadata(&dest)?.len() {
+                return Err(io::Error::other("复制图片字节数不符"));
+            }
+        }
+        let replacement = dest.to_string_lossy().into_owned();
+        mapped.insert(path.clone(), replacement.clone());
+        *path = replacement;
+        Ok(())
+    };
+    for p in &mut state.images {
+        relocate(p)?
+    }
+    for scene in &mut state.scenes {
+        for item in scene.rods.iter_mut().flat_map(|r| &mut r.items).chain(&mut scene.locked) {
+            if let Item::Image(p) = item {
+                relocate(p)?
+            }
+        }
+    }
+    for (old, new) in &mapped {
+        if state.screenshots.remove(old) {
+            state.screenshots.insert(new.clone());
+        }
+    }
+    Ok(mapped.len())
+}
 /// 只统计本应用管理的文件，跳过符号链接与目录联接，不遍历挂载的外部目标。
 pub fn usage(root: &Path) -> io::Result<u64> {
     use std::os::windows::fs::MetadataExt;
@@ -61,30 +122,51 @@ pub fn save_picture(root: &Path, img: &Canvas) -> io::Result<String> {
     fs::rename(temp, &p)?;
     Ok(p.to_string_lossy().into_owned())
 }
+/// 正常提交的主文件优先，恢复时先使用最近备份，首次保存被中断时还可采用完整的临时文件。
 pub fn load(root: &Path) -> io::Result<State> {
     let path = root.join("state.json");
-    if !path.exists() {
+    let backup = root.join("state.backup");
+    let pending = root.join("state.json.tmp");
+    if !path.try_exists()? && !backup.try_exists()? && !pending.try_exists()? {
         return Ok(State::default());
     }
     match State::read(&path, false) {
         Ok(s) => Ok(s),
         Err(e) => {
-            let s = State::read(&root.join("state.backup"), false)
-                .map_err(|_| io::Error::other(format!("读取配置失败，原文件已保留。{e}")))?;
-            fs::rename(&path, root.join(format!("state-{}.damaged", now())))?;
-            // 在返回前落盘，避免恢复后未做修改直接退出，下一次启动得到空白配置。
+            let (s, source) = if let Ok(s) = State::read(&backup, false) {
+                (s, "备份")
+            } else if let Ok(s) = State::read(&pending, false) {
+                (s, "完整临时文件")
+            } else {
+                return Err(io::Error::other(format!("读取配置失败，原文件已保留。{e}")));
+            };
+            if path.try_exists()? {
+                fs::copy(&path, root.join(format!("state-{}.damaged", now())))?;
+            }
+            if pending.try_exists()? {
+                fs::rename(&pending, root.join(format!("state-{}.pending", now())))?;
+            }
             s.save(&path)?;
-            log(root, "配置损坏，已恢复最近一次成功备份");
+            log(root, &format!("配置恢复 来源={source} 图片数={} 场景数={}", s.images.len(), s.scenes.len()));
             Ok(s)
         }
     }
 }
 pub fn save(root: &Path, s: &State) -> io::Result<()> {
     let path = root.join("state.json");
-    if path.exists() {
-        fs::copy(&path, root.join("state.backup"))?;
+    if path.try_exists()? {
+        let temp = root.join("state.backup.tmp");
+        fs::copy(&path, &temp)?;
+        fs::rename(temp, root.join("state.backup"))?;
     }
     s.save(&path)
+}
+/// 整帧像素参与去重，单像素变化也应被保留。目录图片在工作线程计算后只传路径与指纹。
+pub fn fingerprint(img: &Canvas) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (img.w, img.h, img.pixels()).hash(&mut h);
+    h.finish()
 }
 /// 文件夹变化时才枚举。首次建立快照不导入历史文件，等待写入稳定后再去重。
 #[derive(Default)]
@@ -97,7 +179,17 @@ pub struct Watch {
     pending: HashMap<PathBuf, u8>,
 }
 impl Watch {
-    pub fn poll(&mut self, folder: &Path, enabled: bool) -> Vec<PathBuf> {
+    /// 目录无变化且没有重试任务时不创建工作线程。
+    pub fn changed(&self, folder: &Path) -> bool {
+        if !self.pending.is_empty() {
+            return true;
+        }
+        match fs::metadata(folder).and_then(|m| m.modified()) {
+            Ok(stamp) => self.offline || self.dir != folder || self.stamp != Some(stamp),
+            Err(_) => self.waiting_since.is_none(),
+        }
+    }
+    pub fn poll(&mut self, folder: &Path, enabled: bool) -> Vec<(PathBuf, u64)> {
         let mut out = vec![];
         if !enabled {
             self.stamp = None;
@@ -141,14 +233,26 @@ impl Watch {
             self.known = map;
         }
         self.pending.retain(|p, tries| {
-            *tries += 1;
-            if Canvas::load(&p.to_string_lossy(), 32).is_ok() {
-                out.push(p.clone());
+            if out.len() >= 8 {
+                return true;
+            }
+            *tries = tries.saturating_add(1);
+            if !self.known.contains_key(p) {
+                return false;
+            }
+            if let Ok(image) = Canvas::load(&p.to_string_lossy(), 32768) {
+                if fs::metadata(p).and_then(|m| m.modified()).ok().as_ref() != self.known.get(p) {
+                    self.known.remove(p);
+                    self.stamp = Some(std::time::UNIX_EPOCH);
+                    return *tries < 8;
+                }
+                out.push((p.clone(), fingerprint(&image)));
                 false
             } else {
                 *tries < 8
             }
         });
+        out.sort_by_key(|(p, _)| self.known.get(p).copied());
         out
     }
 }
@@ -191,7 +295,7 @@ mod tests {
         let img = Canvas::new(16, 16).unwrap();
         let first = dir.join("第一张.png");
         img.save(&first).unwrap();
-        assert_eq!(w.poll(&dir, true), vec![first.clone()]);
+        assert_eq!(w.poll(&dir, true), vec![(first.clone(), fingerprint(&img))]);
         assert!(w.poll(&dir, true).is_empty());
         // 同一临时根目录模拟挂载点消失，恢复前写入一张新的截图。
         let offline = root.join("Offline");
@@ -199,12 +303,40 @@ mod tests {
         assert!(w.poll(&dir, true).is_empty() && w.offline);
         img.save(&offline.join("补收.png")).unwrap();
         fs::rename(&offline, &dir).unwrap();
-        assert_eq!(w.poll(&dir, true), vec![dir.join("补收.png")]);
+        assert_eq!(w.poll(&dir, true), vec![(dir.join("补收.png"), fingerprint(&img))]);
         assert!(!w.offline);
         assert!(w.poll(&dir, false).is_empty());
         img.save(&dir.join("专注期间.png")).unwrap();
         assert!(w.poll(&dir, true).is_empty());
         assert!(usage(&root).unwrap() > 0)
+    }
+    #[test]
+    fn interrupted_first_save() {
+        let root = std::env::temp_dir().join(format!("Rack-new-{}-{}", std::process::id(), now()));
+        fs::create_dir(&root).unwrap();
+        let mut s = State::default();
+        s.add_text("完整首份".into());
+        fs::write(root.join("state.json.tmp"), serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(load(&root).unwrap(), s);
+        assert_eq!(load(&root).unwrap(), s);
+        fs::write(root.join("state.json"), b"{").unwrap();
+        assert!(load(&root).is_err());
+        assert_eq!(fs::read(root.join("state.json")).unwrap(), b"{");
+    }
+    #[test]
+    fn interrupted_snapshot() {
+        let root = std::env::temp_dir().join(format!("Rack-backup-{}-{}", std::process::id(), now()));
+        fs::create_dir(&root).unwrap();
+        let mut s = State::default();
+        s.add_text("上次保存".into());
+        s.save(&root.join("state.backup")).unwrap();
+        fs::write(root.join("state.json.tmp"), b"{").unwrap();
+        assert_eq!(load(&root).unwrap(), s, "主配置缺失时不应返回空白清单");
+        assert_eq!(State::read(&root.join("state.json"), false).unwrap(), s);
+        let mut later = s.clone();
+        later.add_text("未提交".into());
+        fs::write(root.join("state.json.tmp"), serde_json::to_vec(&later).unwrap()).unwrap();
+        assert_eq!(load(&root).unwrap(), s, "已提交的主文件优先");
     }
     #[test]
     fn save_and_recover() {

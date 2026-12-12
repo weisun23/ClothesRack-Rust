@@ -49,6 +49,8 @@ const CHECK_UPDATE: usize = 12;
 const UPDATE_RESULT: usize = 13;
 const RECYCLE_RESULT: usize = 14;
 const THUMBNAILS: usize = 15;
+const DATES: usize = 16;
+const WATCH_RESULT: usize = 17;
 const TOOL_MSG: u32 = WM_APP + 20;
 const COMMANDS: [&str; 15] = [
     "home",
@@ -149,6 +151,7 @@ fn run() -> io::Result<()> {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        app.remember_window();
         while app.recycling.is_some() {
             app.poll_recycle(true)?;
         }
@@ -211,6 +214,24 @@ fn animations() -> bool {
     }
     enabled != 0
 }
+/// 选区是屏幕物理像素，控制条为逻辑像素。优先下方、上方、右侧、左侧，避免控件混入长图。
+fn scroll_bar(screen: Area, selection: Area, dpi: f32) -> (Area, bool, f32) {
+    let k = dpi.min(screen.w as f32 / 500.).min(screen.h as f32 / 78.);
+    let (w, h) = ((500. * k).ceil() as i32, (78. * k).ceil() as i32);
+    let x = (selection.x + selection.w - w).clamp(screen.x, (screen.x + screen.w - w).max(screen.x));
+    let y = selection.y.clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
+    for (left, top) in [
+        (x, selection.y + selection.h + 1),
+        (x, selection.y - h - 1),
+        (selection.x + selection.w + 1, y),
+        (selection.x - w - 1, y),
+    ] {
+        if screen.hit(left, top) && screen.hit(left + w - 1, top + h - 1) {
+            return (rect(left, top, w, h), false, k);
+        }
+    }
+    (rect(x, y, w, h), true, k)
+}
 fn pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) < 0 }
 }
@@ -242,8 +263,13 @@ struct Thumb {
     height: i32,
     pixels: Vec<u32>,
 }
+type FolderScan = std::thread::JoinHandle<(records::Watch, Vec<(PathBuf, u64)>)>;
 struct App {
+    scanning: Option<FolderScan>,
+    discard_scan: bool,
+    folder_offline: bool,
     decoding: Option<std::thread::JoinHandle<Vec<Thumb>>>,
+    date_reader: Option<std::sync::mpsc::Receiver<Vec<(String, String)>>>,
     recycling: Option<Recycling>,
     h: HWND,
     tip: HWND,
@@ -271,11 +297,16 @@ struct App {
     slide: Option<Instant>,
     hovered_since: Instant,
     edge: Option<(i32, i32, i32, Instant)>,
+    drop_strip: Option<Area>,
+    drag_entered: Option<Instant>,
     outside: bool,
     trigger_blocked: bool,
     away: Option<Instant>,
     timer: Instant,
     notified: u32,
+    // 剪贴板读取串行进行，切换场景或暂停收集时废弃尚未提交的结果。
+    reading: Option<(u32, std::thread::JoinHandle<Option<Collected>>)>,
+    read_cancelled: bool,
     copy_later: Option<Item>,
     last_image: Option<(u64, Instant)>,
     watch: records::Watch,
@@ -288,6 +319,12 @@ struct App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(task) = self.scanning.take() {
+            let _ = task.join();
+        }
+        if let Some((_, job)) = self.reading.take() {
+            let _ = job.join();
+        }
         if let Some(job) = self.decoding.take() {
             let _ = job.join();
         }
@@ -313,6 +350,7 @@ impl App {
         ui.page_size = 12;
         Ok(Self {
             decoding: None,
+            date_reader: None,
             recycling: None,
             h,
             tip,
@@ -340,14 +378,21 @@ impl App {
             slide: None,
             hovered_since: Instant::now(),
             edge: None,
+            drop_strip: None,
+            drag_entered: None,
             outside: false,
             trigger_blocked: false,
             away: None,
             timer: Instant::now(),
             notified: 0,
+            reading: None,
+            read_cancelled: false,
             copy_later: None,
             last_image: None,
             watch: Default::default(),
+            scanning: None,
+            discard_scan: false,
+            folder_offline: false,
             folder: None,
             saved_pin: None,
             moving: None,
@@ -388,16 +433,24 @@ impl App {
                 }
             }
             RemoveClipboardFormatListener(self.h);
+            self.read_cancelled = true;
             self.notified = GetClipboardSequenceNumber();
             if self.s.collect_text || self.s.collect_image {
                 AddClipboardFormatListener(self.h);
             }
-            self.folder = if self.s.watch { screenshots() } else { None };
-            self.watch = Default::default();
-            if let Some(folder) = &self.folder {
-                self.watch.poll(folder, !self.s.focused());
+            let folder = if self.s.watch { screenshots() } else { None };
+            if folder != self.folder || self.s.focused() {
+                self.folder = folder;
+                self.discard_scan = true;
+                self.folder_offline = false;
+                self.watch = Default::default();
             }
             self.timer(FILES, if self.folder.is_some() { 1250 } else { 0 });
+            if self.folder.is_some() && !self.s.focused() {
+                if let Err(e) = self.scan_folder() {
+                    records::log(&self.root, &format!("截图目录初始化失败 {e}"))
+                }
+            }
             self.timer(PULSE, 75);
         }
     }
@@ -440,6 +493,8 @@ impl App {
     fn save(&mut self) -> io::Result<()> {
         if let Err(e) = records::save(&self.root, &self.s) {
             self.s = records::load(&self.root)?;
+            self.group = self.s.rack().active_group.unwrap_or_default();
+            self.invalidate_undo();
             self.ui.refresh(&self.s);
             return Err(e);
         }
@@ -525,6 +580,9 @@ impl App {
         }
         self.remember_window();
         self.stop_capture();
+        self.drop_strip = None;
+        self.drag_entered = None;
+        transfer::target(Page::Hidden, 0, 1., 0, 0, false);
         release_mouse();
         hide(self.h);
         self.frame = None;
@@ -541,6 +599,10 @@ impl App {
         self.ui.requests.clear();
         self.ui.visible_images.clear();
         self.ui.unreadable.clear();
+        self.date_reader = None;
+        self.ui.dates.clear();
+        self.ui.loading_dates = false;
+        self.timer(DATES, 0);
         self.ui.burst.clear();
         self.ui.arrival = None;
         self.ui.selected.clear();
@@ -579,36 +641,9 @@ impl App {
             self.saved_pin = None;
         }
     }
-    fn open(&mut self, page: Page) -> io::Result<()> {
-        if page == Page::Hidden {
-            self.close();
-            return Ok(());
-        }
-        let animate = page == Page::Rack && self.ui.page != Page::Rack;
-        self.close();
-        self.ui.page = page;
-        self.ui.index = 0;
-        self.ui.query.clear();
-        self.ui.offset = 0;
-        self.ui.page_size = if page == Page::Images { 12 } else { 6 };
-        self.ui.target = self.ui.row;
-        if page == Page::Images {
-            self.ui.target = self.s.rack().basket_target.unwrap_or(self.ui.row);
-            self.ui.index = self.s.basket_page;
-            self.ui.filter = self.s.basket_filter;
-            self.ui.days = self.s.basket_days;
-            self.ui.pending = self.s.basket_pending;
-        }
-        self.ui.refresh(&self.s);
-        self.outside = pressed(1) || pressed(2);
-        let key = match page {
-            Page::Images => "basket",
-            Page::Search => "search",
-            Page::Settings => "settings",
-            Page::Texts => "texts",
-            _ => "",
-        };
-        let saved = self.s.positions.get(key).copied();
+    /// 按物理工作区重算窗口几何，跨屏时不重建页面、筛选或勾选。
+    fn layout(&mut self, saved: Option<[i32; 2]>, animate: bool) {
+        let page = self.ui.page;
         let (screen, k) = if page == Page::Rack {
             displays()
                 .into_iter()
@@ -639,6 +674,38 @@ impl App {
                 self.area.y = y.clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
             }
         }
+    }
+    fn open(&mut self, page: Page) -> io::Result<()> {
+        if page == Page::Hidden {
+            self.close();
+            return Ok(());
+        }
+        let animate = page == Page::Rack && self.ui.page != Page::Rack && self.drop_strip.is_none();
+        self.close();
+        self.ui.page = page;
+        self.ui.index = 0;
+        self.ui.query.clear();
+        self.ui.offset = 0;
+        self.ui.page_size = if page == Page::Images { 12 } else { 6 };
+        self.ui.target = self.ui.row;
+        if page == Page::Images {
+            self.ui.target = self.s.rack().basket_target.unwrap_or(self.ui.row);
+            self.ui.index = self.s.basket_page;
+            self.ui.filter = self.s.basket_filter;
+            self.ui.days = self.s.basket_days;
+            self.ui.pending = self.s.basket_pending;
+        }
+        self.ui.refresh(&self.s);
+        self.outside = pressed(1) || pressed(2);
+        let key = match page {
+            Page::Images => "basket",
+            Page::Search => "search",
+            Page::Settings => "settings",
+            Page::Texts => "texts",
+            _ => "",
+        };
+        let saved = self.s.positions.get(key).copied();
+        self.layout(saved, animate);
         self.timer(CACHE, 0);
         self.paint()?;
         show(self.h, page != Page::Rack);
@@ -657,6 +724,35 @@ impl App {
         let page = self.ui.page;
         if page == Page::Hidden {
             return Ok(());
+        }
+        if self.ui.loading_dates && self.date_reader.is_none() {
+            let unknown: Vec<_> = self.s.images.iter().filter(|p| !self.ui.dates.contains_key(*p)).cloned().collect();
+            let (sender, reader) = std::sync::mpsc::sync_channel(2);
+            // 关闭时丢弃接收端，后台最多多查一个小批次，不让慢盘阻塞界面或退出。
+            std::thread::Builder::new().name("image-dates".into()).spawn(move || {
+                for chunk in unknown.chunks(128) {
+                    let rows = chunk
+                        .iter()
+                        .map(|p| {
+                            let day = fs::metadata(p)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|t| date(t.as_millis() as u64))
+                                .unwrap_or_default();
+                            (p.clone(), day)
+                        })
+                        .collect();
+                    if sender.send(rows).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            self.date_reader = Some(reader);
+            self.timer(DATES, 20);
+        } else if !self.ui.loading_dates && self.date_reader.is_some() {
+            self.timer(DATES, 0);
+            self.date_reader = None
         }
         if self.frame.as_ref().is_none_or(|c| c.w != a.w || c.h != a.h) {
             self.frame = Some(Canvas::new(a.w, a.h)?)
@@ -705,6 +801,14 @@ impl App {
             .slide
             .map_or(0, |t| (-((1. - t.elapsed().as_secs_f32() / 0.16).clamp(0., 1.)).powi(3) * a.h as f32) as i32);
         c.present(self.h, a.x, a.y + dy, 255)?;
+        transfer::target(
+            if self.recycling.is_some() { Page::Hidden } else { page },
+            a.w,
+            self.dpi,
+            self.s.theme,
+            self.s.rack().rods.len(),
+            false,
+        );
         if self.decoding.is_none() && !self.ui.requests.is_empty() {
             let paths = std::mem::take(&mut self.ui.requests);
             self.decoding = Some(std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
@@ -745,6 +849,26 @@ impl App {
         }
         self.ui.reset_sprites();
         self.paint()
+    }
+    fn accept_dates(&mut self) -> io::Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = self.date_reader.as_ref() else { return Ok(()) };
+        for _ in 0..24 {
+            match rx.try_recv() {
+                Ok(entries) => self.ui.dates.extend(entries),
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    self.timer(DATES, 0);
+                    self.date_reader = None;
+                    if self.ui.page == Page::Images {
+                        self.ui.refresh(&self.s);
+                        self.paint()?
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
     fn tick_frame(&mut self) -> io::Result<()> {
         let dt = self.timer.elapsed().as_secs_f32().min(0.06);
@@ -795,30 +919,79 @@ impl App {
             .h
             .min(((236 + self.s.rack().rods.len() as i32 * 29 + if pull { 235 } else { 0 }) as f32 * self.dpi) as i32)
     }
+    /// 只在左键靠近屏幕上沿时布置拖放接收带。OLE 确认格式后才开始计时，不拦截普通点击。
+    fn probe_edge(&mut self, area: Option<Area>) -> io::Result<()> {
+        if area == self.drop_strip {
+            return Ok(());
+        }
+        self.drag_entered = None;
+        if let Some(r) = area {
+            let mut probe = Canvas::new(r.w, r.h)?;
+            probe.clear(0x01000000);
+            probe.present(self.h, r.x, r.y, 255)?;
+            show(self.h, false)
+        } else {
+            hide(self.h)
+        }
+        self.drop_strip = area;
+        transfer::target(Page::Hidden, 0, 1., 0, 0, area.is_some());
+        Ok(())
+    }
     fn pulse(&mut self) -> io::Result<()> {
+        // 定时专注到期先丢弃暂停期间的剪贴板通知，重新建立监视快照。
+        if self.s.focus_until != 0 && !self.s.focused() {
+            self.s.focus_until = 0;
+            self.read_cancelled = true;
+            self.discard_scan = true;
+            self.notified = unsafe { GetClipboardSequenceNumber() };
+            self.watch = Default::default();
+            self.timer(DEFER, 0);
+            if self.reading.is_some() {
+                self.timer(DEFER, 55)
+            }
+            records::log(&self.root, "专注到期，恢复收集");
+            self.paint()?
+        }
         let (x, y) = cursor();
-        let down = pressed(1) || pressed(2);
+        let left_button = pressed(1);
+        let down = left_button || pressed(2);
         let first = down && !self.outside;
         self.outside = down;
         if self.ui.page == Page::Hidden {
-            if (!self.s.trigger || self.s.focused()) && !down {
-                return Ok(());
+            if !left_button && (!self.s.trigger || self.s.focused()) {
+                self.trigger_blocked = false;
+                self.edge = None;
+                return self.probe_edge(None);
             }
-            let (m, _) = screen(x, y, false);
-            if y >= m.y + self.s.edge_band {
+            let (m, dpi) = screen(x, y, false);
+            let band = (self.s.edge_band as f32 * dpi).round().max(1.) as i32;
+            if y < m.y || y >= m.y + band || !m.hit(x, y) {
                 self.edge = None;
                 self.trigger_blocked = false;
-                return Ok(());
+                return self.probe_edge(None);
             }
-            if self.trigger_blocked {
-                return Ok(());
+            if self.trigger_blocked || pressed(27) || self.recycling.is_some() || down && !left_button {
+                self.edge = None;
+                return self.probe_edge(None);
             }
             let id = device(x, y);
             let connected = !self.s.preferred_display.is_empty()
                 && displays().iter().any(|(key, _)| key == &self.s.preferred_display);
-            if !self.s.allow_edge(&id, connected, down) {
+            if !self.s.allow_edge(&id, connected, left_button) {
                 self.edge = None;
+                return self.probe_edge(None);
+            }
+            if left_button {
+                self.edge = None;
+                self.probe_edge(Some(rect(m.x, m.y, m.w, band)))?;
+                if self.drag_entered.is_some_and(|at| at.elapsed() >= Duration::from_millis(250)) {
+                    self.open(Page::Rack)?;
+                }
                 return Ok(());
+            }
+            if self.drop_strip.is_some() {
+                self.trigger_blocked = true;
+                return self.probe_edge(None);
             }
             let (sx, left, top, t) = *self.edge.get_or_insert((x, m.x, m.y, Instant::now()));
             if left != m.x || top != m.y || ((!self.s.edge_slide || self.s.slide == 0) && (x - sx).abs() > 4) {
@@ -826,8 +999,7 @@ impl App {
                 return Ok(());
             }
             let dx = (x - sx).abs();
-            if down
-                || (!self.s.edge_slide || self.s.slide == 0) && t.elapsed().as_millis() >= 320
+            if (!self.s.edge_slide || self.s.slide == 0) && t.elapsed().as_millis() >= 320
                 || self.s.edge_slide && self.s.slide > 0 && dx * 100 >= (m.w - 1) * self.s.slide
             {
                 self.edge = None;
@@ -866,68 +1038,155 @@ impl App {
         }
         Ok(())
     }
+    fn drop_point(&self, x: i32, y: i32) -> Option<(usize, i32)> {
+        let row = desk::drop_row(self.area.w, self.dpi, self.s.theme, self.s.rack().rods.len(), x, y)?;
+        Some((row, (x as f32 / self.dpi) as i32))
+    }
+    fn receive_drop(&mut self, pt: POINT, data: transfer::Content) -> io::Result<()> {
+        if self.captured || self.recycling.is_some() {
+            return Ok(());
+        }
+        let (row, slot) = match self.ui.page {
+            Page::Rack => {
+                let Some((row, x)) = self.drop_point(pt.x, pt.y) else { return Ok(()) };
+                (row, self.ui.slot(row, x, None))
+            }
+            Page::Images | Page::Home => (self.ui.target, usize::MAX),
+            _ => return Ok(()),
+        };
+        match data {
+            transfer::Content::Files(paths) => self.add_paths(paths, row, slot),
+            transfer::Content::Url(url) => {
+                let item = Item::Link(url);
+                if self.s.rack().locate(&item).is_some_and(|(r, _)| r == row) {
+                    return Ok(());
+                }
+                let prior = self.s.clone();
+                if self.s.rack_mut().place(item, row, slot) {
+                    self.undo = Some(prior);
+                    self.save()?;
+                    self.ui.row = row;
+                    self.open(Page::Rack)?
+                } else {
+                    self.flash("目标杆已满")
+                }
+                Ok(())
+            }
+        }
+    }
     fn add_paths(&mut self, paths: Vec<String>, row: usize, mut slot: usize) -> io::Result<()> {
-        self.undo = Some(self.s.clone());
-        let mut added = 0;
+        if row >= self.s.rack().rods.len() {
+            return Ok(());
+        }
+        let prior = self.s.clone();
+        let mut seen = std::collections::HashSet::new();
+        let (mut added, mut moved, mut repeated, mut failed) = (0, 0, 0, 0);
         for path in paths {
+            if !seen.insert(path.to_lowercase()) {
+                repeated += 1;
+                continue;
+            }
             if !desk::is_local(&path) {
+                failed += 1;
                 continue;
             }
             let mut item = Item::from_file(path);
-            // 重复拖入同一杆不改变已有顺序，内部拖拽排序由单独的落点逻辑完成。
-            if self.s.rack().locate(&item).is_some_and(|(r, _)| r == row) {
+            if let Some(old) = self.s.rack().rods.iter().flat_map(|rod| &rod.items).find(|old| {
+                matches!(old, Item::Image(_) | Item::File(_)) && old.path().eq_ignore_ascii_case(item.path())
+            }) {
+                item = old.clone()
+            }
+            let origin = self.s.rack().locate(&item);
+            if origin.is_some_and(|(r, _)| r == row) {
+                repeated += 1;
                 continue;
             }
+            if self.s.rack().rods[row].items.len() >= CAPACITY {
+                failed += 1;
+                continue;
+            }
+            // 先确认目标有空位。已存在的挂件跨杆仅移动，避免生成多余副本和篮子记录。
             if let Item::Image(p) = &item {
-                if self.s.copy_imports {
+                if self.s.copy_imports && origin.is_none() && !self.s.images.contains(p) {
                     let folder = self.root.join("Imported");
-                    fs::create_dir_all(&folder)?;
                     let dest = folder.join(format!(
                         "{}-{}-{}",
                         now(),
                         added,
                         Path::new(p).file_name().unwrap_or_default().to_string_lossy()
                     ));
-                    fs::copy(p, &dest)?;
+                    if fs::create_dir_all(&folder).and_then(|_| fs::copy(p, &dest)).is_err() {
+                        failed += 1;
+                        continue;
+                    }
                     item = Item::Image(dest.to_string_lossy().into_owned());
                 }
                 self.s.collect(item.path().into(), false, false);
             }
             if self.s.rack_mut().place(item, row, slot) {
-                added += 1;
+                if origin.is_some() {
+                    moved += 1
+                } else {
+                    added += 1
+                }
                 slot = slot.saturating_add(1)
+            } else {
+                failed += 1
             }
         }
-        self.ui.row = row;
-        self.save()?;
-        self.open(Page::Rack)?;
-        if added == 0 {
-            self.flash("没有新增挂件，请检查重复项、路径或杆上限")
+        if added + moved > 0 {
+            self.undo = Some(prior);
+            self.ui.row = row;
+            self.save()?;
+            self.open(Page::Rack)?
+        }
+        let summary = format!("新增 {added}  移动 {moved}  重复 {repeated}  失败 {failed}");
+        records::log(&self.root, &format!("批量挂载 杆={row} {summary}"));
+        if failed + repeated > 0 || added + moved > 1 {
+            self.flash(&summary)
         }
         Ok(())
     }
-    fn fresh(&mut self, img: Canvas, external: Option<PathBuf>, auto: bool) -> io::Result<()> {
-        let fingerprint = img
-            .pixels()
-            .iter()
-            .step_by((img.pixels().len() / 8192).max(1))
-            .fold((img.w as u64) << 32 | img.h as u64, |h, &x| h.wrapping_mul(1099511628211) ^ x as u64);
+    fn fresh(&mut self, img: Canvas, auto: bool) -> io::Result<()> {
+        let fingerprint = records::fingerprint(&img);
+        self.accept_image(fingerprint, Some(img), None, auto)
+    }
+    fn accept_image(
+        &mut self,
+        fingerprint: u64,
+        img: Option<Canvas>,
+        external: Option<PathBuf>,
+        auto: bool,
+    ) -> io::Result<()> {
         if auto && self.last_image.is_some_and(|(last, t)| last == fingerprint && t.elapsed().as_millis() < 2000) {
             return Ok(());
         }
-        let file = if let Some(p) = &external {
-            p.to_string_lossy().into_owned()
-        } else {
-            records::save_picture(&self.root, &img)?
+        let file = match (&external, &img) {
+            (Some(p), _) => p.to_string_lossy().into_owned(),
+            (_, Some(c)) => records::save_picture(&self.root, c)?,
+            _ => return Err(io::Error::other("没有可保存的图片")),
         };
         self.invalidate_undo();
         self.s.screenshots.insert(file.clone());
         self.ui.cache.remove(&file);
         self.ui.unreadable.remove(&file);
+        self.ui.dates.remove(&file);
         let hang = self.s.collect(file.clone(), external.is_none(), self.s.auto_hang);
-        self.save()?;
+        if let Err(error) = self.save() {
+            if external.is_none() {
+                if let Err(e) = fs::remove_file(&file) {
+                    records::log(&self.root, &format!("保存失败后清理未登记截图失败 {e}"))
+                }
+            }
+            return Err(error);
+        }
         self.last_image = Some((fingerprint, Instant::now()));
+        // 写盘成功才释放原画面，磁盘忙时截图和长图仍可另存或重试。
+        if !auto && self.captured {
+            self.close()
+        }
         if !auto {
+            let Some(img) = img else { return Err(io::Error::other("缺少截图像素")) };
             let ok = copy_image(self.h, &img, Some(&file));
             self.notified = unsafe { GetClipboardSequenceNumber() };
             if !ok {
@@ -954,15 +1213,93 @@ impl App {
         }
         Ok(())
     }
-    fn collect(&mut self) -> io::Result<()> {
-        let id = unsafe { GetClipboardSequenceNumber() };
-        if self.notified == id || self.s.focused() || self.captured {
+    fn scan_folder(&mut self) -> io::Result<()> {
+        let Some(folder) = self.folder.as_ref() else { return Ok(()) };
+        if self.s.focus_until != 0 || self.scanning.is_some() || !self.watch.changed(folder) {
             return Ok(());
         }
-        self.notified = id;
-        match read_clip(true, self.s.collect_image, self.s.collect_text) {
-            Some(Clip::Image(img)) => self.fresh(img, None, true)?,
-            Some(Clip::Text(text)) => {
+        let mut watch = std::mem::take(&mut self.watch);
+        let dir = folder.clone();
+        self.discard_scan = false;
+        self.scanning = Some(std::thread::Builder::new().name("screenshots".into()).spawn(move || {
+            let rows = watch.poll(&dir, true);
+            (watch, rows)
+        })?);
+        self.timer(WATCH_RESULT, 80);
+        Ok(())
+    }
+    fn accept_scan(&mut self) -> io::Result<()> {
+        if self.captured
+            || self.down.is_some()
+            || self.recycling.is_some()
+            || self.scanning.as_ref().is_some_and(|t| !t.is_finished())
+        {
+            return Ok(());
+        }
+        self.timer(WATCH_RESULT, 0);
+        let Some(task) = self.scanning.take() else { return Ok(()) };
+        let (watch, files) = task.join().map_err(|_| io::Error::other("截图目录扫描异常"))?;
+        if self.discard_scan || self.s.focus_until != 0 || self.folder.is_none() {
+            if self.folder.is_some() && !self.s.focused() {
+                self.scan_folder()?
+            }
+            return Ok(());
+        }
+        let offline = watch.offline;
+        self.watch = watch;
+        if offline != self.folder_offline {
+            self.folder_offline = offline;
+            records::log(&self.root, &format!("截图目录状态变化 中断={offline}"));
+            if offline {
+                self.flash("截图目录暂时无法读取，恢复后将补收新图")
+            }
+        }
+        for (file, hash) in files {
+            if file.is_file() {
+                self.accept_image(hash, None, Some(file), true)?
+            }
+        }
+        Ok(())
+    }
+    /// 在拖动、回收、专注期间不修改清单。读取时若用户再次复制，直接转向最新序号。
+    fn collect(&mut self) -> io::Result<()> {
+        let id = unsafe { GetClipboardSequenceNumber() };
+        let disabled = self.s.focus_until != 0 || self.captured || !(self.s.collect_image || self.s.collect_text);
+        if disabled {
+            self.notified = id;
+            self.read_cancelled = true
+        }
+        if let Some((seq, task)) = self.reading.take() {
+            if !task.is_finished() {
+                self.reading = Some((seq, task));
+                self.timer(DEFER, 55);
+                return Ok(());
+            }
+            let result = task.join().map_err(|_| io::Error::other("剪贴板读取线程异常"))?;
+            if !disabled && !self.read_cancelled && seq == id {
+                self.accept_clip(result)?
+            }
+        }
+        if !disabled && id != self.notified {
+            self.reading = Some((id, clipboard_read(id, self.s.collect_image, self.s.collect_text)?));
+            self.read_cancelled = false;
+            self.notified = id;
+            self.timer(DEFER, 35)
+        }
+        Ok(())
+    }
+    fn accept_clip(&mut self, result: Option<Collected>) -> io::Result<()> {
+        if self.captured || self.s.focused() || self.read_cancelled {
+            return Ok(());
+        }
+        match result {
+            Some(Collected::Image(w, h, pixels)) if self.s.collect_image => {
+                let mut c = Canvas::new(w, h)?;
+                c.data().copy_from_slice(&pixels);
+                drop(pixels);
+                self.fresh(c, true)?
+            }
+            Some(Collected::Text(text)) if self.s.collect_text => {
                 let len = self.s.texts.len();
                 self.s.add_text(text);
                 if self.s.texts.len() != len {
@@ -973,7 +1310,7 @@ impl App {
                     }
                 }
             }
-            None => {}
+            _ => {}
         }
         Ok(())
     }
@@ -1547,7 +1884,7 @@ impl App {
     fn action(&mut self, a: Act) -> io::Result<()> {
         let p = self.ui.page;
         if self.recycling.is_some()
-            && (matches!(a, Act::Import | Act::Delete | Act::Forget | Act::Undo)
+            && (matches!(a, Act::Migrate | Act::Import | Act::Delete | Act::Forget | Act::Undo)
                 || p == Page::Images && !matches!(a, Act::Close | Act::Go(_) | Act::Quit | Act::Scene(_) | Act::None))
         {
             return Ok(());
@@ -1634,6 +1971,8 @@ impl App {
                 }
             }
             Act::Scene(i) => {
+                self.read_cancelled = true;
+                self.discard_scan = true;
                 self.s.scene = i;
                 self.group = self.s.rack().active_group.unwrap_or_default();
                 self.ui.row = self.s.rack().default;
@@ -1654,6 +1993,29 @@ impl App {
                     self.flash("备份已保存")
                 }
             }
+            Act::Migrate => {
+                let base = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| io::Error::other("找不到本机应用数据目录"))?;
+                let mut source = base.join("ClothesRack/data");
+                if !source.join("state.json").is_file() {
+                    source = base.join("PicRope/data")
+                }
+                if !source.join("state.json").is_file() {
+                    let Some(path) = directory() else { return Ok(()) };
+                    source = PathBuf::from(path)
+                }
+                let path = records::legacy_file(&source, "state.json")?;
+                let old = State::read(&path, true)?;
+                if old.scenes.iter().any(|s| s.legacy_id.is_none()) {
+                    return Err(io::Error::other("请选择包含 1.x 工作场景的资料目录"));
+                }
+                if confirm(&format!("合并 {} 个旧场景、{} 张图片、{} 条文字和对应贴图组？\n\n来源  {}\n\n会先备份当前配置，复制旧版管理的图片，外部文件只保留原路径。旧版资料保持不变。",old.scenes.len(),old.images.len(),old.texts.len(),source.display())){
+                    self.migrate(&source,old)?;
+                    self.sync();self.open(Page::Scenes)?;
+                    self.flash("旧版资料已迁移，原目录保持不变");
+                }
+            }
             Act::Import => {
                 if let Some(path) = choose(false, "json") {
                     let next = State::read(Path::new(&path), true)?;
@@ -1669,6 +2031,8 @@ impl App {
                         }
                         self.undo = None;
                         self.s = next;
+                        self.discard_scan = true;
+                        self.watch = Default::default();
                         self.group = self.s.rack().active_group.unwrap_or_default();
                         self.last_pin.clear();
                         self.ui.row = self.s.rack().default;
@@ -2056,6 +2420,71 @@ impl App {
             Act::PinMenu => self.manage_pins()?,
             _ => {}
         }
+        Ok(())
+    }
+    /// 先校验与合并旧版资料，准备贴图和回退副本，最后原子提交新配置。所有写入都位于本版数据目录。
+    fn migrate(&mut self, source: &Path, mut old: State) -> io::Result<()> {
+        if self.recycling.is_some() || self.captured || source.canonicalize()? == self.root.canonicalize()? {
+            return Err(io::Error::other("当前状态无法迁移，请检查资料目录或等待正在进行的操作结束"));
+        }
+        let has_pins = !self.pins.is_empty() || !self.deferred_pins.is_empty();
+        let count = old.scenes.len();
+        let start = self.s.legacy_start(&old, has_pins)?;
+        let mut ids: std::collections::HashSet<_> = self.s.scenes.iter().map(|scene| scene.id).collect();
+        ids.extend(self.deferred_pins.iter().map(|p| p.scene));
+        for scene in &mut old.scenes {
+            while !ids.insert(scene.id) {
+                scene.id = scene.id.wrapping_add(1)
+            }
+        }
+        let mut pins = pin::legacy_groups(source, &mut old.scenes)?;
+        let mut pixels = 0usize;
+        for p in self.pins.iter().chain(self.last_pin.values()).chain(&pins) {
+            pixels += p.img.pixels().len()
+        }
+        if self.pins.len() + self.last_pin.len() + pins.len() + self.deferred_pins.len() > 128
+            || pixels > 256 * 1024 * 1024 / 4
+        {
+            return Err(io::Error::other("合并后贴图数量或像素超过上限，未更改当前资料"));
+        }
+        // 组和贴图对应新分配的场景 ID。复制仅修改旧资料中的路径，不改变现有 Rust 挂件。
+        let archive = self.root.join(format!("Migration-{}", now()));
+        fs::create_dir(&archive)?;
+        self.s.save(&archive.join("before.json"))?;
+        let copied = records::copy_legacy_images(source, &archive, &mut old)?;
+        let merged = self.s.merge_legacy(old, start)?;
+        let group = if start == 0 { merged.rack().active_group.unwrap_or(0) } else { self.group };
+        let original_count = self.pins.len();
+        self.pins.append(&mut pins);
+        for p in &self.pins[original_count..] {
+            if p.scene == merged.rack().id && p.group == group {
+                show(p.hwnd, false)
+            }
+        }
+        let commit = pin::persist(&self.root, &mut self.pins, group, &self.deferred_pins)
+            .and_then(|_| records::save(&self.root, &merged));
+        if let Err(e) = commit {
+            self.pins.truncate(original_count);
+            if let Err(rollback) = pin::persist(&self.root, &mut self.pins, self.group, &self.deferred_pins) {
+                records::log(&self.root, &format!("迁移失败，贴图清单恢复失败 {rollback}"))
+            }
+            return Err(e);
+        }
+        self.invalidate_undo();
+        self.s = merged;
+        self.group = group;
+        self.discard_scan = true;
+        self.watch = Default::default();
+        self.ui.row = self.s.rack().default;
+        self.ui.refresh(&self.s);
+        self.ui.cache.clear();
+        self.ui.thumbs = 0;
+        self.pins_dirty = false;
+        self.timer(SAVE_PINS, 0);
+        records::log(
+            &self.root,
+            &format!("迁移 1.x 完成 场景={count} 本地图片={copied} 贴图={}", self.pins.len() - original_count),
+        );
         Ok(())
     }
     fn check_update(&mut self, manual: bool) {
@@ -2585,6 +3014,7 @@ impl App {
         self.area = a;
         self.ui.page = Page::Editor;
         self.dpi = 1.;
+        self.read_cancelled = true;
         self.captured = true;
         self.timer(PULSE, 0);
         self.paint()?;
@@ -2825,25 +3255,33 @@ impl App {
                 if r.w < 32 || r.h < 64 || r.w as i64 * r.h as i64 > 15_000_000 {
                     ed.flash = "请调整选区，最小 32 × 64，最大 1500 万像素".into()
                 } else {
-                    self.scroll_start = Instant::now();
+                    let m = self.area;
+                    let (bar, hidden, k) = scroll_bar(m, r, screen(m.x, m.y, false).1);
                     let stitch = Stitch::start(&ed.source.crop(ed.area)?);
+                    let (esc, f8) = unsafe {
+                        (RegisterHotKey(self.h, 5, MOD_NOREPEAT, 27), RegisterHotKey(self.h, 6, MOD_NOREPEAT, 119))
+                    };
+                    // 快捷键无效且无法显示控制条时保留原选区，用户可缩小后马上重试。
+                    if hidden && (esc == 0 || f8 == 0) {
+                        unsafe {
+                            UnregisterHotKey(self.h, 5);
+                            UnregisterHotKey(self.h, 6);
+                        }
+                        ed.flash = "快捷键冲突，请缩小选区给控制条留出空间".into();
+                        return self.paint();
+                    }
+                    self.scroll_start = Instant::now();
                     hide(self.h);
                     self.ed = None;
                     let t =
                         unsafe { GetAncestor(WindowFromPoint(POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 }), GA_ROOT) };
                     self.long = Some((stitch, r, t));
                     self.ui.page = Page::Long;
-                    let m = self.area;
-                    let y = if r.y + r.h + 80 < m.y + m.h { r.y + r.h + 1 } else { r.y - 79 };
-                    let hidden = y < m.y;
-                    self.area = rect((r.x + r.w - 500).max(m.x), y.max(m.y), 500, 78);
-                    let (esc, f8) = unsafe {
-                        (RegisterHotKey(self.h, 5, MOD_NOREPEAT, 27), RegisterHotKey(self.h, 6, MOD_NOREPEAT, 119))
-                    };
-                    if hidden && (esc == 0 || f8 == 0) {
-                        self.close();
-                        return Err(io::Error::other("快捷键冲突，请缩小选区给控制条留出空间"));
-                    }
+                    self.area = bar;
+                    self.dpi = k;
+                    self.frame = None;
+                    self.ui.hits.clear();
+                    transfer::target(Page::Long, 0, 1., 0, 0, false);
                     if !hidden {
                         self.paint()?;
                         show(self.h, false)
@@ -2873,7 +3311,9 @@ impl App {
                     if a == Act::Pin || pin.is_some() {
                         self.pin_capacity(&img, self.group, if a == Act::Pin { None } else { pin })?
                     }
-                    self.close();
+                    if a == Act::Pin || existing {
+                        self.close()
+                    }
                     if a == Act::Pin {
                         self.pin(img, None, None, false)?;
                         if let Some(r) = region {
@@ -2899,29 +3339,58 @@ impl App {
                     if let Some(r) = region {
                         self.s.last_regions.insert(self.capture_display.clone(), r);
                     }
-                    return self.fresh(img, None, false);
+                    return self.fresh(img, false);
                 }
             }
             _ => {}
         }
         self.paint()
     }
+    /// 停止时保留已拼好的像素。无论哪个显示器断开，都将保存和取消入口放回可见区域。
+    fn stop_long(&mut self, message: &'static str) -> io::Result<()> {
+        let Some((s, r, _)) = &mut self.long else { return Ok(()) };
+        s.stop(message);
+        let (work, k) = screen(r.x, r.y, true);
+        let (mut bar, _, dpi) = scroll_bar(work, *r, k);
+        bar.y = bar.y.clamp(work.y, (work.y + work.h - bar.h).max(work.y));
+        self.area = bar;
+        self.dpi = dpi;
+        self.timer(SNIP, 0);
+        self.paint()?;
+        show(self.h, false);
+        Ok(())
+    }
     fn sample(&mut self) -> io::Result<()> {
         let Some((s, r, target)) = &mut self.long else { return Ok(()) };
+        if s.stopped {
+            return Ok(());
+        }
         if self.scroll_start.elapsed() >= Duration::from_secs(300) {
-            s.status = "已到 5 分钟上限，按 F8 完成";
-            self.timer(SNIP, 0);
-            return self.paint();
+            return self.stop_long("已到 5 分钟上限，按 F8 完成");
         }
         let current = unsafe { GetAncestor(WindowFromPoint(POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 }), GA_ROOT) };
         if current != *target || current.is_null() {
-            s.status = "窗口已变化，暂停采集";
-            self.timer(SNIP, 0);
+            if s.status == "窗口变化，返回原窗口继续" {
+                return Ok(());
+            }
+            s.unmatched = true;
+            s.status = "窗口变化，返回原窗口继续";
             return self.paint();
         }
-        let prev = s.status;
-        let updated = s.push(&Canvas::capture(*r)?);
-        if updated || prev != s.status {
+        let frame = match Canvas::capture(*r) {
+            Ok(frame) => frame,
+            Err(e) => {
+                records::log(&self.root, &format!("长截图采集中断 {e}"));
+                return self.stop_long("画面读取失败，可保存已拼部分");
+            }
+        };
+        let previous = s.status;
+        let updated = s.push(&frame);
+        if s.stopped {
+            let status = s.status;
+            return self.stop_long(status);
+        }
+        if updated || previous != s.status {
             self.paint()?
         }
         Ok(())
@@ -2934,16 +3403,19 @@ impl App {
         if a == Act::Copy {
             self.sample()?;
             let Some((s, r, _)) = &self.long else { return Ok(()) };
-            if (s.frames == 1 || s.status.starts_with("未对齐") || s.status.starts_with("窗口已变化"))
-                && !confirm("最后一屏未能确认拼接。只保存已匹配的部分吗？")
+            if (s.frames == 1 || s.unmatched) && !confirm("最后一屏未能确认拼接。只保存已匹配的部分吗？")
             {
                 return Ok(());
             }
             let output = s.output()?;
             let (screen, _) = screen(r.x, r.y, false);
-            self.s.last_regions.insert(self.capture_display.clone(), [r.x - screen.x, r.y - screen.y, r.w, r.h]);
-            self.close();
-            self.fresh(output, None, false)?
+            if self.capture_display == device(r.x, r.y)
+                && screen.hit(r.x, r.y)
+                && screen.hit(r.x + r.w - 1, r.y + r.h - 1)
+            {
+                self.s.last_regions.insert(self.capture_display.clone(), [r.x - screen.x, r.y - screen.y, r.w, r.h]);
+            }
+            self.fresh(output, false)?
         }
         Ok(())
     }
@@ -3247,7 +3719,9 @@ impl App {
                 let Some((start, _, sy, time)) = self.down.take() else { return Ok(()) };
                 release_mouse();
                 if self.moving.take().is_some() {
-                    return Ok(());
+                    self.layout(Some([self.area.x, self.area.y]), false);
+                    self.remember_window();
+                    return self.paint();
                 }
                 if self.pulling {
                     self.pulling = false;
@@ -3390,6 +3864,13 @@ impl App {
                 {
                     return Ok(true);
                 }
+                if msg == CHANGE {
+                    if self.pins[i].drag.is_none() {
+                        self.pins[i].draw(false)?;
+                        self.dirty_pins();
+                    }
+                    return Ok(true);
+                }
                 let a = self.pins[i].action(m, x, y);
                 if matches!(msg, WM_LBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN) && !self.pins[i].preview {
                     self.dirty_pins()
@@ -3420,6 +3901,7 @@ impl App {
                 UPDATE_RESULT => self.poll_update()?,
                 RECYCLE_RESULT => self.poll_recycle(false)?,
                 THUMBNAILS => self.accept_thumbs()?,
+                DATES => self.accept_dates()?,
                 PULSE => self.pulse()?,
                 FRAME => self.tick_frame()?,
                 INFO => {
@@ -3436,23 +3918,10 @@ impl App {
                 }
                 FILES => {
                     if !self.captured && self.down.is_none() && self.recycling.is_none() {
-                        if let Some(folder) = &self.folder {
-                            let before = self.watch.offline;
-                            let files = self.watch.poll(folder, !self.s.focused());
-                            if before != self.watch.offline {
-                                records::log(&self.root, &format!("截图目录状态变化 中断={}", self.watch.offline));
-                                if self.watch.offline {
-                                    self.flash("截图目录暂时无法读取，恢复后将补收新图")
-                                }
-                            }
-                            for file in files {
-                                if let Ok(img) = Canvas::load(&file.to_string_lossy(), 32768) {
-                                    self.fresh(img, Some(file), true)?
-                                }
-                            }
-                        }
+                        self.scan_folder()?
                     }
                 }
+                WATCH_RESULT => self.accept_scan()?,
                 LATER => {
                     self.timer(LATER, 0);
                     if !self.captured {
@@ -3476,7 +3945,6 @@ impl App {
                 SNIP => {
                     if let Err(e) = self.sample() {
                         self.timer(SNIP, 0);
-                        self.close();
                         return Err(e);
                     }
                 }
@@ -3540,60 +4008,30 @@ impl App {
                     self.mouse(m, (x as f32 / self.dpi) as i32, (y as f32 / self.dpi) as i32)?
                 }
             }
-            transfer::OVER if self.ui.page == Page::Rack => {
-                let dx = (x as f32 / self.dpi) as i32;
-                let dy = (y as f32 / self.dpi) as i32;
-                let next = if m.wParam == 0 {
-                    None
+            transfer::OVER if self.drop_strip.is_some() => {
+                if m.wParam != 0 {
+                    self.drag_entered.get_or_insert_with(Instant::now);
                 } else {
-                    self.ui.row_at(&self.s, dx, dy, (self.area.w as f32 / self.dpi) as i32).map(|row| (row, dx))
-                };
+                    self.drag_entered = None
+                }
+            }
+            transfer::OVER if self.ui.page == Page::Rack => {
+                let next = if m.wParam == 0 { None } else { self.drop_point(x, y) };
                 if self.ui.drop != next {
                     self.ui.drop = next;
+                    self.timer(HOVER, 0);
+                    self.pins.retain(|p| !p.preview);
                     self.paint()?
                 }
             }
             transfer::RECEIVE => {
-                if let Some((pt, data)) = transfer::take().filter(|_| !self.captured && self.recycling.is_none()) {
-                    let x = (pt.x as f32 / self.dpi) as i32;
-                    let y = (pt.y as f32 / self.dpi) as i32;
-                    let (row, slot) = if self.ui.page == Page::Rack {
-                        let row = self
-                            .ui
-                            .row_at(&self.s, x, y, (self.area.w as f32 / self.dpi) as i32)
-                            .unwrap_or(self.ui.row);
-                        (row, self.ui.slot(row, x, None))
-                    } else {
-                        (self.ui.row, usize::MAX)
-                    };
-                    match data {
-                        transfer::Content::Files(paths) => self.add_paths(paths, row, slot)?,
-                        transfer::Content::Url(url) => {
-                            self.undo = Some(self.s.clone());
-                            if self.s.rack_mut().place(Item::Link(url), row, slot) {
-                                self.save()?;
-                                self.ui.row = row;
-                                self.open(Page::Rack)?
-                            } else {
-                                self.flash("目标杆已满")
-                            }
-                        }
-                    }
+                if let Some((pt, data)) = transfer::take() {
+                    self.receive_drop(pt, data)?
                 }
             }
             DROP => {
                 let (pt, paths) = drop_files(m.wParam);
-                if !self.captured && self.recycling.is_none() {
-                    let x = (pt.x as f32 / self.dpi) as i32;
-                    let y = (pt.y as f32 / self.dpi) as i32;
-                    let row = if self.ui.page == Page::Rack {
-                        self.ui.row_at(&self.s, x, y, (self.area.w as f32 / self.dpi) as i32).unwrap_or(self.ui.row)
-                    } else {
-                        self.ui.row
-                    };
-                    let slot = if self.ui.page == Page::Rack { self.ui.slot(row, x, None) } else { usize::MAX };
-                    self.add_paths(paths, row, slot)?
-                }
+                self.receive_drop(pt, transfer::Content::Files(paths))?
             }
             CANCEL_DRAG => {
                 if self.down.is_some() && unsafe { GetCapture() } != self.h {
@@ -3613,7 +4051,10 @@ impl App {
                 }
             }
             RECLIP => {
-                if self.s.collect_image || self.s.collect_text {
+                if self.s.focus_until != 0 || self.captured {
+                    self.read_cancelled = true;
+                    self.notified = unsafe { GetClipboardSequenceNumber() };
+                } else if self.s.collect_image || self.s.collect_text {
                     self.timer(DEFER, 120)
                 }
             }
@@ -3621,12 +4062,27 @@ impl App {
                 tray(self.h, self.ico, true);
             }
             CHANGE => {
-                if self.ed.as_ref().is_some_and(|ed| ed.file_mode || ed.pin_edit) {
+                if self.moving.is_some() {
+                    return Ok(true);
+                }
+                if self.long.is_some() && m.wParam == WM_DISPLAYCHANGE as usize {
+                    self.stop_long("显示器变化，可保存已拼部分")?
+                } else if self.ed.as_ref().is_some_and(|ed| ed.file_mode || ed.pin_edit) {
+                    // 保留画布坐标与未保存标注，显示器断开时将画布移回可见工作区。
+                    let (m, _) = screen(self.area.x, self.area.y, false);
+                    self.area.x = m.x;
+                    self.area.y = m.y;
                     self.paint()?
                 } else if self.captured {
-                    self.close()
-                } else if self.ui.page != Page::Hidden {
-                    self.open(self.ui.page)?
+                    if m.wParam == WM_DISPLAYCHANGE as usize {
+                        self.close()
+                    }
+                } else if self.ui.page == Page::Hidden {
+                    self.probe_edge(None)?
+                } else {
+                    self.layout(Some([self.area.x, self.area.y]), false);
+                    self.ui.reset_sprites();
+                    self.paint()?
                 }
             }
             id if id == TOOL_MSG && !self.captured => self.command(m.wParam)?,
@@ -3707,6 +4163,24 @@ fn valid_date(d: &str) -> bool {
 #[cfg(test)]
 mod command_tests {
     use super::*;
+    #[test]
+    fn scroll_controls_with_negative_coordinates() {
+        let m = rect(-2560, -1440, 2560, 1440);
+        for k in [1., 1.25, 1.5, 2.] {
+            for region in [rect(-2400, -1400, 1250, 1300), rect(-2559, -1440, 1050, 1440), rect(-2500, -890, 2000, 520)]
+            {
+                let (bar, hidden, _) = scroll_bar(m, region, k);
+                assert!(!hidden && m.hit(bar.x, bar.y) && m.hit(bar.x + bar.w - 1, bar.y + bar.h - 1));
+                assert!(
+                    bar.x >= region.x + region.w
+                        || bar.y >= region.y + region.h
+                        || bar.x + bar.w <= region.x
+                        || bar.y + bar.h <= region.y
+                )
+            }
+            assert!(scroll_bar(m, m, k).1)
+        }
+    }
     #[test]
     fn cleanup_dates() {
         for day in ["2000-02-29", "2024-02-29", "2026-12-31"] {

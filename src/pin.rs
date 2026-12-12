@@ -436,6 +436,102 @@ pub struct SavedPin {
     #[serde(default)]
     smooth: Option<bool>,
 }
+/// 读取旧版独立贴图清单。组名和工作场景 ID 仅用于匹配，文件名只由校验后的 GUID 组成。
+pub fn legacy_groups(source: &Path, scenes: &mut [crate::model::Scene]) -> io::Result<Vec<Pin>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Group {
+        workspace: String,
+        name: String,
+        active: bool,
+        pins: Vec<Snapshot>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Snapshot {
+        id: String,
+        x: f64,
+        y: f64,
+        scale: f32,
+    }
+    let dir = source.join("PinGroups");
+    if !dir.join("groups.json").try_exists()? {
+        return Ok(vec![]);
+    }
+    let index = crate::records::legacy_file(&dir, "groups.json")?;
+    if fs::metadata(&index)?.len() > 512 * 1024 {
+        return Err(io::Error::other("旧版贴图清单过大"));
+    }
+    let doc = fs::read_to_string(index)?;
+    let groups: Vec<Group> = serde_json::from_str(doc.trim_start_matches('\u{feff}'))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut pixels = 0u64;
+    let mut bytes = 0u64;
+    let mut pins = vec![];
+    for scene in scenes {
+        let local: Vec<_> =
+            groups.iter().filter(|g| Some(g.workspace.as_str()) == scene.legacy_id.as_deref()).collect();
+        if local.is_empty() {
+            continue;
+        }
+        if local.len() > 8 || local.iter().filter(|g| g.active).count() != 1 {
+            return Err(io::Error::other("旧版活动贴图组无效"));
+        }
+        scene.groups.clear();
+        for (i, g) in local.iter().enumerate() {
+            if !scene.group_name(i, &g.name) {
+                return Err(io::Error::other("旧版贴图组重名或名称无效"));
+            }
+            if g.active {
+                scene.active_group = Some(i)
+            }
+            let mut group_pixels = 0u64;
+            for snap in &g.pins {
+                let id = snap.id.replace('-', "").to_ascii_lowercase();
+                if id.len() != 32
+                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                    || id.bytes().all(|b| b == b'0')
+                    || !seen.insert(id.clone())
+                    || seen.len() > 128
+                    || snap.x.abs() > 1000000.
+                    || snap.y.abs() > 1000000.
+                    || !(snap.scale > 0. && snap.scale <= 65536.)
+                {
+                    return Err(io::Error::other("旧版贴图编号、位置或比例无效"));
+                }
+                let path = crate::records::legacy_file(&dir, &format!("{id}.png"))?;
+                let size = fs::metadata(&path)?.len();
+                bytes += size;
+                if bytes > 256 * 1024 * 1024 || size > 64 * 1024 * 1024 {
+                    return Err(io::Error::other("贴图文件超过迁移上限"));
+                }
+                let image = Canvas::load(&path.to_string_lossy(), 32768)?;
+                let n = image.pixels().len() as u64;
+                pixels += n;
+                group_pixels += n;
+                if n > 24_000_000 || group_pixels > 64_000_000 || pixels > 256 * 1024 * 1024 / 4 {
+                    return Err(io::Error::other("贴图像素超过迁移上限"));
+                }
+                let mut pin = Pin::new(image, None, false, 80, i)?;
+                pin.scene = scene.id;
+                let (x, y) = (snap.x.round() as i32, snap.y.round() as i32);
+                let (work, dpi) = screen(x, y, true);
+                pin.scale = (snap.scale * dpi).clamp(0.001, 4096. / pin.img.w.max(pin.img.h) as f32);
+                let width = (pin.img.w as f32 * pin.scale).min(work.w as f32) as i32;
+                move_to(pin.hwnd, x - width / 2, y - (17. * dpi) as i32);
+                pin.draw(false)?;
+                let b = pos(pin.hwnd);
+                move_to(
+                    pin.hwnd,
+                    (x - b.w / 2).clamp(work.x, (work.x + work.w - b.w).max(work.x)),
+                    (y - (17. * dpi) as i32).clamp(work.y, (work.y + work.h - b.h).max(work.y)),
+                );
+                pins.push(pin);
+            }
+        }
+    }
+    Ok(pins)
+}
 /// 位图与位置分开保存。移动只更新小型索引，成功提交新索引后才清理旧索引里撤下的图片。
 pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin]) -> io::Result<()> {
     use crate::model::wide;
