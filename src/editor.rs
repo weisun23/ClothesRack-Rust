@@ -37,8 +37,14 @@ impl Mark {
         let (x, y) = self.points[0];
         if self.kind == 7 {
             let size = 16 + self.size * 2;
-            let (w, h) =
-                (self.label.chars().count().min(500) as i32 * size, (size + 4) * self.label.lines().count() as i32);
+            let (w, h) = (
+                self.label
+                    .lines()
+                    .map(|l| l.chars().take(500).map(|c| if c.is_ascii() { size * 3 / 5 } else { size }).sum())
+                    .max()
+                    .unwrap_or(size),
+                (size + 4) * self.label.lines().count().min(256) as i32,
+            );
             return match self.turn {
                 90 => rect(x - h, y, h, w),
                 180 => rect(x - w, y - h, w, h),
@@ -124,6 +130,10 @@ impl Mark {
                 }
             }
             8 | 9 => {
+                // 裁剪后部分遮挡笔迹可能落在画布外，只处理交集内的像素。
+                let left = r.x.clamp(0, c.w);
+                let top = r.y.clamp(0, c.h);
+                let r = rect(left, top, (r.x + r.w).clamp(left, c.w) - left, (r.y + r.h).clamp(top, c.h) - top);
                 let w = c.w as usize;
                 let size = self.size * 3 + 3;
                 let p = c.data();
@@ -171,8 +181,29 @@ impl Mark {
         }
     }
 }
+/// 相邻标注共用不可变的底图。撤销只替换引用，避免每画一笔都复制全屏像素。
+struct Step {
+    source: Rc<Canvas>,
+    original: Option<(Rc<Canvas>, Area)>,
+    area: Area,
+    marks: Vec<Mark>,
+    white: bool,
+    selected: Option<usize>,
+    changed: bool,
+    capture_region: Option<[i32; 4]>,
+    show_pointer: bool,
+}
+/// 预览基于当前选区的缩略图。始终从相同底图计算，避免反复拖动导致颜色漂移。
+struct Preview {
+    mode: usize,
+    value: i32,
+    base: Canvas,
+    result: Canvas,
+}
+const EFFECTS: [&str; 9] = ["亮度", "对比度", "饱和度", "黑白", "反相", "高对比", "复古", "暖色", "模糊"];
 pub struct Editor {
-    pub source: Canvas,
+    preview: Option<Preview>,
+    pub source: Rc<Canvas>,
     pub area: Area,
     pub tool: usize,
     pub color: usize,
@@ -182,8 +213,11 @@ pub struct Editor {
     pub guide: bool,
     start: Option<(i32, i32)>,
     marks: Vec<Mark>,
-    undo: Vec<Vec<Mark>>,
-    redo: Vec<Vec<Mark>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    // 边缘为 -1 或 1，零表示保持该轴不动。两轴均为零时整体移动。
+    region_drag: Option<(Area, i32, i32)>,
+    mark_resize: Option<(i32, i32)>,
     selected: Option<usize>,
     moving: Option<(usize, Mark)>,
     pub lens: bool,
@@ -194,18 +228,18 @@ pub struct Editor {
     pub pointer_image: Option<(Area, Canvas)>,
     pub show_pointer: bool,
     pub history_label: String,
+    pub history_path: Option<String>,
     pub file_mode: bool,
+    pub long_mode: bool,
     changed: bool,
     // 位图操作会重建预览。单独保留首次框选的屏幕坐标，防止误认成历史图片。
     capture_region: Option<[i32; 4]>,
-    previous: Vec<Canvas>,
-    forward: Vec<Canvas>,
-    pristine: Option<Canvas>,
+    pristine: Option<Rc<Canvas>>,
     pub comparing: bool,
     pending: Option<Mark>,
     pub pointer: (i32, i32),
     pub flash: String,
-    original: Option<(Canvas, Area)>,
+    original: Option<(Rc<Canvas>, Area)>,
     pub pin_edit: bool,
     pub candidates: Vec<Area>,
 }
@@ -213,7 +247,10 @@ impl Editor {
     pub fn new(source: Canvas, editing: bool) -> Self {
         let area = if editing { source.area() } else { Area::default() };
         Self {
-            source,
+            preview: None,
+            source: Rc::new(source),
+            region_drag: None,
+            mark_resize: None,
             area,
             tool: if editing { 1 } else { 0 },
             color: 0,
@@ -235,11 +272,11 @@ impl Editor {
             pointer_image: None,
             show_pointer: false,
             history_label: String::new(),
+            history_path: None,
             file_mode: false,
+            long_mode: false,
             changed: false,
             capture_region: None,
-            previous: vec![],
-            forward: vec![],
             pristine: None,
             comparing: false,
             pending: None,
@@ -265,7 +302,7 @@ impl Editor {
         image.blit(&original, view);
         let mut ed = Self::new(image, true);
         ed.area = view;
-        ed.original = Some((original, view));
+        ed.original = Some((Rc::new(original), view));
         Ok(ed)
     }
     pub fn bounds(&self) -> Area {
@@ -282,7 +319,13 @@ impl Editor {
         }
         parent
     }
-    /// 返回原始截图的物理像素位置。文件、历史记录和贴图不会改变显示器的选区记忆。
+    /// 长图标注沿用最初的屏幕选区，返回时继续拼接。
+    pub fn set_capture_region(&mut self, region: [i32; 4]) {
+        self.capture_region = Some(region);
+        self.long_mode = true;
+        self.flash = "长截图标注 · Enter 保存并复制，F3 贴图，Esc 返回拼接".into()
+    }
+    /// 文件、历史记录和贴图不会改变显示器的选区记忆。
     pub fn region(&self) -> Option<[i32; 4]> {
         let r = self.area;
         self.capture_region.or_else(|| (!self.editing).then_some([r.x, r.y, r.w, r.h]))
@@ -301,7 +344,11 @@ impl Editor {
             let y = (a.y + dy.min(0) * step).clamp(b.y, a.y + a.h - 1);
             let right = (a.x + a.w + dx.max(0) * step).clamp(x + 1, b.x + b.w);
             let bottom = (a.y + a.h + dy.max(0) * step).clamp(y + 1, b.y + b.h);
-            self.area = rect(x, y, right - x, bottom - y)
+            let changed = rect(x, y, right - x, bottom - y);
+            if self.area != changed {
+                self.remember();
+                self.area = changed
+            }
         } else if let Some(i) = self.selected {
             self.start = Some((0, 0));
             self.moving = Some((i, self.marks[i].clone()));
@@ -315,9 +362,13 @@ impl Editor {
         if self.area.w == 0 || self.area.h == 0 {
             return;
         }
-        let a = &mut self.area;
+        let mut a = self.area;
         a.x = (a.x + dx).clamp(b.x, b.x + b.w - a.w);
         a.y = (a.y + dy).clamp(b.y, b.y + b.h - a.h);
+        if self.area != a {
+            self.remember();
+            self.area = a
+        }
     }
     pub fn drawn(&self) -> bool {
         self.white || !self.marks.is_empty() || self.pending.is_some() || self.changed
@@ -341,30 +392,94 @@ impl Editor {
             self.flash = "显示范围已变化，请重新框选".into()
         }
     }
-    fn remember(&mut self) {
-        if self.undo.len() >= 48 {
-            self.undo.remove(0);
+    fn step(&self) -> Step {
+        Step {
+            source: self.source.clone(),
+            original: self.original.clone(),
+            area: self.area,
+            marks: self.marks.clone(),
+            white: self.white,
+            selected: self.selected,
+            changed: self.changed,
+            capture_region: self.capture_region,
+            show_pointer: self.show_pointer,
         }
-        self.undo.push(self.marks.clone());
+    }
+    fn remember(&mut self) {
+        self.undo.push(self.step());
         self.redo.clear();
-        self.forward.clear()
+        // 每段共用图像只计一次。保留最近一步，大图也能撤销。
+        let mut bytes = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut keep = 0;
+        for state in self.undo.iter().rev().take(48) {
+            for img in std::iter::once(&state.source)
+                .chain(state.original.as_ref().map(|p| &p.0))
+                .chain(state.marks.iter().filter_map(|m| m.image.as_ref()))
+            {
+                if seen.insert(Rc::as_ptr(img)) {
+                    bytes += img.w as usize * img.h as usize * 4
+                }
+            }
+            if keep > 0 && bytes > 96 * 1024 * 1024 {
+                break;
+            }
+            keep += 1;
+        }
+        self.undo.drain(..self.undo.len() - keep);
+    }
+    fn restore(&mut self, v: Step) {
+        self.source = v.source;
+        self.original = v.original;
+        self.editing = self.original.is_some();
+        self.area = v.area;
+        self.marks = v.marks;
+        self.white = v.white;
+        self.selected = v.selected.filter(|&i| i < self.marks.len());
+        self.capture_region = v.capture_region;
+        self.show_pointer = v.show_pointer;
+        self.changed = v.changed;
+        self.start = None;
+        self.moving = None;
+        self.region_drag = None;
+        self.pending = None;
+        self.mark_resize = None;
+        self.guide = true;
+        self.flash.clear()
     }
     pub fn undo(&mut self) {
-        self.selected = None;
-        self.moving = None;
+        if let Some(pending) = self.pending.as_mut().filter(|m| matches!(m.kind, 11 | 13) && m.points.len() > 1) {
+            pending.points.pop();
+            return;
+        }
         if self.pending.take().is_some() {
             self.start = None;
             return;
         }
         if let Some(v) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.marks, v))
+            self.redo.push(self.step());
+            self.restore(v)
         }
     }
     pub fn redo(&mut self) {
-        self.selected = None;
         if let Some(v) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.marks, v))
+            self.undo.push(self.step());
+            self.restore(v)
         }
+    }
+    pub fn whiteboard(&mut self) {
+        self.remember();
+        self.white = !self.white
+    }
+    pub fn select_all(&mut self) {
+        if self.area != self.bounds() {
+            if self.area.w > 0 {
+                self.remember()
+            }
+            self.area = self.bounds()
+        }
+        self.guide = true;
+        self.selected = None;
     }
     pub fn finish_line(&mut self) -> bool {
         if !self.pending.as_ref().is_some_and(|m| matches!(m.kind, 11 | 13)) {
@@ -380,7 +495,9 @@ impl Editor {
     }
     pub fn choose(&mut self, tool: usize) {
         self.finish_line();
-        self.selected = None;
+        if tool != 0 {
+            self.selected = None
+        }
         self.tool = tool;
         self.flash.clear();
         if matches!(tool, 11 | 13) {
@@ -395,8 +512,9 @@ impl Editor {
         }
     }
     pub fn remove_selected(&mut self) -> bool {
-        if let Some(i) = self.selected.take() {
+        if let Some(i) = self.selected {
             self.remember();
+            self.selected = None;
             self.marks.remove(i);
             return true;
         }
@@ -440,6 +558,9 @@ impl Editor {
             self.flash = "所选尺寸超出当前画面".into();
             return;
         }
+        if self.area.w > 0 {
+            self.remember()
+        }
         self.area = rect(self.area.x.clamp(b.x, b.x + b.w - w), self.area.y.clamp(b.y, b.y + b.h - h), w, h);
         self.guide = true;
         self.flash.clear()
@@ -447,7 +568,77 @@ impl Editor {
     pub fn busy(&self) -> bool {
         self.start.is_some()
     }
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selected.and_then(|i| self.marks.get(i)).filter(|m| m.kind == 7).map(|m| m.label.as_str())
+    }
+    /// Ctrl+D 以小偏移复制当前标注，插图仍共享原始像素。
+    pub fn duplicate(&mut self) {
+        let Some(i) = self.selected else { return };
+        let mut copy = self.marks[i].clone();
+        let b = copy.bounds();
+        let a = self.area;
+        let dx = (a.x + a.w - b.x - b.w).clamp(0, 16);
+        let dy = (a.y + a.h - b.y - b.h).clamp(0, 16);
+        self.remember();
+        for p in &mut copy.points {
+            p.0 += dx;
+            p.1 += dy
+        }
+        self.marks.push(copy);
+        self.selected = Some(self.marks.len() - 1);
+        self.tool = 0
+    }
+    pub fn edit_label(&mut self, value: String) {
+        if let Some(i) = self.selected.filter(|&i| self.marks[i].kind == 7) {
+            if !value.trim().is_empty() && self.marks[i].label != value {
+                self.remember();
+                self.marks[i].label = value
+            }
+        }
+    }
+    pub fn width(&mut self, delta: i32) {
+        if let Some(i) = self.selected.filter(|&i| self.marks[i].kind != 14) {
+            let size = (self.marks[i].size + delta).clamp(1, 48);
+            if size != self.marks[i].size {
+                self.remember();
+                self.marks[i].size = size
+            }
+            self.size = size;
+        } else {
+            self.size = (self.size + delta).clamp(1, 48)
+        }
+        self.flash = format!("粗细 {} px", self.size)
+    }
+    /// 命中四角和四边。使用拖动起点计算每帧位置，避免来回移动造成累计舍入误差。
+    fn edge(r: Area, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+        if r.w <= 0 || r.h <= 0 || !r.inset(-6).hit(x, y) {
+            return None;
+        }
+        let side = |p: i32, lo: i32, hi: i32| {
+            if (p - lo).abs() <= 5 && (p - lo).abs() <= (p - hi).abs() {
+                -1
+            } else if (p - hi).abs() <= 5 {
+                1
+            } else {
+                0
+            }
+        };
+        let h = side(x, r.x, r.x + r.w);
+        let v = side(y, r.y, r.y + r.h);
+        (h != 0 || v != 0).then_some((h, v))
+    }
+    fn resized(r: Area, b: Area, (sx, sy): (i32, i32), dx: i32, dy: i32) -> Area {
+        let x = if sx < 0 { (r.x + dx).clamp(b.x, (r.x + r.w - 1).max(b.x)) } else { r.x };
+        let y = if sy < 0 { (r.y + dy).clamp(b.y, (r.y + r.h - 1).max(b.y)) } else { r.y };
+        let right = if sx > 0 { (r.x + r.w + dx).clamp(x + 1, (b.x + b.w).max(x + 1)) } else { r.x + r.w };
+        let bottom = if sy > 0 { (r.y + r.h + dy).clamp(y + 1, (b.y + b.h).max(y + 1)) } else { r.y + r.h };
+        rect(x, y, right - x, bottom - y)
+    }
     pub fn cancel_drag(&mut self) {
+        if let Some((r, _, _)) = self.region_drag.take() {
+            self.area = r
+        }
+        self.mark_resize = None;
         if let Some((i, m)) = self.moving.take() {
             self.marks[i] = m
         }
@@ -456,11 +647,28 @@ impl Editor {
         self.guide = true;
     }
     pub fn begin(&mut self, pos: (i32, i32), label: String) {
+        self.flash.clear();
+        let old_selected = self.selected.take();
+        if self.tool == 0 {
+            if let Some(i) = old_selected.filter(|&i| matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14)) {
+                let b = self.marks[i].bounds();
+                if let Some(side) = Self::edge(b, pos) {
+                    self.selected = Some(i);
+                    self.start = Some(pos);
+                    self.moving = Some((i, self.marks[i].clone()));
+                    self.mark_resize = Some(side);
+                    return;
+                }
+            }
+            if let Some((sx, sy)) = Self::edge(self.area, pos) {
+                self.start = Some(pos);
+                self.region_drag = Some((self.area, sx, sy));
+                return;
+            }
+        }
         if !self.bounds().hit(pos.0, pos.1) {
             return;
         }
-        self.flash.clear();
-        self.selected = None;
         if matches!(self.tool, 0 | 12) && self.area.hit(pos.0, pos.1) {
             if let Some(i) = self.marks.iter().rposition(|m| m.contains(pos.0, pos.1)) {
                 if self.tool == 12 {
@@ -475,6 +683,13 @@ impl Editor {
             }
         }
         if self.tool == 12 {
+            return;
+        }
+        if self.tool == 0 && self.area.hit(pos.0, pos.1) {
+            self.start = Some(pos);
+            // 原图全选时在空白处仍允许直接拉出裁剪区域。单击或取消保留原范围。
+            let side = if self.area == self.bounds() { 2 } else { 0 };
+            self.region_drag = Some((self.area, side, side));
             return;
         }
         if matches!(self.tool, 11 | 13) && self.area.hit(pos.0, pos.1) {
@@ -496,6 +711,9 @@ impl Editor {
         self.start = Some(pos);
         if self.tool == 0 || !self.area.hit(pos.0, pos.1) {
             self.tool = 0;
+            if self.area.w > 0 {
+                self.region_drag = Some((self.area, 2, 2))
+            }
             self.area = Area::default();
             self.guide = false;
             return;
@@ -515,7 +733,26 @@ impl Editor {
     }
     pub fn drag(&mut self, (x, y): (i32, i32)) {
         let Some(a) = self.start else { return };
+        if let Some((old, sx, sy)) = self.region_drag {
+            let b = self.bounds();
+            self.area = match (sx, sy) {
+                (0, 0) => rect(
+                    (old.x + x - a.0).clamp(b.x, b.x + b.w - old.w),
+                    (old.y + y - a.1).clamp(b.y, b.y + b.h - old.h),
+                    old.w,
+                    old.h,
+                ),
+                (2, 2) => Area::between(a, (x.clamp(b.x, b.x + b.w), y.clamp(b.y, b.y + b.h))),
+                pair => Self::resized(old, b, pair, x - a.0, y - a.1),
+            };
+            return;
+        }
         if let Some((i, original)) = &self.moving {
+            if let Some(side) = self.mark_resize {
+                let r = Self::resized(original.bounds(), self.bounds(), side, x - a.0, y - a.1);
+                self.marks[*i].points = vec![(r.x, r.y), (r.x + r.w, r.y + r.h)];
+                return;
+            }
             let b = original.bounds();
             let r = self.bounds();
             let dx = (x - a.0).clamp((r.x - b.x).min(0), (r.x + r.w - b.x - b.w).max(0));
@@ -542,6 +779,18 @@ impl Editor {
             return;
         }
         self.drag(p);
+        if let Some((before, _, _)) = self.region_drag.take() {
+            let after = self.area;
+            self.area = before;
+            if after.w > 0 && after.h > 0 && after != before {
+                self.remember();
+                self.area = after
+            }
+            self.start = None;
+            self.guide = true;
+            return;
+        }
+        self.mark_resize = None;
         if let Some((i, old)) = self.moving.take() {
             if self.marks[i].points != old.points {
                 let new = std::mem::replace(&mut self.marks[i], old);
@@ -579,47 +828,166 @@ impl Editor {
             (r.w, r.h)
         }
     }
-    /// 普通标注用矢量记录，改变图像尺寸或像素时才保留位图快照，并限制总内存。
-    fn replace(&mut self, output: Canvas) -> io::Result<()> {
-        let mut next = Self::existing(output, self.source.w, self.source.h)?;
-        next.previous = std::mem::take(&mut self.previous);
-        next.forward = std::mem::take(&mut self.forward);
-        next.pristine = self.pristine.take();
-        next.pin_edit = self.pin_edit;
-        next.file_mode = self.file_mode;
-        next.capture_region = self.region();
-        next.changed = next.pristine.as_ref().is_none_or(|before| {
-            let after = &next.original.as_ref().unwrap().0;
-            before.area() != after.area() || before.pixels() != after.pixels()
-        });
-        next.history_label = std::mem::take(&mut self.history_label);
-        *self = next;
+    /// 仅裁出待处理的底图，选中的文字、形状和插图保持独立，以便再次编辑。
+    fn background(&self) -> io::Result<Canvas> {
+        if let Some((src, view)) = &self.original {
+            let r = self.area;
+            let (w, h) = self.current_size();
+            let x = ((r.x - view.x) as f64 * src.w as f64 / view.w as f64).round() as i32;
+            let y = ((r.y - view.y) as f64 * src.h as f64 / view.h as f64).round() as i32;
+            return src.crop(rect(x, y, w, h));
+        }
+        let mut base = self.source.crop(self.area)?;
+        if let Some((r, icon)) = self.pointer_image.as_ref().filter(|_| self.show_pointer) {
+            base.blit(icon, r.shifted(-self.area.x, -self.area.y))
+        }
+        Ok(base)
+    }
+    fn effect(target: &mut Canvas, mode: usize, a: i32) {
+        if a == 0 && ((5..=7).contains(&mode) || mode == 13) {
+            return;
+        }
+        if mode == 13 {
+            let m = Mark {
+                points: vec![(0, 0), (target.w, target.h)],
+                ink: 0,
+                label: String::new(),
+                size: a.clamp(1, 20),
+                kind: 9,
+                turn: 0,
+                image: None,
+            };
+            m.draw(target);
+        } else {
+            for p in target.data() {
+                let alpha = *p >> 24;
+                if alpha == 0 {
+                    continue;
+                }
+                let [r, g, b] = [16, 8, 0].map(|k| ((*p >> k) & 255) as f32 * 255. / alpha as f32);
+                let y = r * 0.299 + g * 0.587 + b * 0.114;
+                let apply = |v: f32| match mode {
+                    5 => v + 2.55 * a as f32,
+                    6 => (v - 127.5) * (1. + a as f32 / 100.) + 127.5,
+                    7 => y + (v - y) * (1. + a as f32 / 100.),
+                    8 => y,
+                    9 => 255. - v,
+                    10 => {
+                        if y > 128. {
+                            255.
+                        } else {
+                            0.
+                        }
+                    }
+                    _ => v,
+                };
+                let rgb = match mode {
+                    11 => [
+                        r * 0.393 + g * 0.769 + b * 0.189,
+                        r * 0.349 + g * 0.686 + b * 0.168,
+                        r * 0.272 + g * 0.534 + b * 0.131,
+                    ],
+                    12 => [r + 18., g + 4., b - 14.],
+                    _ => [r, g, b].map(apply),
+                };
+                let [r, g, b] = rgb.map(|v| (v.clamp(0., 255.) * alpha as f32 / 255.).round() as u32);
+                *p = (alpha << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    pub fn previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+    pub fn preview_effect(&mut self, mode: usize) -> io::Result<()> {
+        if self.area.w < 1 || self.area.h < 1 {
+            return Ok(());
+        }
+        if self.preview.is_none() {
+            self.guide = true;
+            let r = self.area;
+            let bounds = rect(0, 0, r.w.min(1000), r.h.min(740)).fit(r.w, r.h);
+            let mut base = Canvas::new(bounds.w, bounds.h)?;
+            if let Some((image, view)) = &self.original {
+                let pos = |v: i32, n: i32, m: i32| (v as f64 * n as f64 / m as f64).round() as i32;
+                base.blit(
+                    image,
+                    rect(
+                        pos(view.x - r.x, base.w, r.w),
+                        pos(view.y - r.y, base.h, r.h),
+                        pos(view.w, base.w, r.w),
+                        pos(view.h, base.h, r.h),
+                    ),
+                );
+            } else {
+                let k = base.w as f32 / r.w as f32;
+                let j = base.h as f32 / r.h as f32;
+                base.blit(
+                    &self.source,
+                    rect(
+                        (-r.x as f32 * k).round() as i32,
+                        (-r.y as f32 * j).round() as i32,
+                        (self.source.w as f32 * k).round() as i32,
+                        (self.source.h as f32 * j).round() as i32,
+                    ),
+                )
+            }
+            let result = base.crop(base.area())?;
+            self.preview = Some(Preview { base, result, mode, value: 0 });
+        }
+        let p = self.preview.as_mut().unwrap();
+        p.mode = mode;
+        self.preview_value(if mode == 13 { 3 } else { 0 });
         Ok(())
     }
-    pub fn bitmap_undo(&mut self, redo: bool) -> io::Result<()> {
-        if redo && !self.redo.is_empty() {
-            self.redo();
-            return Ok(());
+    fn preview_value(&mut self, value: i32) {
+        if let Some(p) = &mut self.preview {
+            p.value = if p.mode == 13 { value.clamp(0, 20) } else { value.clamp(-100, 100) };
+            p.result.data().copy_from_slice(p.base.pixels());
+            Self::effect(&mut p.result, p.mode, p.value)
         }
-        if !redo && (!self.undo.is_empty() || self.pending.is_some()) {
-            self.undo();
-            return Ok(());
-        }
-        let stack = if redo { &mut self.forward } else { &mut self.previous };
-        if let Some(prev) = stack.pop() {
-            let now = self.export()?;
-            if redo {
-                self.previous.push(now)
-            } else {
-                self.forward.push(now)
+    }
+    pub fn slide(&mut self, x: i32, track: Area) {
+        if let Some(p) = &self.preview {
+            let t = (x - track.x).clamp(0, track.w) as f32 / track.w.max(1) as f32;
+            let value = if p.mode == 13 { (t * 20.).round() as i32 } else { (t * 200.).round() as i32 - 100 };
+            if p.value != value {
+                self.preview_value(value)
             }
-            self.replace(prev)?;
+        }
+    }
+    pub fn adjust_preview(&mut self, delta: i32) {
+        if let Some(p) = &self.preview {
+            if p.mode <= 7 || p.mode == 13 {
+                self.preview_value(if delta == 0 { 0 } else { p.value + delta })
+            }
+        }
+    }
+    pub fn finish_preview(&mut self, apply: bool) -> io::Result<()> {
+        let Some(p) = self.preview.take() else { return Ok(()) };
+        self.comparing = false;
+        if apply && (p.value != 0 || (8..=12).contains(&p.mode)) {
+            self.transform(p.mode, p.value, 0)?
         }
         Ok(())
     }
     pub fn transform(&mut self, mode: usize, a: i32, b: i32) -> io::Result<()> {
         self.finish_line();
-        let input = self.export()?;
+        if self.area.w <= 0 || self.area.h <= 0 {
+            self.flash = "请先选择区域".into();
+            return Ok(());
+        }
+        if mode == 14 && !self.editing {
+            self.remember();
+            self.marks.clear();
+            self.white = false;
+            self.selected = None;
+            self.show_pointer = false;
+            return Ok(());
+        }
+        let input = self.background()?;
+        if matches!(mode, 5..=7 | 13) && a == 0 {
+            return Ok(());
+        }
         let out = match mode {
             0..=3 => input.rotate(mode as u8)?,
             4 => {
@@ -633,53 +1001,7 @@ impl Editor {
             }
             5..=13 => {
                 let mut target = input.crop(input.area())?;
-                if mode == 13 {
-                    let m = Mark {
-                        points: vec![(0, 0), (input.w, input.h)],
-                        ink: 0,
-                        label: String::new(),
-                        size: a.clamp(1, 20),
-                        kind: 9,
-                        turn: 0,
-                        image: None,
-                    };
-                    m.draw(&mut target);
-                } else {
-                    for p in target.data() {
-                        let alpha = *p >> 24;
-                        if alpha == 0 {
-                            continue;
-                        }
-                        let [r, g, b] = [16, 8, 0].map(|k| ((*p >> k) & 255) as f32 * 255. / alpha as f32);
-                        let y = r * 0.299 + g * 0.587 + b * 0.114;
-                        let apply = |v: f32| match mode {
-                            5 => v + 2.55 * a as f32,
-                            6 => (v - 127.5) * (1. + a as f32 / 100.) + 127.5,
-                            7 => y + (v - y) * (1. + a as f32 / 100.),
-                            8 => y,
-                            9 => 255. - v,
-                            10 => {
-                                if y > 128. {
-                                    255.
-                                } else {
-                                    0.
-                                }
-                            }
-                            _ => v,
-                        };
-                        let rgb = match mode {
-                            11 => [
-                                r * 0.393 + g * 0.769 + b * 0.189,
-                                r * 0.349 + g * 0.686 + b * 0.168,
-                                r * 0.272 + g * 0.534 + b * 0.131,
-                            ],
-                            12 => [r + 18., g + 4., b - 14.],
-                            _ => [r, g, b].map(apply),
-                        };
-                        let [r, g, b] = rgb.map(|v| (v.clamp(0., 255.) * alpha as f32 / 255.).round() as u32);
-                        *p = (alpha << 24) | (r << 16) | (g << 8) | b;
-                    }
-                }
+                Self::effect(&mut target, mode, a);
                 target
             }
             14 => {
@@ -690,20 +1012,78 @@ impl Editor {
             }
             _ => return Ok(()),
         };
-        if self.pristine.is_none() {
-            self.pristine = Some(if let Some((original, _)) = &self.original {
-                original.crop(original.area())?
-            } else {
-                self.source.crop(self.area)?
-            })
+        let from = self.area;
+        let next = Self::existing(out, self.source.w, self.source.h)?;
+        let to = next.area;
+        let mut marks = self.marks.clone();
+        if mode == 14 {
+            marks.clear()
+        } else {
+            for mark in &mut marks {
+                let old = mark.bounds();
+                let map = |(x, y): (i32, i32)| {
+                    let u = (x - from.x) as f64 / from.w as f64;
+                    let v = (y - from.y) as f64 / from.h as f64;
+                    let (u, v) = match mode {
+                        0 => (1. - v, u),
+                        1 => (v, 1. - u),
+                        2 => (1. - u, v),
+                        3 => (u, 1. - v),
+                        _ => (u, v),
+                    };
+                    (to.x + (u * to.w as f64).round() as i32, to.y + (v * to.h as f64).round() as i32)
+                };
+                for pt in &mut mark.points {
+                    *pt = map(*pt)
+                }
+                if mark.kind == 7 {
+                    match mode {
+                        0 => mark.turn = (mark.turn + 90) % 360,
+                        1 => mark.turn = (mark.turn + 270) % 360,
+                        2 | 3 => {
+                            // 镜像后文字依然正向可读，调整锚点使标注仍位于目标位置。
+                            let new = mark.bounds();
+                            let corner = map((
+                                old.x + if mode == 2 { old.w } else { 0 },
+                                old.y + if mode == 3 { old.h } else { 0 },
+                            ));
+                            mark.points[0].0 += corner.0 - new.x;
+                            mark.points[0].1 += corner.1 - new.y
+                        }
+                        _ => {}
+                    }
+                }
+                if mode <= 3 {
+                    if let Some(picture) = &mark.image {
+                        mark.image = Some(Rc::new(picture.rotate(mode as u8)?))
+                    }
+                }
+                let ratio = if mode < 2 { to.h as f32 / from.w as f32 } else { to.w as f32 / from.w as f32 };
+                let base = if mark.kind == 7 { 8 } else { 0 };
+                mark.size = (((mark.size + base) as f32 * ratio).round() as i32 - base).clamp(1, 256);
+            }
         }
-        self.forward.clear();
-        self.previous.push(input);
-        while self.previous.len() > 1 && self.previous.iter().map(|v| v.w as u64 * v.h as u64).sum::<u64>() > 24_000_000
-        {
-            self.previous.remove(0);
+        if self.pristine.is_none() || !self.editing {
+            self.pristine = Some(if let Some((src, _)) = &self.original { src.clone() } else { Rc::new(input) })
         }
-        self.replace(out)
+        self.remember();
+        self.capture_region = self.region();
+        self.source = next.source;
+        self.original = next.original;
+        self.area = to;
+        self.editing = true;
+        self.show_pointer = false;
+        self.guide = true;
+        self.marks = marks;
+        if mode == 14 {
+            self.white = false;
+            self.selected = None
+        }
+        let before = self.pristine.as_ref().unwrap();
+        let after = &self.original.as_ref().unwrap().0;
+        self.changed = before.area() != after.area() || before.pixels() != after.pixels();
+        self.flash.clear();
+        Ok(())
     }
     pub fn export(&self) -> io::Result<Canvas> {
         if let Some((src, view)) = &self.original {
@@ -751,20 +1131,30 @@ impl Editor {
             mark.draw(c)
         }
     }
-    pub fn draw(&self, c: &mut Canvas, hits: &mut Hits, hot: Act) {
+    pub fn draw(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, dpi: f32) {
         hits.clear();
         c.blit(&self.source, c.area());
-        if self.comparing {
+        if let Some(p) = &self.preview {
+            if !self.comparing {
+                c.fill(self.area, INK);
+                c.blit(&p.result, self.area)
+            }
+        } else if self.comparing {
             if let Some(img) = self.pristine.as_ref().or_else(|| self.original.as_ref().map(|v| &v.0)) {
                 c.clear(INK);
-                c.blit(img, c.area().inset(20).fit(img.w, img.h));
+                let b = self.bounds();
+                c.blit(img, b.fit(img.w, img.h));
             }
             return;
         }
         self.apply(c);
         let (w, h) = (c.w, c.h);
-        if let Some(i) = self.selected {
-            c.outline(self.marks[i].bounds().inset(-3), false, 1., 0xff388ad7)
+        if let Some(i) = self.selected.filter(|_| self.guide && !self.busy() && !self.previewing()) {
+            let m = &self.marks[i];
+            c.outline(m.bounds().inset(-3), false, 1., BLUE);
+            if self.tool == 0 && matches!(m.kind, 1 | 2 | 8 | 9 | 14) {
+                handles(c, m.bounds())
+            }
         }
         let r = self.area;
 
@@ -819,6 +1209,9 @@ impl Editor {
             draw_lens(c, &self.source, self.pointer)
         }
         c.outline(r, false, 2., 0xff419bff);
+        if self.tool == 0 && self.guide && !self.busy() && !self.previewing() {
+            handles(c, r)
+        }
         let badge = rect(r.x.min(w - 163), (r.y - 34).max(3), 160, 28);
         let (rw, rh) = self.current_size();
         c.rounded(badge, 7, INK);
@@ -826,16 +1219,67 @@ impl Editor {
         if !self.guide || self.start.is_some() {
             return;
         }
-        let bw = 960.min(w - 14);
-        let x = (r.x + r.w - bw).clamp(7, (w - 7 - bw).max(7));
-        let y = if r.y + r.h + 106 <= h {
-            r.y + r.h + 6
-        } else if r.y > 103 {
-            r.y - 101
+        // 图片、指针和选区始终使用物理像素，只对工具条应用系统缩放。
+        let k = dpi.min(w as f32 / 842.).min(h as f32 / 210.).max(0.1);
+        c.scale(k);
+        self.toolbar(c, hits, hot, k);
+        c.scale(1.);
+        for (r, _) in hits {
+            *r = rect(
+                (r.x as f32 * k).round() as i32,
+                (r.y as f32 * k).round() as i32,
+                (r.w as f32 * k).round() as i32,
+                (r.h as f32 * k).round() as i32,
+            )
+        }
+    }
+    fn toolbar(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, k: f32) {
+        let unit = |x: i32| (x as f32 / k).round() as i32;
+        let (w, h) = (unit(c.w), unit(c.h));
+        let bw = 1012.min(w - 14);
+        let x = (unit(self.area.x + self.area.w / 2) - bw / 2).clamp(7, (w - 7 - bw).max(7));
+        let bottom = unit(self.area.y + self.area.h);
+        let top = unit(self.area.y);
+        let y = if bottom + 108 <= h {
+            bottom + 8
+        } else if top > 108 {
+            top - 102
         } else {
-            h - 101
+            h - 102
         };
         c.card(rect(x, y, bw, 94));
+        if let Some(p) = &self.preview {
+            let step = (bw - 14) / EFFECTS.len() as i32;
+            for (i, label) in EFFECTS.iter().enumerate() {
+                button(
+                    c,
+                    hits,
+                    Act::Effect(i + 5),
+                    rect(x + 8 + i as i32 * step, y + 8, step - 4, 34),
+                    label,
+                    p.mode == i + 5,
+                    hot,
+                )
+            }
+            if p.mode <= 7 || p.mode == 13 {
+                let track = rect(x + 97, y + 51, (bw - 414).max(60), 34);
+                let t = if p.mode == 13 { p.value as f32 / 20. } else { (p.value + 100) as f32 / 200. };
+                let value = if p.mode == 13 { format!("{}", p.value) } else { format!("{:+}%", p.value) };
+                c.text(&value, rect(x + 8, y + 49, 76, 36), 15, INK, true, true);
+                c.rounded(rect(track.x, y + 65, track.w, 6), 3, HAIR);
+                let marker = track.x + (track.w as f32 * t).round() as i32;
+                c.rounded(rect(track.x, y + 65, (marker - track.x).max(1), 6), 3, BLUE);
+                c.rounded(rect(marker - 9, y + 59, 18, 18), 9, BLUE);
+                c.rounded(rect(marker - 5, y + 63, 10, 10), 5, WHITE);
+                hits.push((track, Act::Slider));
+                button(c, hits, Act::Reset, rect(x + bw - 290, y + 49, 72, 36), "归零", false, hot);
+            } else {
+                c.text("按住空格对比调整前的画面", rect(x + 18, y + 49, bw - 238, 36), 14, MUTED, false, false)
+            }
+            button(c, hits, Act::Close, rect(x + bw - 201, y + 49, 91, 36), "取消", false, hot);
+            button(c, hits, Act::Apply, rect(x + bw - 102, y + 49, 91, 36), "应用", true, hot);
+            return;
+        }
         let step = (bw - 14) / TOOLS.len() as i32;
         for (i, name) in TOOLS.iter().enumerate() {
             button(
@@ -872,7 +1316,12 @@ impl Editor {
         {
             let (act, name) = if self.editing && act == Act::Scroll { (Act::Tool(2), "滤镜") } else { (act, name) };
             let (act, name) = if self.file_mode && act == Act::Copy { (Act::Finish, "完成") } else { (act, name) };
-            let name = if self.pin_edit && act == Act::Copy { "应用" } else { name };
+            let name = match act {
+                Act::Copy if self.pin_edit => "应用",
+                Act::Close if self.long_mode => "返回",
+                Act::Copy if self.long_mode => "完成",
+                _ => name,
+            };
             button(
                 c,
                 hits,
@@ -883,10 +1332,43 @@ impl Editor {
                 hot,
             )
         }
-        if !self.flash.is_empty() || !self.history_label.is_empty() {
-            let a = rect(x, if y >= 40 { y - 36 } else { y + 95 }, bw, 31);
+        let bar_y = if y + 145 < h && y >= bottom || y < 48 { y + 99 } else { y - 45 };
+        if self.selected.is_none() && (!self.flash.is_empty() || !self.history_label.is_empty()) {
+            let a = rect(x, bar_y, bw, 34);
             c.rounded(a, 8, INK);
             c.text(if self.flash.is_empty() { &self.history_label } else { &self.flash }, a, 14, WHITE, false, true)
+        } else if let Some(i) = self.selected {
+            let mark = &self.marks[i];
+            let label = TOOLS.get(mark.kind).copied().unwrap_or("插图");
+            let width = if mark.kind == 7 { 463 } else { 322 };
+            let left = x + (bw - width) / 2;
+            c.card(rect(left, bar_y, width, 40));
+            c.text(&format!("已选 · {label}"), rect(left + 5, bar_y, 98, 40), 13, BLUE, true, true);
+            let mut bx = left + 103;
+            for (a, t) in [
+                (Act::Edit, "改文字"),
+                (Act::RotateText, "转向"),
+                (Act::Tool(11), "复制一份"),
+                (Act::Delete, "删除"),
+                (Act::Tool(12), "取消选择"),
+            ] {
+                if mark.kind != 7 && matches!(a, Act::Edit | Act::RotateText) {
+                    continue;
+                }
+                button(c, hits, a, rect(bx, bar_y + 5, 66, 30), t, false, hot);
+                bx += 71
+            }
+        }
+    }
+}
+fn handles(c: &mut Canvas, r: Area) {
+    for x in [r.x, r.x + r.w / 2, r.x + r.w] {
+        for y in [r.y, r.y + r.h / 2, r.y + r.h] {
+            if x == r.x + r.w / 2 && y == r.y + r.h / 2 {
+                continue;
+            }
+            c.rounded(rect(x - 4, y - 4, 9, 9), 3, WHITE);
+            c.rounded(rect(x - 3, y - 3, 7, 7), 2, BLUE)
         }
     }
 }
@@ -946,10 +1428,10 @@ mod tests {
         e.transform(0, 0, 0).unwrap();
         assert_eq!(e.region(), Some([11, 20, 121, 79]));
         assert_eq!(e.current_size(), (79, 121));
-        e.bitmap_undo(false).unwrap();
+        e.undo();
         assert_eq!(e.current_size(), (121, 79));
         assert!(!e.dirty());
-        e.bitmap_undo(true).unwrap();
+        e.redo();
         assert!(e.dirty());
         assert!(e.transform(4, 6400, 6400).is_err());
         assert_eq!(e.current_size(), (79, 121));
@@ -1002,6 +1484,133 @@ mod tests {
         assert!(e.remove_selected());
         e.undo();
         assert_eq!(e.marks.len(), 3);
+    }
+    #[test]
+    fn toolbar_scale_preserves_export_and_hits() {
+        let _rt = Runtime::start().unwrap();
+        let mut photo = Canvas::new(600, 350).unwrap();
+        photo.clear(0xff245abc);
+        for (w, h, dpi) in [(1920, 1200, 1.5), (1366, 768, 1.25), (800, 600, 2.), (540, 960, 1.5)] {
+            let mut ed = Editor::existing(photo.crop(photo.area()).unwrap(), w, h).unwrap();
+            ed.choose(7);
+            ed.begin((ed.area.x + 18, ed.area.y + 18), "中文".into());
+            let mut target = Canvas::new(w, h).unwrap();
+            for preview in [false, true] {
+                if preview {
+                    ed.preview_effect(6).unwrap()
+                }
+                let mut hits = vec![];
+                ed.draw(&mut target, &mut hits, Act::None, dpi);
+                for (r, a) in &hits {
+                    assert!(
+                        target.area().hit(r.x, r.y) && target.area().hit(r.x + r.w - 1, r.y + r.h - 1),
+                        "{w} × {h} {a:?} {r:?}"
+                    );
+                    assert_eq!(crate::desk::hit(&hits, r.x + r.w / 2, r.y + r.h / 2), *a)
+                }
+                assert_eq!(ed.export().unwrap().area(), photo.area())
+            }
+        }
+    }
+    #[test]
+    fn effects_preview_is_transactional() {
+        let _rt = Runtime::start().unwrap();
+        let mut original = Canvas::new(640, 480).unwrap();
+        original.clear(0xff554433);
+        let mut e = Editor::existing(original, 1280, 760).unwrap();
+        e.preview_effect(5).unwrap();
+        let track = rect(20, 0, 200, 30);
+        e.slide(200, track);
+        let first = e.preview.as_ref().unwrap().result.pixels()[0];
+        e.slide(30, track);
+        e.slide(200, track);
+        assert_eq!(first, e.preview.as_ref().unwrap().result.pixels()[0]);
+        assert!(e.undo.is_empty());
+        e.finish_preview(false).unwrap();
+        assert!(!e.dirty());
+        e.preview_effect(5).unwrap();
+        e.slide(200, track);
+        e.finish_preview(true).unwrap();
+        assert_eq!(e.export().unwrap().pixels()[0], first);
+        assert_eq!(e.undo.len(), 1);
+        e.undo();
+        assert!(!e.dirty())
+    }
+    #[test]
+    fn editable_text_and_insertion() {
+        let _rt = Runtime::start().unwrap();
+        let mut e = Editor::existing(Canvas::new(240, 130).unwrap(), 900, 640).unwrap();
+        let p = (e.area.x + 20, e.area.y + 20);
+        e.choose(7);
+        e.begin(p, "初稿".into());
+        e.edit_label("修订\n正文".into());
+        e.width(1);
+        e.duplicate();
+        assert_eq!(e.marks.len(), 2);
+        assert_eq!(e.selected_text(), Some("修订\n正文"));
+        assert_eq!(e.marks[1].size, 4);
+        e.undo();
+        e.undo();
+        e.undo();
+        assert_eq!(e.selected_text(), Some("初稿"));
+        e.insert(Canvas::new(40, 40).unwrap());
+        let b = e.marks[1].bounds();
+        e.begin((b.x + b.w, b.y + b.h), String::new());
+        e.end((b.x + 75, b.y + 48));
+        assert_eq!(e.marks[1].bounds(), rect(b.x, b.y, 75, 48));
+        e.undo();
+        assert_eq!(e.marks[1].bounds(), b);
+        e.whiteboard();
+        e.undo();
+        assert!(!e.white)
+    }
+    #[test]
+    fn drag_inside_and_resize_without_losing_selection() {
+        let _rt = Runtime::start().unwrap();
+        let mut e = Editor::new(Canvas::new(480, 300).unwrap(), false);
+        e.area = rect(20, 40, 120, 80);
+        e.begin((70, 60), String::new());
+        e.end((95, 90));
+        assert_eq!(e.area, rect(45, 70, 120, 80));
+        e.begin((165, 150), String::new());
+        e.end((220, 180));
+        assert_eq!(e.area, rect(45, 70, 175, 110));
+        e.begin((45, 70), String::new());
+        e.drag((320, 240));
+        e.cancel_drag();
+        assert_eq!(e.area, rect(45, 70, 175, 110));
+        e.begin((75, 100), String::new());
+        e.end((75, 100));
+        assert_eq!(e.area, rect(45, 70, 175, 110));
+    }
+    #[test]
+    fn filter_keeps_annotations_and_history() {
+        let _rt = Runtime::start().unwrap();
+        let mut img = Canvas::new(320, 160).unwrap();
+        img.clear(0xff2255aa);
+        let mut e = Editor::existing(img, 840, 600).unwrap();
+        let (x, y) = (e.area.x + 12, e.area.y + 20);
+        e.choose(1);
+        e.begin((x, y), String::new());
+        e.end((x + 39, y + 29));
+        let annotated = e.export().unwrap();
+        e.transform(8, 0, 0).unwrap();
+        assert_eq!(e.marks.len(), 1, "滤镜不应合并矩形标注");
+        let filtered = e.export().unwrap();
+        e.recolor(2);
+        assert_ne!(e.export().unwrap().pixels(), filtered.pixels());
+        e.undo();
+        assert_eq!(e.export().unwrap().pixels(), filtered.pixels());
+        e.undo();
+        assert_eq!(e.export().unwrap().pixels(), annotated.pixels());
+        e.undo();
+        assert!(!e.dirty());
+        e.redo();
+        e.redo();
+        assert_eq!(e.export().unwrap().pixels(), filtered.pixels());
+        e.transform(0, 0, 0).unwrap();
+        e.undo();
+        assert_eq!(e.marks.len(), 1);
     }
     #[test]
     fn original_pixels() {

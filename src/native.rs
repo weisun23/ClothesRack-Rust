@@ -356,7 +356,7 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
         let mut buf = vec![0u16; 32768];
         let filter = wide(match ext {
             "json" => "配置文件\0*.json\0",
-            "png" => "PNG 图片\0*.png\0",
+            "png" => "PNG 图片（保留透明）\0*.png\0JPEG 图片（白底）\0*.jpg;*.jpeg\0BMP 图片（白底）\0*.bmp\0",
             _ => "所有文件\0*.*\0",
         });
         let suffix = wide(ext);
@@ -365,14 +365,29 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
             lpstrFile: buf.as_mut_ptr(),
             nMaxFile: buf.len() as u32,
             lpstrFilter: filter.as_ptr(),
-            lpstrDefExt: suffix.as_ptr(),
+            lpstrDefExt: if ext == "png" { null() } else { suffix.as_ptr() },
+            nFilterIndex: 1,
             Flags: OFN_EXPLORER
                 | OFN_NOCHANGEDIR
                 | if save { OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST } else { OFN_FILEMUSTEXIST },
             ..zeroed()
         };
         let ret = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
-        (ret != 0).then(|| utf(&buf))
+        if ret == 0 {
+            return None;
+        }
+        let mut path = PathBuf::from(utf(&buf));
+        if ext == "png" && path.extension().is_none() {
+            path.set_extension(match ofn.nFilterIndex {
+                2 => "jpg",
+                3 => "bmp",
+                _ => "png",
+            });
+            if path.exists() && !confirm(&format!("{} 已存在，确认替换？", path.display())) {
+                return None;
+            }
+        }
+        Some(path.to_string_lossy().into_owned())
     }
 }
 fn utf(buf: &[u16]) -> String {

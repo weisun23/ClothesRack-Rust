@@ -1,7 +1,15 @@
 //! 长截图只比较相邻视口。匹配证据不足时保留已经拼好的内容，允许用户回滚后继续。
 use crate::paint::Canvas;
 use std::{collections::HashMap, io};
+// 只保存接缝之后被替换的旧像素和上一帧签名，不为每一步复制完整长图。
+struct Seam {
+    offset: usize,
+    tail: Vec<u32>,
+    rows: Vec<[u64; 4]>,
+}
 pub struct Stitch {
+    seams: Vec<Seam>,
+    pub paused: bool,
     w: usize,
     h: usize,
     rows: Vec<[u64; 4]>,
@@ -22,17 +30,14 @@ fn lines(img: &Canvas) -> Vec<[u64; 4]> {
             std::array::from_fn(|i| {
                 let part = &row[skip + width * i / 4..skip + width * (i + 1) / 4];
                 let Some(&first) = part.first() else { return 0 };
-                let mut hash = 14695981039346656037u64;
-                let mut varied = false;
-                for &p in part.iter().step_by((w / 140).max(1)) {
-                    varied |= p != first;
-                    hash = (hash ^ p as u64).wrapping_mul(1099511628211)
+                if part.iter().all(|p| *p == first) {
+                    return 0;
                 }
-                if varied {
-                    hash | 1
-                } else {
-                    0
-                }
+                // 固定步长抽样可能恰好跳过窄字形、细网格和单像素分隔线，整段哈希后再做遮挡容错。
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::hash::DefaultHasher::new();
+                part.hash(&mut hasher);
+                hasher.finish() | 1
             })
         })
         .collect()
@@ -58,9 +63,11 @@ impl Stitch {
             rows: lines(img),
             pixels: img.pixels().to_vec(),
             frames: 1,
+            seams: Vec::new(),
+            paused: false,
             stopped: false,
             unmatched: false,
-            status: "向下滚动 · F8 完成 · Esc 取消",
+            status: "向下滚动 · F7 暂停 · F8 完成",
         }
     }
     pub fn height(&self) -> usize {
@@ -71,13 +78,36 @@ impl Stitch {
         c.data().copy_from_slice(&self.pixels);
         Ok(c)
     }
+    pub fn can_back(&self) -> bool {
+        !self.seams.is_empty()
+    }
+    pub fn pause(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.paused = !self.paused;
+        self.status =
+            if self.paused { "已暂停 · 可调整页面或保存" } else { "向下滚动 · F7 暂停 · F8 完成" }
+    }
+    pub fn back(&mut self) -> bool {
+        let Some(seam) = self.seams.pop() else { return false };
+        self.pixels.truncate(seam.offset);
+        self.pixels.extend_from_slice(&seam.tail);
+        self.rows = seam.rows;
+        self.frames -= 1;
+        self.unmatched = false;
+        self.paused = true;
+        self.status =
+            if self.stopped { "已退回，可保存当前结果" } else { "已退回 · 调整页面后继续" };
+        true
+    }
     pub fn stop(&mut self, message: &'static str) {
         self.stopped = true;
         self.unmatched = true;
         self.status = message;
     }
     pub fn push(&mut self, img: &Canvas) -> bool {
-        if self.stopped {
+        if self.stopped || self.paused {
             return false;
         }
         self.unmatched = true;
@@ -174,9 +204,17 @@ impl Stitch {
                 return false;
             }
         }
-        self.pixels.truncate((new_h - self.h + cut) * self.w);
+        let offset = (new_h - self.h + cut) * self.w;
+        let old_rows = std::mem::replace(&mut self.rows, next);
+        self.seams.push(Seam { offset, tail: self.pixels[offset..].to_vec(), rows: old_rows });
+        // 最多八步，常规历史上限为八百万像素。极大视口至少保留最近一步。
+        while self.seams.len() > 1
+            && (self.seams.len() > 8 || self.seams.iter().map(|s| s.tail.len()).sum::<usize>() > 8_000_000)
+        {
+            self.seams.remove(0);
+        }
+        self.pixels.truncate(offset);
         self.pixels.extend_from_slice(&img.pixels()[cut * self.w..]);
-        self.rows = next;
         self.frames += 1;
         self.unmatched = false;
         self.status = "已拼接 · 继续滚动或按 F8";
@@ -251,6 +289,46 @@ mod tests {
         {
             assert_eq!(&got[..290], &want[..290])
         }
+    }
+    #[test]
+    fn pause_back_and_resume_preserve_seams() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let frame = |y| view(y, 258, 10000, 25, false);
+        let mut s = Stitch::start(&frame(0));
+        assert!(!s.back());
+        for y in [54, 113, 160] {
+            assert!(s.push(&frame(y)))
+        }
+        s.pause();
+        assert!(!s.push(&frame(210)));
+        assert!(s.back());
+        assert!(s.paused);
+        assert_eq!(s.height(), 371);
+        assert_eq!(s.output().unwrap().pixels(), view(0, 371, 10000, 25, false).pixels());
+        assert!(s.back());
+        assert_eq!(s.frames, 2);
+        assert!(!s.push(&frame(160)));
+        s.pause();
+        assert!(s.push(&frame(141)));
+        assert_eq!(s.pixels, view(0, 399, 10000, 25, false).pixels());
+        s.stop("停止");
+        assert!(s.back());
+        assert!(s.stopped);
+        assert!(!s.push(&frame(113)));
+    }
+    #[test]
+    fn bounded_steps() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let mut s = Stitch::start(&view(0, 160, 10000, 0, false));
+        for n in 1..=16 {
+            assert!(s.push(&view(n * 50, 160, 10000, 0, false)))
+        }
+        assert_eq!(s.seams.len(), 8);
+        for _ in 0..8 {
+            assert!(s.back())
+        }
+        assert!(!s.back());
+        assert_eq!(s.pixels, view(0, 560, 10000, 0, false).pixels())
     }
     #[test]
     fn keeps_pixels_when_stopped() {

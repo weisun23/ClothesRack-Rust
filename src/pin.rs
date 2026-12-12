@@ -9,6 +9,8 @@ use std::{fs, io, path::Path};
 pub struct Pin {
     pub hwnd: HWND,
     pub img: Canvas,
+    // 第一次更改像素时才保留原图。中键仅调整视图，数字 0 可恢复本次会话的原始画面。
+    original: Option<Canvas>,
     pub label: Option<String>,
     pub scale: f32,
     pub alpha: u8,
@@ -48,6 +50,7 @@ impl Pin {
         let mut pin = Self {
             hwnd,
             img,
+            original: None,
             label,
             scale,
             alpha: 255,
@@ -77,6 +80,69 @@ impl Pin {
         }
         Ok(pin)
     }
+    pub fn retained_pixels(&self) -> usize {
+        self.original.as_ref().unwrap_or(&self.img).pixels().len()
+    }
+    pub fn memory_pixels(&self) -> usize {
+        self.img.pixels().len() + self.original.as_ref().map_or(0, |v| v.pixels().len())
+    }
+    /// 初始化时不额外复制像素。变换过程中仅替换当前帧，保留来源引用和最早的位图。
+    pub fn apply_image(&mut self, image: Canvas, replace: bool) -> io::Result<()> {
+        let previous = std::mem::replace(&mut self.img, image);
+        if replace {
+            self.item = None;
+            self.original = None
+        } else if self.original.is_none() {
+            self.original = Some(previous)
+        }
+        unsafe {
+            KillTimer(self.hwnd, 19);
+        }
+        self.gif = None;
+        self.snapshot = None;
+        self.sample = None;
+        self.pan = (0, 0);
+        if replace {
+            self.fit()
+        } else {
+            self.draw(false)
+        }
+    }
+    pub fn restore_original(&mut self) -> io::Result<()> {
+        if let Some(image) = self.original.take() {
+            self.img = image;
+            self.snapshot = None;
+            self.sample = None;
+            if let Some(crate::model::Item::Image(file)) = &self.item {
+                self.gif = Gif::read(file);
+                if let Some(g) = &self.gif {
+                    unsafe {
+                        SetTimer(self.hwnd, 19, g.delay(), None);
+                    }
+                }
+            }
+        }
+        self.mini = false;
+        self.alpha = 255;
+        self.smooth = true;
+        self.pan = (0, 0);
+        let a = pos(self.hwnd);
+        let (work, _) = screen(a.x + a.w / 2, a.y + a.h / 2, true);
+        let frac = if self.reader { self.percent as f32 / 100. } else { 0.66 };
+        self.scale =
+            (work.w as f32 * frac / self.img.w as f32).min((work.h - 60) as f32 * frac / self.img.h as f32).min(1.);
+        self.draw(false)
+    }
+    pub fn zoom(&mut self, up: bool, opacity: bool) -> io::Result<()> {
+        if opacity {
+            self.alpha = if up { self.alpha.saturating_add(16) } else { self.alpha.saturating_sub(16).max(40) }
+        } else {
+            let max = 4096. / self.img.w.max(self.img.h) as f32;
+            self.scale = (self.scale * if up { 1.1 } else { 1. / 1.1 }).clamp(0.001, max.max(0.001));
+            self.mini = false
+        }
+        self.draw(false)
+    }
     /// 恢复到当前显示器可用区域，清除上次平移，保留读图模式。
     pub fn fit(&mut self) -> io::Result<()> {
         let a = pos(self.hwnd);
@@ -90,6 +156,10 @@ impl Pin {
         self.draw(false)
     }
     pub fn draw(&mut self, center: bool) -> io::Result<()> {
+        self.render(center, None)
+    }
+    /// 同一绘制入口可将验证画面写入独立测试目录，不需读取桌面。
+    pub fn render(&mut self, center: bool, preview: Option<&Path>) -> io::Result<()> {
         let old = pos(self.hwnd);
         let (work, dpi) = if center { monitor(true) } else { screen(old.x + old.w / 2, old.y + old.h / 2, true) };
         let z = if self.mini { 160. / self.img.w.max(self.img.h) as f32 } else { self.scale };
@@ -138,15 +208,27 @@ impl Pin {
                 false,
             );
             b(Act::Close, rect(width - 46, y, 36, 31), "×", false);
-            if width >= 430 {
+            if width >= 510 {
+                b(Act::Tool(5), rect(width - 232, y, 34, 31), "−", false);
+                b(Act::Tool(6), rect(width - 126, y, 34, 31), "＋", false);
+                b(Act::Reset, rect(width - 88, y, 39, 31), "复原", false);
                 c.text(
                     &format!("{}%", (self.scale * 100.).round()),
-                    rect(261, y, width - 312, 31),
-                    13,
+                    rect(width - 194, y, 65, 31),
+                    12,
                     MUTED,
                     false,
                     true,
                 );
+            } else if width >= 410 {
+                c.text(
+                    &format!("{}%", (self.scale * 100.).round()),
+                    rect(258, y, width - 308, 31),
+                    13,
+                    MUTED,
+                    false,
+                    true,
+                )
             }
         }
         let (x, y) = if center {
@@ -164,6 +246,9 @@ impl Pin {
                 (r.w as f32 * dpi) as i32,
                 (r.h as f32 * dpi) as i32,
             )
+        }
+        if let Some(path) = preview {
+            c.save(path)?
         }
         c.present(self.hwnd, x, y, self.alpha)
     }
@@ -351,15 +436,7 @@ impl Pin {
                         self.fixed()
                     }
                     let up = (m.wParam >> 16) as i16 > 0;
-                    if ctrl {
-                        self.alpha =
-                            if up { self.alpha.saturating_add(16) } else { self.alpha.saturating_sub(16).max(40) }
-                    } else {
-                        let max = 4096. / self.img.w.max(self.img.h) as f32;
-                        self.scale = (self.scale * if up { 1.1 } else { 1. / 1.1 }).clamp(0.001, max.max(0.001));
-                        self.mini = false
-                    }
-                    if let Err(e) = self.draw(false) {
+                    if let Err(e) = self.zoom(up, ctrl) {
                         error(&e.to_string())
                     }
                 }
@@ -386,12 +463,10 @@ impl Pin {
                         32 => Act::Edit,
                         80 => Act::Opacity,
                         49..=52 => Act::Number(m.wParam - 49),
-                        48 => {
-                            self.scale = 1.;
-                            self.mini = false;
-                            let _ = self.draw(false);
-                            Act::None
-                        }
+                        97..=100 => Act::Number(m.wParam - 97),
+                        48 | 96 => Act::Reset,
+                        107 | 187 => Act::Tool(if ctrl { 8 } else { 6 }),
+                        109 | 189 => Act::Tool(if ctrl { 7 } else { 5 }),
                         37..=40 => {
                             let a = pos(self.hwnd);
                             move_to(

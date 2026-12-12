@@ -305,6 +305,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     verify_interactions(&mut app, &root, &mut report)?;
     verify_migration(&mut app, &root, &mut report)?;
     verify_background(&mut app, &root, &mut report)?;
+    verify_long_editor(&mut app, &root, &mut report)?;
     verify_history(&mut app, &root, &mut report)?;
     writeln!(report, "验收结束工作集与私有提交量 KiB {:?}", memory())?;
     drop(app);
@@ -523,13 +524,39 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     ed.finish_line();
     ed.choose(7);
     ed.begin((r.x + 480, r.y + 96), "核对数据".into());
-    ed.deselect();
+    ed.choose(0);
+    app.paint()?;
+    assert_ok(
+        [Act::Edit, Act::Tool(11), Act::RotateText, Act::Delete]
+            .iter()
+            .all(|a| app.ui.hits.iter().any(|(_, hit)| hit == a)),
+        "选中文字没有显示编辑入口",
+    )?;
+    app.frame.as_ref().unwrap().save(&root.join("编辑文字.png"))?;
+    app.ed.as_mut().unwrap().deselect();
     app.paint()?;
     app.frame.as_ref().unwrap().save(&root.join("图片编辑.png"))?;
+    let before = app.ed.as_ref().unwrap().export()?;
+    app.edit_action(Act::Tool(1))?;
+    let track = app.ui.hits.iter().find(|(_, act)| *act == Act::Slider).unwrap().0;
+    for (msg, part) in [(WM_LBUTTONDOWN, 50), (WM_MOUSEMOVE, 23), (WM_LBUTTONUP, 38)] {
+        let m = MSG { hwnd: app.h, message: msg, ..unsafe { zeroed() } };
+        app.mouse(&m, track.x + track.w * part / 100, track.y + 10)?
+    }
+    app.frame.as_ref().unwrap().save(&root.join("调色预览.png"))?;
+    assert_ok(app.ed.as_ref().unwrap().export()?.pixels() == before.pixels(), "预览改写了原图")?;
+    app.key(27)?;
+    assert_ok(
+        app.ed.as_ref().is_some_and(|e| !e.previewing())
+            && app.ed.as_ref().unwrap().export()?.pixels() == before.pixels(),
+        "取消调色丢失原图",
+    )?;
+    app.edit_action(Act::Tool(2))?;
+    app.edit_action(Act::Effect(9))?;
+    app.edit_action(Act::Apply)?;
     let ed = app.ed.as_mut().unwrap();
-    let before = ed.export()?;
-    ed.transform(9, 0, 0)?;
     let after = ed.export()?;
+    writeln!(report, "通过 调色滑块拖动、取消预览、滤镜应用后保持标注、撤销重做")?;
     assert_ok(before.pixels() != after.pixels(), "反相滤镜未生效")?;
     app.edit_action(Act::UndoMark)?;
     assert_ok(app.ed.as_ref().unwrap().export()?.pixels() == before.pixels(), "撤销滤镜错误")?;
@@ -570,7 +597,43 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     assert_ok(pos(p.hwnd) == window && p.image_area().x > view.x, "放大后拖动未平移图片")?;
     app.pin_action(0, Act::Tool(2))?;
     assert_ok(app.pins[0].scale <= 1., "未回到适应大小")?;
-    app.pin_action(0, Act::Destroy)?;
+    app.pin_action(0, Act::Tool(6))?;
+    app.pin_action(0, Act::Tool(6))?;
+    app.pins[0].render(false, Some(&root.join("贴图工具.png")))?;
+    let original_pin = app.pins[0].img.pixels().to_vec();
+    app.pin_action(0, Act::Tool(7))?;
+    app.pin_action(0, Act::Number(0))?;
+    assert_ok(
+        app.pins[0].alpha < 255 && app.pins[0].item.as_ref() == Some(&source) && app.pins[0].img.w == 400,
+        "旋转或透明度操作丢失来源",
+    )?;
+    app.pin_action(0, Act::Edit)?;
+    let ed = app.ed.as_mut().unwrap();
+    let p = (ed.area.x + 17, ed.area.y + 17);
+    ed.choose(1);
+    ed.begin(p, String::new());
+    ed.end((p.0 + 90, p.1 + 80));
+    app.edit_action(Act::Copy)?;
+    assert_ok(app.pins[0].item.as_ref() == Some(&source) && app.pins[0].img.w == 400, "应用标注重复旋转或丢失挂点")?;
+    let m = MSG { hwnd: app.pins[0].hwnd, message: WM_KEYDOWN, wParam: 48, ..unsafe { zeroed() } };
+    app.event(&m)?;
+    let pin = &app.pins[0];
+    assert_ok(
+        pin.img.pixels() == original_pin && pin.memory_pixels() == original_pin.len() && pin.alpha == 255 && pin.smooth,
+        "数字 0 未恢复初始画面",
+    )?;
+    let count = app.s.images.len();
+    app.pin_action(0, Act::Number(2))?;
+    app.pin_action(0, Act::Hang)?;
+    assert_ok(
+        app.s.images.len() == count
+            && app.s.rack().locate(&source) == location
+            && app.pins.is_empty()
+            && fs::read(&plain)? == original,
+        "挂回时生成多余图片或改写原件",
+    )?;
+    app.close();
+    writeln!(report, "通过 贴图缩放、透明度、旋转后标注、数字 0 像素恢复、挂回不新增图片和来源保护")?;
     writeln!(report, "通过 固定阅读、放大后平移、操作栏留在工作区和适应大小")?;
 
     // 模拟系统回收结果，走真实结算和取消逻辑，绝不调用用户回收站。
@@ -994,5 +1057,80 @@ fn verify_history(app: &mut App, root: &Path, report: &mut fs::File) -> io::Resu
     app.s = prior;
     app.save()?;
     writeln!(report,"通过 10000 条合成路径，读取 {read} µs，首屏 12 张含解码 {first} µs，末页 4 张 {last} µs，双关键词筛选 {search} µs，缓存共 16 张")?;
+    Ok(())
+}
+/// 只向长图工作区提供合成帧，不启动热键与屏幕采集。
+fn verify_long_editor(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let (screen, k) = monitor(false);
+    let mut source = Canvas::new(512, 1320)?;
+    for (i, p) in source.data().iter_mut().enumerate() {
+        let (x, y) = (i % 512, i / 512);
+        *p = if x < 16 || (x < 280 && y % 57 < 17) {
+            0xff11736c
+        } else if x < 470 && y % 57 >= 27 && y % 57 <= 33 {
+            0xffdce8f5
+        } else {
+            WHITE
+        };
+        if x % 100 == 30 {
+            *p = 0xff000000 | ((y as u32 * 30011) & 0xffffff)
+        }
+    }
+    let frame = |y| source.crop(rect(0, y, 512, 520));
+    let mut stitch = Stitch::start(&frame(0)?);
+    for offset in [180, 360, 540, 720, 800] {
+        assert_ok(stitch.push(&frame(offset)?), "合成页面拼接失败")?
+    }
+    let r = rect(screen.x + 40, screen.y + 60, 512, 520);
+    let (bar, _, scale) = scroll_bar(screen, r, k);
+    app.area = bar;
+    app.dpi = scale;
+    app.ui.page = Page::Long;
+    app.captured = true;
+    app.long_hidden = true;
+    app.long = Some((stitch, r, null_mut()));
+    app.key(118)?;
+    assert_ok(app.long.as_ref().unwrap().0.paused && unsafe { IsWindowVisible(app.h) } != 0, "F7 暂停未显示控制条")?;
+    app.frame.as_ref().unwrap().save(&root.join("长图暂停.png"))?;
+    app.scroll_action(Act::UndoMark)?;
+    let (s, _, _) = app.long.as_ref().unwrap();
+    assert_ok(
+        s.paused
+            && s.height() == 1240
+            && s.frames == 5
+            && s.output()?.pixels() == source.crop(rect(0, 0, 512, 1240))?.pixels(),
+        "退回一段未逐像素恢复",
+    )?;
+    app.frame.as_ref().unwrap().save(&root.join("长图回退.png"))?;
+    app.scroll_action(Act::Edit)?;
+    assert_ok(
+        app.long.is_some()
+            && app
+                .ed
+                .as_ref()
+                .is_some_and(|e| e.region() == Some([40, 60, 512, 520]) && e.current_size() == (512, 1240)),
+        "长图进入编辑后丢失尺寸或来源",
+    )?;
+    app.key(27)?;
+    assert_ok(
+        app.ui.page == Page::Long
+            && app.ed.is_none()
+            && app.long.as_ref().is_some_and(|(s, _, _)| s.paused && s.height() == 1240),
+        "从长图标注返回时丢失拼接进度",
+    )?;
+    app.scroll_action(Act::Edit)?;
+    let ed = app.ed.as_mut().unwrap();
+    let a = ed.area;
+    ed.choose(1);
+    ed.begin((a.x + 16, a.y + 18), String::new());
+    ed.end((a.x + 150, a.y + 68));
+    let out = ed.export()?;
+    assert_ok(
+        out.area() == rect(0, 0, 512, 1240) && out.pixels() != source.crop(out.area())?.pixels(),
+        "长图标注或导出错误",
+    )?;
+    app.long = None;
+    app.close();
+    writeln!(report, "通过 合成六帧长图、F7 暂停、退一段像素回读、转入标注、返回继续拼接与原尺寸导出")?;
     Ok(())
 }

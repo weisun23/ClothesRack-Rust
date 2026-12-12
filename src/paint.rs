@@ -4,7 +4,7 @@ use std::result::Result::Ok;
 use std::{
     collections::HashMap,
     ffi::c_void,
-    io,
+    fs, io,
     mem::{size_of, zeroed},
     path::Path,
     ptr::{null, null_mut},
@@ -23,6 +23,40 @@ pub const WHITE: u32 = 0xffffffff;
 mod gif_test {
     use super::*;
 
+    #[test]
+    fn encoded_copies_and_source_protection() {
+        let _rt = Runtime::start().unwrap();
+        let dir = std::env::temp_dir().join(format!("Rack-export-{}-{}", std::process::id(), crate::model::now()));
+        fs::create_dir(&dir).unwrap();
+        let mut img = Canvas::new(48, 32).unwrap();
+        img.clear(0);
+        img.fill(rect(18, 12, 12, 8), 0xff336699);
+        let original = dir.join("原件.png");
+        img.save(&original).unwrap();
+        let bytes = fs::read(&original).unwrap();
+        for (ext, magic) in
+            [("png", &b"\x89PNG"[..]), ("jpg", &b"\xff\xd8"[..]), ("jpeg", &b"\xff\xd8"[..]), ("bmp", &b"BM"[..])]
+        {
+            let path = dir.join(format!("副本.{ext}"));
+            fs::write(&path, b"fixture").unwrap();
+            img.save_copy(&path, original.to_str()).unwrap();
+            assert!(fs::read(&path).unwrap().starts_with(magic));
+            let decoded = Canvas::load(&path.to_string_lossy(), 32768).unwrap();
+            assert_eq!(decoded.area(), img.area());
+            if ext == "png" {
+                assert_eq!(decoded.pixels(), img.pixels())
+            } else {
+                assert_eq!(decoded.pixels()[0], WHITE)
+            }
+        }
+        assert!(img.save_copy(&original, original.to_str()).is_err());
+        assert!(img.save_copy(&dir.join("错误.gif"), None).is_err());
+        let occupied = dir.join("占用.png");
+        fs::create_dir(&occupied).unwrap();
+        assert!(img.save_copy(&occupied, None).is_err());
+        assert!(!fs::read_dir(&dir).unwrap().flatten().any(|f| f.path().extension().is_some_and(|ext| ext == "tmp")));
+        assert_eq!(fs::read(original).unwrap(), bytes)
+    }
     #[test]
     fn two_frames() {
         let _g = Runtime::start().unwrap();
@@ -121,6 +155,8 @@ pub const PALE: u32 = 0xffe6f1fe;
 pub const HAIR: u32 = 0xffdce5ef;
 pub const RED: u32 = 0xffbd4036;
 const PARGB: i32 = 0xe200b;
+const JPEG: GUID = GUID::from_u128(0x557cf401_1a04_11d3_9a73_0000f81ef32e);
+const BMP: GUID = GUID::from_u128(0x557cf400_1a04_11d3_9a73_0000f81ef32e);
 const PNG: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
 
 pub struct Runtime(usize);
@@ -325,6 +361,65 @@ impl Canvas {
             Ok(())
         }
     }
+    /// 用户另存与内部 PNG 快照分开处理，先在目标目录完成编码，再原子替换，失败时保留原文件。
+    pub fn save_copy(&self, path: &Path, source: Option<&str>) -> io::Result<()> {
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let encoder = match ext.as_str() {
+            "png" => &PNG,
+            "jpg" | "jpeg" => &JPEG,
+            "bmp" => &BMP,
+            _ => return Err(io::Error::other("请选择 PNG、JPEG 或 BMP 图片格式")),
+        };
+        if let Some(file) = source {
+            let same = Path::new(file)
+                .canonicalize()
+                .ok()
+                .zip(path.canonicalize().ok())
+                .is_some_and(|(a, b)| a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()));
+            if same || file.eq_ignore_ascii_case(&path.to_string_lossy()) {
+                return Err(io::Error::other("另存不能覆盖来源图片，请换一个文件名"));
+            }
+        }
+        let dir = path.parent().ok_or_else(|| io::Error::other("目标目录无效"))?;
+        let temp = dir.join(format!(".clothesrack-{}-{}.tmp", std::process::id(), crate::model::now()));
+        fs::File::create_new(&temp)?;
+        let result = (|| {
+            let mut flat;
+            // JPEG 和普通 BMP 没有可靠的透明通道，按白色背景合成，避免透明像素变黑。
+            let output = if ext == "png" {
+                self
+            } else {
+                flat = Self::new(self.w, self.h)?;
+                flat.clear(WHITE);
+                flat.overlay(self, 0, 0);
+                &flat
+            };
+            let mut quality = 94u32;
+            let params = EncoderParameters {
+                Count: 1,
+                Parameter: [EncoderParameter {
+                    Guid: EncoderQuality,
+                    NumberOfValues: 1,
+                    Type: EncoderParameterValueTypeLong as u32,
+                    Value: (&mut quality as *mut u32).cast(),
+                }],
+            };
+            let options = if matches!(ext.as_str(), "jpeg" | "jpg") { &params as *const _ } else { null() };
+            unsafe {
+                GdipFlush(output.g, FlushIntentionSync);
+                if GdipSaveImageToFile(output.image.cast(), wide(&temp.to_string_lossy()).as_ptr(), encoder, options)
+                    != 0
+                {
+                    return Err(io::Error::other("图片编码失败，已保留原文件"));
+                }
+            }
+            fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
     fn decoded(bitmap: *mut GpBitmap, limit: i32) -> io::Result<Self> {
         unsafe {
             let (mut w, mut h) = (0, 0);
@@ -487,7 +582,7 @@ impl Canvas {
         }
     }
     /// 截图开始时保留指针实际形状及热点，只备份光标所覆盖的有限像素。
-    pub fn pointer(&mut self, area: Area) -> Option<(Area, Canvas)> {
+    pub fn pointer(&self, area: Area) -> Option<(Area, Canvas)> {
         unsafe {
             let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..zeroed() };
             if GetCursorInfo(&mut ci) == 0 || ci.flags != CURSOR_SHOWING {
