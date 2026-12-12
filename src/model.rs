@@ -166,6 +166,16 @@ pub struct State {
     pub scenes: Vec<Scene>,
     pub scene: usize,
     pub theme: usize,
+    // 外观仅影响界面绘制，旧配置沿用浅色。工具编号按原版按钮顺序保存。
+    pub appearance: usize,
+    pub toolbar: Vec<usize>,
+    pub crosshair: bool,
+    pub lens: bool,
+    pub shot_preview: bool,
+    pub pin_auto_hide: bool,
+    pub scroll_speed: usize,
+    pub favorites: HashSet<Item>,
+    pub retention_days: u32,
     pub images: Vec<String>,
     pub texts: Vec<Note>,
     pub owned: HashSet<String>,
@@ -219,6 +229,15 @@ impl Default for State {
             scenes: vec![Scene::new("默认场景".into())],
             scene: 0,
             theme: 0,
+            appearance: 0,
+            toolbar: (0..13).collect(),
+            crosshair: true,
+            lens: true,
+            shot_preview: true,
+            pin_auto_hide: true,
+            scroll_speed: 1,
+            favorites: HashSet::new(),
+            retention_days: 0,
             images: vec![],
             texts: vec![],
             owned: HashSet::new(),
@@ -330,6 +349,7 @@ impl State {
     /// 一次遍历清除选中记录和各场景引用。文件和网址只从当前场景取下，保留其他场景的挂载。
     pub fn forget(&mut self, items: &[Item]) {
         let selected: HashSet<_> = items.iter().collect();
+        self.favorites.retain(|item| !selected.contains(item));
         let mut images = HashSet::new();
         let mut notes = HashSet::new();
         for item in items {
@@ -359,6 +379,29 @@ impl State {
             }
             scene.locked.retain(keep);
         }
+    }
+    /// 自动清理仅整理过期的本机截图记录和文字。外部原件、收藏、挂件一律保留。
+    pub fn expired(&self, at: u64) -> Vec<Item> {
+        if self.retention_days == 0 {
+            return vec![];
+        }
+        let cutoff = at.saturating_sub(u64::from(self.retention_days) * 86400000);
+        let protected: HashSet<_> = self
+            .scenes
+            .iter()
+            .flat_map(|s| s.rods.iter().flat_map(|r| &r.items).chain(&s.locked))
+            .chain(&self.favorites)
+            .collect();
+        self.texts
+            .iter()
+            .filter(|n| n.created > 0 && n.created < cutoff)
+            .map(|n| Item::Note(n.id.clone()))
+            .chain(self.images.iter().filter(|p| self.owned.contains(*p)).filter_map(|p| {
+                let created = Path::new(p).file_stem()?.to_str()?.strip_prefix("截图_")?.parse::<u64>().ok()?;
+                (created > 0 && created < cutoff).then(|| Item::Image(p.clone()))
+            }))
+            .filter(|it| !protected.contains(it))
+            .collect()
     }
     pub fn shared_note(&self, it: &Item) -> bool {
         matches!(it, Item::Note(_))
@@ -412,6 +455,9 @@ impl State {
             self.owned.remove(p);
             self.screenshots.remove(p);
         }
+        if changed && self.favorites.remove(old) {
+            self.favorites.insert(new);
+        }
         changed
     }
     pub fn validate(&mut self) -> io::Result<()> {
@@ -421,6 +467,18 @@ impl State {
             || self.theme >= MATERIALS.len()
         {
             return Err(io::Error::other("版本、场景或材质编号无效"));
+        }
+        self.appearance = self.appearance.min(2);
+        self.scroll_speed = self.scroll_speed.min(2);
+        let mut seen = HashSet::new();
+        self.toolbar.retain(|&id| id < 13 && seen.insert(id));
+        for id in [0, 7] {
+            if !seen.contains(&id) {
+                self.toolbar.push(id);
+            }
+        }
+        if !matches!(self.retention_days, 0 | 7 | 30 | 90 | 180) {
+            self.retention_days = 0;
         }
         self.basket_filter = self.basket_filter.min(2);
         self.basket_days = self.basket_days.min(3);
@@ -496,6 +554,8 @@ impl State {
             serde_json::from_value(json)?
         };
         if import {
+            // 通过备份导入时不继承自动清理，需在本机重新选择。
+            state.retention_days = 0;
             state.screenshots.extend(state.owned.drain());
             let base = now();
             for (i, scene) in state.scenes.iter_mut().enumerate() {
@@ -784,6 +844,39 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expiration_is_opt_in_and_protects_mounts_and_stars() {
+        let mut state = State::default();
+        let at = 100 * 86400000u64;
+        let mut list = Vec::new();
+        for name in ["过期", "收藏", "另一个场景", "保留"] {
+            let id = state.add_text(name.into()).unwrap();
+            state.texts[0].created = if name == "保留" { at } else { 1 };
+            list.push(Item::Note(id))
+        }
+        state.favorites.insert(list[1].clone());
+        state.scenes.push(Scene::new("其他".into()));
+        state.scenes[1].place(list[2].clone(), 0, 0);
+        state.collect(r"D:\Captures\截图_1200.png".into(), true, false);
+        state.collect(r"D:\外部\截图_1300.png".into(), false, false);
+        assert!(state.expired(at).is_empty());
+        state.retention_days = 7;
+        let expired = state.expired(at);
+        assert_eq!(expired, vec![list[0].clone(), Item::Image(r"D:\Captures\截图_1200.png".into())]);
+        state.forget(&expired);
+        assert_eq!(state.images, [r"D:\外部\截图_1300.png"]);
+        assert_eq!(state.texts.len(), 3);
+        assert_eq!(state.scenes[1].locate(&list[2]), Some((0, 0)));
+    }
+    #[test]
+    fn preferences_compatibility_and_toolbar_bounds() {
+        let mut state: State =
+            serde_json::from_str(r#"{"toolbar":[99,2,2,1],"retention_days":1,"appearance":100}"#).unwrap();
+        state.validate().unwrap();
+        assert_eq!(state.toolbar, [2, 1, 0, 7]);
+        assert_eq!((state.retention_days, state.appearance), (0, 2));
+        assert!(state.lens && state.crosshair && state.pin_auto_hide);
+    }
     #[test]
     fn batch_forget_preserves_other_scenes_and_unselected_records() {
         let mut s = State::default();

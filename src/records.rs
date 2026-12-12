@@ -97,6 +97,53 @@ pub fn usage(root: &Path) -> io::Result<u64> {
     }
     Ok(total)
 }
+/// 批量识别共用一个隐藏的系统进程，文件路径仅经标准输入传入，不拼接命令行。
+pub fn recognize(paths: Vec<String>, tx: std::sync::mpsc::SyncSender<(String, Option<String>)>) -> io::Result<()> {
+    use std::{
+        io::{BufRead, BufReader},
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("找不到 Windows 目录"))?;
+    let mut child = Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../tools/ocr.ps1")])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = (|| -> io::Result<()> {
+        let mut input = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        for path in paths {
+            if path.contains(['\n', '\r', '\0']) || !Path::new(&path).is_absolute() {
+                continue;
+            }
+            writeln!(input, "{path}")?;
+            input.flush()?;
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(io::Error::other("请检查系统 OCR 语言包"));
+            }
+            let text = line
+                .strip_prefix("OK ")
+                .map(|v| v.chars().filter(|c| !c.is_whitespace()).take(12000).collect::<String>());
+            if tx.send((path, text)).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() {
+        return Err(io::Error::other("系统文字识别未完成"));
+    }
+    Ok(())
+}
 pub fn log(root: &Path, event: &str) {
     let p = root.join("runtime.log");
     if fs::metadata(&p).is_ok_and(|m| m.len() > 1024 * 1024) {

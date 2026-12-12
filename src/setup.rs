@@ -525,6 +525,35 @@ fn run(mode: &str) -> io::Result<()> {
     let silent = mode == "--silent";
     if silent {
         let args: Vec<_> = std::env::args_os().collect();
+        if let Some(index) = args.iter().position(|x| x == "--wait-for-exit") {
+            // 退出更新只等待同一路径的父应用，避免旧 EXE 仍被占用时替换文件。
+            let pid = args
+                .get(index + 1)
+                .and_then(|v| v.to_str())
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| fail("缺少退出进程号"))?;
+            if !ours(&dir) || args.iter().any(|x| x == "--dir") {
+                return Err(fail("退出更新仅适用于当前已安装版本"));
+            }
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+                if !handle.is_null() {
+                    let mut buffer = [0u16; 32768];
+                    let mut size = buffer.len() as u32;
+                    let same = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) != 0
+                        && PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize]))
+                            .canonicalize()
+                            .is_ok_and(|p| dir.join("ClothesRack.exe").canonicalize().is_ok_and(|exe| exe == p));
+                    let ok = same && WaitForSingleObject(handle, 15000) == WAIT_OBJECT_0;
+                    CloseHandle(handle);
+                    if !ok {
+                        return Err(fail("旧程序尚未安全退出，已取消更新"));
+                    }
+                } else if GetLastError() != ERROR_INVALID_PARAMETER {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
         if let Some(path) = args.iter().position(|x| x == "--dir").and_then(|i| args.get(i + 1)) {
             let chosen = PathBuf::from(path);
             if !chosen.is_absolute() || chosen.parent().is_none() {

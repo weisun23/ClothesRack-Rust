@@ -30,6 +30,8 @@ pub struct Pin {
     pan: (i32, i32),
     panning: Option<(i32, i32, i32, i32)>,
     pub reader: bool,
+    pub tools_hidden: bool,
+    pub dark: bool,
     percent: i32,
     resize: Option<(i32, i32, f32, i32, i32)>,
     pub gif: Option<Gif>,
@@ -71,6 +73,8 @@ impl Pin {
             pan: (0, 0),
             panning: None,
             reader: preview,
+            tools_hidden: false,
+            dark: false,
             percent,
             gif: None,
         };
@@ -165,7 +169,7 @@ impl Pin {
         let z = if self.mini { 160. / self.img.w.max(self.img.h) as f32 } else { self.scale };
         let iw = (self.img.w as f32 * z).round().max(1.) as i32;
         let ih = (self.img.h as f32 * z).round().max(1.) as i32;
-        let bar = if self.mini { 0 } else { (43. * dpi) as i32 };
+        let bar = if self.mini || self.tools_hidden { 0 } else { (43. * dpi) as i32 };
         let max = if self.reader { self.percent as f32 / 100. } else { 1. };
         let vw = iw.min(((work.w as f32 * max) as i32 - 20).max(1));
         let vh = ih.min(((work.h as f32 * max) as i32 - 20 - bar).max(1));
@@ -173,6 +177,7 @@ impl Pin {
         let h = vh + 20 + bar;
         let mut c = Canvas::new(w, h)?;
         c.clear(0);
+        c.dark = self.dark;
         c.card(rect(7, 7, w - 14, h - 14));
         self.viewport = rect((w - vw) / 2, 10, vw, vh);
         let dx = (iw - vw) / 2;
@@ -182,7 +187,7 @@ impl Pin {
         c.smoothing(self.smooth);
         c.clipped(&self.img, self.image_bounds, self.viewport);
         self.hits.clear();
-        if !self.mini {
+        if !self.mini && !self.tools_hidden {
             c.scale(dpi);
             let width = (w as f32 / dpi) as i32;
             let y = ((h - bar) as f32 / dpi) as i32 - 4;
@@ -274,6 +279,23 @@ impl Pin {
             );
             self.through = b;
         }
+    }
+    /// 静止后只隐藏操作区，保留图片可交互。拖动、平移或缩放过程中不改变窗口尺寸。
+    pub fn idle_tools(&mut self, hide: bool) -> io::Result<()> {
+        if self.tools_hidden != hide
+            && !self.mini
+            && self.drag.is_none()
+            && self.resize.is_none()
+            && self.panning.is_none()
+        {
+            let old = pos(self.hwnd);
+            self.tools_hidden = hide;
+            self.draw(false)?;
+            let a = pos(self.hwnd);
+            let (m, _) = screen(old.x + old.w / 2, old.y + old.h / 2, true);
+            move_to(self.hwnd, a.x, old.y.clamp(m.y, (m.y + m.h - a.h).max(m.y)));
+        }
+        Ok(())
     }
     pub fn action(&mut self, m: &MSG, x: i32, y: i32) -> Act {
         unsafe {
@@ -727,6 +749,12 @@ pub fn restore(
         bytes += size;
         let mut p = Pin::new(img, None, false, state.preview, row.group)?;
         p.reader = row.reader;
+        p.dark = dark_mode(state.appearance);
+        if state.pin_auto_hide {
+            unsafe {
+                SetTimer(p.hwnd, 20, 2500, None);
+            }
+        }
         p.smooth = row.smooth.unwrap_or(true);
         p.scene = row.scene;
         p.snapshot = Some(row.snapshot);

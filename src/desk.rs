@@ -66,6 +66,22 @@ pub enum Act {
     Root,
     Key,
     CaptureKey,
+    Preferences(usize),
+    Appearance,
+    Customize,
+    Retention,
+    Star(usize),
+    Favorites,
+    Group,
+    Ocr,
+    Newest,
+    Auto,
+    Speed,
+    Collapse,
+    BarDrag,
+    ScrollDrag,
+    Trim,
+    RestoreLong,
     Toolbar,
     Copy,
     Save,
@@ -113,6 +129,15 @@ pub struct Ui {
     pub hot: Act,
     pub row: usize,
     pub offset: i32,
+    pub offsets: HashMap<(u64, usize), i32>,
+    pub limit: i32,
+    pub preferences: usize,
+    pub only_favorites: bool,
+    pub anchor_item: Option<Item>,
+    pub image_info: HashMap<String, (u32, u32, u64, String)>,
+    pub recognized: HashMap<String, String>,
+    pub ocr_progress: Option<(usize, usize)>,
+    pub searching: bool,
     pub hits: Hits,
     pub query: String,
     pub list: Vec<Item>,
@@ -127,6 +152,7 @@ pub struct Ui {
     pub days: usize,
     // 只缓存当前篮子会话需要的本地日期，分页和搜索不重复读取磁盘。
     pub dates: HashMap<String, String>,
+    pub group: usize,
     pub loading_dates: bool,
     pub pull: f32,
     pub anchor: f32,
@@ -313,6 +339,20 @@ impl Ui {
         } else {
             crate::native::date(now().saturating_sub([0, 0, 6, 29][self.days.min(3)] * 86400000))
         };
+        let today = crate::native::date(now());
+        let yesterday = crate::native::date(now().saturating_sub(86400000));
+        let week = crate::native::week_start();
+        let bucket = |day: &str| {
+            if day == today {
+                1
+            } else if day == yesterday {
+                2
+            } else if day >= week.as_str() {
+                3
+            } else {
+                4
+            }
+        };
         let mounted: HashSet<_> = if self.pending && self.page == Page::Images {
             state
                 .rack()
@@ -333,12 +373,12 @@ impl Ui {
                 {
                     continue;
                 }
-                if !matches(path) {
+                if !matches(path) && !self.recognized.get(path).is_some_and(|v| matches(v)) {
                     continue;
                 }
-                if !since.is_empty() {
+                if !since.is_empty() || self.group != 0 {
                     if let Some(day) = self.dates.get(path) {
-                        if day < &since {
+                        if day < &since || self.group != 0 && bucket(day) != self.group {
                             continue;
                         }
                     } else {
@@ -350,14 +390,29 @@ impl Ui {
             }
         }
         if self.page != Page::Images {
-            self.list.extend(state.texts.iter().filter(|t| matches(&t.content)).map(|t| Item::Note(t.id.clone())));
+            self.list.extend(
+                state
+                    .texts
+                    .iter()
+                    .filter(|t| {
+                        matches(&t.content)
+                            && (self.group == 0 || self.group == bucket(&crate::native::date(t.created)))
+                    })
+                    .map(|t| Item::Note(t.id.clone())),
+            );
         }
         if self.page == Page::Search {
             for item in state.rack().rods.iter().flat_map(|row| &row.items) {
-                if matches!(item, Item::File(_) | Item::Link(_)) && matches(item.path()) {
+                if self.group == 0 && matches!(item, Item::File(_) | Item::Link(_)) && matches(item.path()) {
                     self.list.push(item.clone())
                 }
             }
+        }
+        if self.only_favorites {
+            self.list.retain(|it| state.favorites.contains(it))
+        }
+        if !state.favorites.is_empty() {
+            self.list.sort_by_key(|it| !state.favorites.contains(it))
         }
         // 日期索引未完成时不接受选择，避免用户按全选时漏掉未返回的结果。
         if self.loading_dates {
@@ -375,6 +430,20 @@ impl Ui {
                 }
             }
             self.pending_selection.clear();
+        }
+    }
+    /// 按项目记录锚点，列表更新和翻页后 Shift 选择也不会选错位置。
+    pub fn select_item(&mut self, i: usize, extend: bool) {
+        let Some(it) = self.list.get(i) else { return };
+        if let Some(start) =
+            self.anchor_item.as_ref().filter(|_| extend).and_then(|a| self.list.iter().position(|v| v == a))
+        {
+            self.selected.extend(start.min(i)..=start.max(i));
+        } else {
+            self.anchor_item = Some(it.clone());
+            if !self.selected.insert(i) {
+                self.selected.remove(&i);
+            }
         }
     }
     pub fn row_at(&self, s: &State, x: i32, y: i32, w: i32) -> Option<usize> {
@@ -408,6 +477,8 @@ impl Ui {
         }
         self.unreadable.remove(path);
         self.dates.remove(path);
+        self.image_info.remove(path);
+        self.recognized.remove(path);
     }
     /// 优先回收当前页面之外的缩略图。超宽屏下可见图片数也有上限，避免循环解码。
     pub fn cache_thumb(&mut self, path: String, image: Canvas) {
@@ -530,9 +601,12 @@ impl Ui {
             let stagger = [0, -1, 1][ri % 3] * (pitch / 2).min(room / 2);
             let limit = (pitch * n - space).max(0);
             if !compact {
-                self.offset = self.offset.min(limit)
+                self.limit = limit;
+                self.offset = self.offset.min(limit);
+                self.offsets.insert((rack.id, ri), self.offset);
             }
-            let start = left + room / 2 + stagger - limit.min(self.offset);
+            let offset = if compact { self.offsets.get(&(rack.id, ri)).copied().unwrap_or(0) } else { self.offset };
+            let start = left + room / 2 + stagger - limit.min(offset);
             let hover = self.hovered;
             for i in (0..row.items.len())
                 .filter(|&i| hover != Some((ri, i)))
@@ -549,10 +623,12 @@ impl Ui {
                 let cw = if compact { width.min(64) } else { (width as f32 * mult) as i32 };
                 let ch = if compact { 40 } else { (cw * 2 / 3).clamp(42, 184) };
                 let r = rect(x - cw / 2, y + 8, cw, ch);
-                self.hits.push((r, Act::Card(ri, i)));
                 if x < left || x > w - right {
+                    // 离屏卡片保留排序中心，零高度禁止点中。
+                    self.hits.push((rect(r.x, r.y, r.w, 0), Act::Card(ri, i)));
                     continue;
                 }
+                self.hits.push((r, Act::Card(ri, i)));
                 if self.motion.is_some_and(|p| p.0 == ri && p.1 == i) {
                     continue;
                 }
@@ -684,6 +760,27 @@ impl Ui {
                 c.text(&label, badge, 11, WHITE, true, true)
             }
             self.hits.push((r, act));
+        }
+        if self.limit > 0 {
+            let y = height(id, active, 0.5, self.anchor, self.pull) as i32 + 34;
+            for (edge, dir, visible) in [(left, -1, self.offset > 0), (w - right, 1, self.offset < self.limit)] {
+                if visible {
+                    for i in 0..15 {
+                        let alpha = ((15 - i) * 9) as u32;
+                        c.fill(
+                            rect(if dir < 0 { edge + i * 2 } else { edge - i * 2 }, y - 40, 2, 125),
+                            alpha << 24 | 0x193450,
+                        )
+                    }
+                    let x = edge + dir * 13;
+                    c.rounded(rect(x - 10, y - 10, 20, 20), 9, INK);
+                    c.stroke(&[(x - dir * 2, y - 4), (x + dir * 2, y), (x - dir * 2, y + 4)], 1.8, WHITE)
+                }
+            }
+            let latest = rect(12, rack.rods.len() as i32 * 29 + if s.focused() { 70 } else { 40 }, 108, 26);
+            c.rounded(latest, 8, 0xf01a5b96);
+            c.text("最新截图  →", latest, 12, WHITE, true, true);
+            self.hits.push((latest, Act::Newest));
         }
         let home = rect(10, rack.rods.len() as i32 * 29 + 10, 124, 25);
         c.rounded(home, 8, 0xf0ffffff);
@@ -946,52 +1043,130 @@ impl Ui {
                     ("单击文件打开", s.click_open),
                     ("导入图片时保存副本", s.copy_imports),
                     ("开机启动", self.startup),
+                    ("框选十字线", s.crosshair),
+                    ("框选放大镜", s.lens),
+                    ("截图后快捷预览", s.shot_preview),
+                    ("静止时隐藏贴图工具栏", s.pin_auto_hide),
                 ];
-                // 按用途排列，动作编号沿用原有开关映射。
-                for (col, title) in ["收集与提醒", "挂架与交互"].iter().enumerate() {
-                    let x = 204 + col as i32 * 304;
-                    c.rounded(rect(x, 96, 286, 283), 10, 0xfff6f9fc);
-                    c.text(title, rect(x + 12, 99, 245, 28), 13, BLUE, true, false);
+                let tab = self.preferences;
+                for (i, name) in ["常规", "挂架", "截图", "贴图", "快捷键", "存储"].iter().enumerate() {
+                    btn(c, Act::Preferences(i), rect(204 + i as i32 * 100, 100, 90, 34), name, i == tab)
                 }
-                for (pos, i) in [2, 3, 5, 4, 14, 0, 1, 15, 8, 7, 6, 10, 11, 12, 9, 13].into_iter().enumerate() {
+                let toggles: &[usize] = match tab {
+                    0 => &[15, 0, 1, 2, 3, 5],
+                    1 => &[4, 6, 8, 7, 10, 11, 12, 9, 13, 14],
+                    2 => &[16, 17, 18],
+                    3 => &[19],
+                    _ => &[],
+                };
+                let note = match tab {
+                    0 => "剪贴板收集仅保存在本机。专注期间暂停收集。",
+                    1 => "滚轮浏览挂件，移动到边缘可继续滚动。按住空格临时预览。",
+                    2 => "拖动工具条左端可移动。按 X 切换辅助线，按 Z 切换放大镜。",
+                    3 => "悬停预览时滚轮切换图片，固定后滚轮缩放，按住 Ctrl 调整透明度。",
+                    4 => "输入组合键或功能键。新键已被占用时保留原组合。",
+                    _ => "自动清理默认关闭，仅清过期记录，原始图片、收藏和挂件保留。",
+                };
+                c.rounded(rect(204, 154, 590, 220), 12, 0xfff6f9fc);
+                for (pos, &i) in toggles.iter().enumerate() {
                     let (label, on) = flags[i];
-                    let r = rect(210 + (pos / 8) as i32 * 304, 128 + (pos % 8) as i32 * 31, 274, 30);
+                    let r = rect(213 + (pos % 2) as i32 * 287, 166 + (pos / 2) as i32 * 40, 279, 36);
                     let a = if i == 15 { Act::Autostart } else { Act::Switch(i) };
                     if hot == a {
                         c.rounded(r, 7, PALE)
                     }
-                    c.text(label, r.shifted(5, 0), 14, INK, false, false);
-                    let x = r.x + 231;
-                    c.rounded(rect(x, r.y + 5, 36, 20), 10, if on { BLUE } else { 0xffa8b8c6 });
-                    c.rounded(rect(x + if on { 18 } else { 2 }, r.y + 7, 16, 16), 8, WHITE);
+                    c.text(label, r.shifted(4, 0), 14, INK, false, false);
+                    let x = r.x + 228;
+                    c.rounded(rect(x, r.y + 8, 36, 20), 10, if on { BLUE } else { 0xff8598ac });
+                    c.rounded(rect(x + if on { 18 } else { 2 }, r.y + 10, 16, 16), 8, 0xfffefefe);
                     self.hits.push((r, a))
                 }
-                let mut btn = |c: &mut Canvas, a, r, t: &str| button(c, &mut self.hits, a, r, t, false, hot);
-                for (i, name) in ["触发距离", "预览占屏", "悬停放大", "最小宽度", "最大宽度"].iter().enumerate()
-                {
-                    let x = 204 + i as i32 * 120;
-                    c.text(name, rect(x, 388, 107, 25), 13, MUTED, false, true);
-                    let value = [s.slide, s.preview, s.zoom, s.min, s.max][i];
-                    btn(
-                        c,
-                        Act::Number(i),
-                        rect(x, 417, 107, 33),
-                        &format!("{value} {}", if i < 3 { "%" } else { "px" }),
-                    )
+                let mut action = |a, r, label: &str| button(c, &mut self.hits, a, r, label, false, hot);
+                match tab {
+                    0 => action(
+                        Act::Appearance,
+                        rect(219, 310, 260, 42),
+                        &format!("界面外观    {}", ["浅色", "深色", "跟随系统"][s.appearance]),
+                    ),
+                    1 => {}
+                    2 => {
+                        action(Act::Customize, rect(219, 270, 257, 42), "自定义截图工具栏");
+                        action(
+                            Act::Speed,
+                            rect(503, 270, 270, 42),
+                            &format!("自动滚动速度    {}", ["慢", "中", "快"][s.scroll_speed]),
+                        );
+                    }
+                    3 => action(Act::PinMenu, rect(219, 226, 253, 40), "管理贴图组"),
+                    4 => {
+                        action(
+                            Act::Key,
+                            rect(220, 174, 546, 40),
+                            &format!(
+                                "挂架    {}      ·      全局快捷键{}",
+                                key_label(s.shortcut_key, s.shortcut_mod),
+                                if s.shortcuts { "已开" } else { "已关" }
+                            ),
+                        );
+                        action(
+                            Act::CaptureKey,
+                            rect(220, 228, 546, 40),
+                            &format!("截图    {}", key_label(s.capture_key, s.capture_mod)),
+                        );
+                        c.text(
+                            "搜索   Ctrl+Alt+Space         贴图   Ctrl+Alt+V",
+                            rect(222, 292, 541, 38),
+                            14,
+                            MUTED,
+                            false,
+                            true,
+                        );
+                    }
+                    _ => {
+                        action(
+                            Act::Retention,
+                            rect(218, 173, 558, 42),
+                            &if s.retention_days == 0 {
+                                "自动清理    关闭".into()
+                            } else {
+                                format!("自动清理    保留 {} 天", s.retention_days)
+                            },
+                        );
+                        for (i, (a, t)) in [
+                            (Act::Export, "备份配置"),
+                            (Act::Import, "导入备份"),
+                            (Act::Migrate, "迁移 1.x 资料"),
+                            (Act::Root, "数据目录"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            action(a, rect(218 + (i % 2) as i32 * 284, 232 + (i / 2) as i32 * 55, 271, 40), t)
+                        }
+                    }
                 }
-                btn(c, Act::Key, rect(204, 472, 102, 34), "快捷键");
-                btn(c, Act::Export, rect(314, 472, 105, 34), "备份配置");
-                btn(c, Act::Import, rect(427, 472, 112, 34), "导入备份");
-                btn(c, Act::Migrate, rect(547, 472, 127, 34), "迁移 1.x 资料");
-                btn(c, Act::Root, rect(682, 472, 108, 34), "数据目录");
-                c.text(
-                    "迁移会合并场景并复制旧版图片和贴图。导入备份会替换配置，只保留文件引用。",
-                    rect(205, 513, 587, 25),
-                    12,
-                    MUTED,
-                    false,
-                    false,
-                );
+                if tab == 1 || tab == 3 {
+                    for (i, name) in ["触发距离", "预览占屏", "悬停放大", "最小宽度", "最大宽度"].iter().enumerate()
+                    {
+                        if tab == 3 && i != 1 && i != 2 {
+                            continue;
+                        }
+                        let x = 204 + i as i32 * 120;
+                        c.text(name, rect(x, 389, 107, 25), 13, MUTED, false, true);
+                        let value = [s.slide, s.preview, s.zoom, s.min, s.max][i];
+                        button(
+                            c,
+                            &mut self.hits,
+                            Act::Number(i),
+                            rect(x, 418, 107, 33),
+                            &format!("{value} {}", if i < 3 { "%" } else { "px" }),
+                            false,
+                            hot,
+                        );
+                    }
+                }
+                c.fill(rect(204, 479, 590, 1), HAIR);
+                c.text(note, rect(205, 490, 591, 40), 13, MUTED, false, false);
             }
             Page::Scenes => {
                 for (i, scene) in s.scenes.iter().enumerate() {
@@ -1016,8 +1191,30 @@ impl Ui {
                 let img = p == Page::Images;
                 let text = p == Page::Texts;
                 let n = self.page_size;
-                let label = if self.query.is_empty() { "输入关键词搜索…" } else { &self.query };
+                let label = if self.searching {
+                    ""
+                } else if self.query.is_empty() {
+                    "输入关键词搜索…"
+                } else {
+                    &self.query
+                };
                 btn(c, Act::Query, rect(205, 99, if img { 198 } else { 420 }, 34), label, false);
+                btn(
+                    c,
+                    Act::Group,
+                    rect(346, 29, 101, 34),
+                    ["全部分组", "今天", "昨天", "本周其他", "更早"][self.group],
+                    self.group != 0,
+                );
+                btn(c, Act::Favorites, rect(454, 29, 90, 34), "★ 收藏", self.only_favorites);
+                if !text {
+                    let ocr = if let Some((done, total)) = self.ocr_progress {
+                        format!("{done}/{total}")
+                    } else {
+                        "图片识别".into()
+                    };
+                    btn(c, Act::Ocr, rect(550, 29, 98, 34), &ocr, self.ocr_progress.is_some());
+                }
                 if img {
                     btn(
                         c,
@@ -1098,28 +1295,62 @@ impl Ui {
                     self.hits.push((r, Act::Entry(i)));
                     let item = self.list[i].clone();
                     if img {
-                        self.thumb(c, &item, r.inset(5), s);
+                        self.thumb(c, &item, rect(r.x + 5, r.y + 5, r.w - 10, r.h - 26), s);
                         if s.rack().locate(&item).is_some() {
-                            let b = rect(r.x + r.w - 54, r.y + 5, 50, 19);
+                            let b = rect(r.x + r.w - 48, r.y + 5, 43, 19);
                             c.rounded(b, 8, 0xe518466d);
                             c.text("已挂", b, 11, WHITE, true, true)
                         }
+                        if let Some((w, h, bytes, day)) = self.image_info.get(item.path()) {
+                            let caption = if hot == Act::Entry(i) {
+                                format!("{} × {}   {} KB", w, h, bytes.div_ceil(1024))
+                            } else {
+                                day_label(day)
+                            };
+                            c.text(&caption, rect(r.x + 5, r.y + r.h - 23, r.w - 30, 20), 11, MUTED, false, true);
+                        }
                     } else {
-                        let name = item.name(s).lines().next().unwrap_or("").to_owned();
-                        c.text(&name, rect(r.x + 38, r.y, 408, 47), 14, INK, false, false);
+                        let mut name = item.name(s);
+                        if !self.query.is_empty() && matches!(item, Item::Image(_)) {
+                            if let Some(ocr) = self.recognized.get(item.path()) {
+                                name = ocr
+                            }
+                        }
                         let src = match &item {
                             Item::Note(id) => s
                                 .texts
                                 .iter()
                                 .find(|n| &n.id == id)
-                                .map(|n| crate::native::date(n.created))
+                                .map(|n| day_label(&crate::native::date(n.created)))
                                 .unwrap_or_default(),
                             Item::Image(_) => "图片".into(),
                             Item::Link(_) => "网页".into(),
                             _ => "文件".into(),
                         };
-                        c.text(&src, rect(r.x + 455, r.y, 122, 47), 12, MUTED, false, true)
+                        let word = self.query.split_whitespace().next().unwrap_or("");
+                        let line = name
+                            .lines()
+                            .find(|l| !word.is_empty() && l.to_lowercase().contains(&word.to_lowercase()))
+                            .or_else(|| name.lines().next())
+                            .unwrap_or("");
+                        c.highlight(line, word, rect(r.x + 37, r.y, 401, 47));
+                        c.text(&src, rect(r.x + 441, r.y, 106, 47), 12, MUTED, false, true)
                     }
+                    let star = if img {
+                        rect(r.x + r.w - 26, r.y + r.h - 26, 25, 25)
+                    } else {
+                        rect(r.x + r.w - 34, r.y + 8, 29, 31)
+                    };
+                    let fav = s.favorites.contains(&item);
+                    c.text(
+                        if fav { "★" } else { "☆" },
+                        star,
+                        17,
+                        if fav || hot == Act::Star(i) { 0xffdb921e } else { MUTED },
+                        false,
+                        true,
+                    );
+                    self.hits.push((star, Act::Star(i)));
                     let check = rect(r.x + 7, r.y + if img { 5 } else { 12 }, 21, 21);
                     c.rounded(check, 6, if selected { BLUE } else { 0xffc9d5e2 });
                     if selected {
@@ -1254,6 +1485,22 @@ pub fn color_value(s: &str) -> Option<u32> {
     let values: Vec<_> = inner.split(',').map(|p| p.trim().parse::<u8>()).collect::<Result<_, _>>().ok()?;
     (values.len() == 3).then(|| u32::from_be_bytes([0, values[0], values[1], values[2]]))
 }
+fn day_label(day: &str) -> String {
+    let now = now();
+    let days = |n: u64| crate::native::date(now.saturating_sub(n * 86400000));
+    if day.is_empty() {
+        return "日期未知".into();
+    }
+    if day == days(0) {
+        "今天".into()
+    } else if day == days(1) {
+        "昨天".into()
+    } else if day >= crate::native::week_start().as_str() {
+        format!("本周  {}", day.get(5..).unwrap_or(day))
+    } else {
+        format!("更早  {}", day.get(5..).unwrap_or(day))
+    }
+}
 pub fn text_pin(s: &str) -> io::Result<Canvas> {
     let parsed = color_value(s);
     let mut c =
@@ -1297,6 +1544,45 @@ pub fn is_local(p: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn date_groups_and_shift_keep_exact_items() {
+        let mut state = State::default();
+        let mut ui = Ui { page: Page::Texts, page_size: 6, ..Default::default() };
+        for (i, days) in [14, 1, 0].into_iter().enumerate() {
+            state.add_text(format!("内容 {i}"));
+            state.texts[0].created = now() - days * 86400000u64;
+        }
+        for (group, expected) in [(1, "内容 2"), (2, "内容 1"), (4, "内容 0")] {
+            ui.group = group;
+            ui.refresh(&state);
+            assert_eq!(ui.list.len(), 1);
+            assert_eq!(ui.list[0].name(&state), expected)
+        }
+        ui.group = 0;
+        ui.refresh(&state);
+        ui.select_item(2, false);
+        ui.select_item(0, true);
+        assert_eq!(ui.selected.len(), 3);
+    }
+    #[test]
+    fn clipped_cards_do_not_receive_clicks_and_offsets_stay_independent() {
+        let _rt = Runtime::start().unwrap();
+        let mut state = State::default();
+        let mut ui = Ui { page: Page::Rack, scale: 1., offset: 650, ..Default::default() };
+        for i in 0..30 {
+            state.rack_mut().place(Item::Link(format!("https://example.org/{i}")), 0, i);
+        }
+        let mut frame = Canvas::new(1100, 360).unwrap();
+        ui.rack(&mut frame, &state, 1100, 360);
+        assert_eq!(ui.offsets[&(state.rack().id, 0)], 650);
+        assert!(ui.hits.iter().any(|(r, a)| matches!(a, Act::Card(0, _)) && r.h == 0));
+        assert!(ui.hits.iter().any(|(_, a)| *a == Act::Newest));
+        for (r, a) in &ui.hits {
+            if matches!(a, Act::Card(0, _)) && r.h == 0 {
+                assert_ne!(hit(&ui.hits, r.x, r.y), *a);
+            }
+        }
+    }
     #[test]
     fn incoming_items_never_change_selection_identity() {
         let mut ui = Ui { page: Page::Images, page_size: 12, ..Default::default() };

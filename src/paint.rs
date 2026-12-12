@@ -209,6 +209,8 @@ impl Area {
 }
 /// 每个画布拥有独立 DIB，像素内存由 Windows 释放，位图和绘图上下文必须先释放。
 pub struct Canvas {
+    // 仅界面层切换颜色，源图像、标注、像素读取和文件输出不参与变色。
+    pub dark: bool,
     pub w: i32,
     pub h: i32,
     dc: HDC,
@@ -259,6 +261,24 @@ fn check(ok: bool) -> io::Result<()> {
     }
 }
 impl Canvas {
+    fn ui_color(&self, col: u32) -> u32 {
+        if !self.dark {
+            return col;
+        }
+        match col {
+            WHITE | 0xfff2f6fb => 0xff192532,
+            INK => 0xffeaf1fa,
+            MUTED => 0xffaebfd1,
+            HAIR | 0xffc9d5e2 => 0xff3c5066,
+            PALE | 0xffdbeafe | 0xffdcecff | 0xffd7e9ff => 0xff294561,
+            0xfff0f4f8 | 0xfff3f7fb | 0xfff6f9fc | 0xfff7f9fc | 0xffecf1f7 | 0xfff6f8fb => 0xff243545,
+            0xffd1f0ea => 0xff17463f,
+            0xffffefec | 0xffffdad5 | 0xffffebe9 => 0xff502930,
+            0xff175ba0 => 0xff81baff,
+            0xff107664 => 0xff79decd,
+            _ => col,
+        }
+    }
     pub fn scale(&mut self, ratio: f32) {
         unsafe {
             GdipResetWorldTransform(self.g);
@@ -280,6 +300,7 @@ impl Canvas {
             };
             let dc = CreateCompatibleDC(null_mut());
             let mut c = Self {
+                dark: false,
                 w,
                 h,
                 dc,
@@ -438,12 +459,19 @@ impl Canvas {
         }
     }
     pub fn load(path: &str, limit: i32) -> io::Result<Self> {
+        Self::load_size(path, limit).map(|v| v.0)
+    }
+    /// 同一次解码读取原始尺寸，避免鼠标悬停时重新打开原件。
+    pub fn load_size(path: &str, limit: i32) -> io::Result<(Self, u32, u32)> {
         unsafe {
             let mut b = null_mut();
             if GdipCreateBitmapFromFile(wide(path).as_ptr(), &mut b) != 0 {
                 return Err(io::Error::other("无法读取图片"));
             }
-            let v = Self::decoded(b, limit);
+            let (mut w, mut h) = (0, 0);
+            GdipGetImageWidth(b.cast(), &mut w);
+            GdipGetImageHeight(b.cast(), &mut h);
+            let v = Self::decoded(b, limit).map(|img| (img, w, h));
             GdipDisposeImage(b.cast());
             v
         }
@@ -730,7 +758,7 @@ impl Canvas {
                 return;
             }
             let mut b = null_mut();
-            GdipCreateSolidFill(col, &mut b);
+            GdipCreateSolidFill(self.ui_color(col), &mut b);
             GdipFillRectangleI(self.g, b.cast(), r.x, r.y, r.w, r.h);
             GdipDeleteBrush(b.cast());
         }
@@ -748,7 +776,7 @@ impl Canvas {
             let mut p = null_mut();
             let mut b = null_mut();
             GdipCreatePath(FillModeAlternate, &mut p);
-            GdipCreateSolidFill(col, &mut b);
+            GdipCreateSolidFill(self.ui_color(col), &mut b);
             for (x, y, a) in [
                 (r.x, r.y, 180.),
                 (r.x + r.w - d, r.y, 270.),
@@ -766,7 +794,7 @@ impl Canvas {
     pub fn stroke(&mut self, points: &[(i32, i32)], width: f32, col: u32) {
         unsafe {
             let mut pen = null_mut();
-            GdipCreatePen1(col, width, UnitPixel, &mut pen);
+            GdipCreatePen1(self.ui_color(col), width, UnitPixel, &mut pen);
             GdipSetPenStartCap(pen, LineCapRound);
             GdipSetPenEndCap(pen, LineCapRound);
             if let [a, b] = points {
@@ -781,7 +809,7 @@ impl Canvas {
     pub fn outline(&mut self, r: Area, ellipse: bool, width: f32, col: u32) {
         unsafe {
             let mut pen = null_mut();
-            GdipCreatePen1(col, width, UnitPixel, &mut pen);
+            GdipCreatePen1(self.ui_color(col), width, UnitPixel, &mut pen);
             if ellipse {
                 GdipDrawEllipseI(self.g, pen, r.x, r.y, r.w, r.h);
             } else {
@@ -808,19 +836,58 @@ impl Canvas {
                 GdipSetStringFormatLineAlign(self.fmt, StringAlignmentCenter);
                 GdipSetStringFormatTrimming(self.fmt, StringTrimmingEllipsisCharacter);
             }
-            let f = self.fonts.entry((px, bold)).or_insert_with(|| {
+            let f = *self.fonts.entry((px, bold)).or_insert_with(|| {
                 let mut f = null_mut();
                 GdipCreateFont(self.family, px as f32, bold as i32, UnitPixel, &mut f);
                 f
             });
             let mut b = null_mut();
+            let color = if self.dark {
+                match color {
+                    WHITE => WHITE,
+                    BLUE => 0xff86c3ff,
+                    RED => 0xffff938a,
+                    0xff078469 => 0xff65d4bb,
+                    0xff966318 | 0xffb25627 => 0xffffbc75,
+                    _ => self.ui_color(color),
+                }
+            } else {
+                color
+            };
             GdipCreateSolidFill(color, &mut b);
             let label = wide(text);
             GdipSetStringFormatAlign(self.fmt, if center { StringAlignmentCenter } else { StringAlignmentNear });
             let box_ = RectF { X: r.x as f32, Y: r.y as f32, Width: r.w as f32, Height: r.h as f32 };
-            GdipDrawString(self.g, label.as_ptr(), (label.len() - 1) as i32, *f, &box_, self.fmt, b.cast());
+            GdipDrawString(self.g, label.as_ptr(), (label.len() - 1) as i32, f, &box_, self.fmt, b.cast());
             GdipDeleteBrush(b.cast());
         }
+    }
+    /// 用原来的字符顺序绘制关键词和相邻上下文，长行只省略远离命中的部分。
+    pub fn highlight(&mut self, line: &str, word: &str, r: Area) {
+        if !word.is_empty() {
+            if let Some(i) = line.to_ascii_lowercase().find(&word.to_ascii_lowercase()) {
+                let kw = &line[i..i + word.len()];
+                let prefix = &line[..i];
+                let start = prefix.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+                let before = format!("{}{}", if start == 0 { "" } else { "…" }, &prefix[start..]);
+                let width = |s: &str| s.chars().map(|ch| if ch.is_ascii() { 9 } else { 15 }).sum::<i32>();
+                let left = if before.is_empty() { 0 } else { width(&before) + 4 };
+                self.text(&before, rect(r.x, r.y, left, r.h), 14, INK, false, false);
+                let w = (width(kw) + 10).min((r.w - left).max(1));
+                self.rounded(rect(r.x + left, r.y + 10, w, 27), 6, if self.dark { 0xff654920 } else { 0xffffedab });
+                self.text(kw, rect(r.x + left, r.y, w, r.h), 14, INK, true, true);
+                self.text(
+                    &line[i + word.len()..],
+                    rect(r.x + left + w + 3, r.y, r.w - left - w - 3, r.h),
+                    14,
+                    INK,
+                    false,
+                    false,
+                );
+                return;
+            }
+        }
+        self.text(line, r, 14, INK, false, false)
     }
     pub fn button(&mut self, r: Area, label: &str, active: bool, hover: bool) {
         self.rounded(

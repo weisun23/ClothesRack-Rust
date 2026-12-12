@@ -129,7 +129,15 @@ pub fn child_bounds(mut h: HWND, screen: Area, p: (i32, i32), mut parent: Area, 
                     );
                     if r.w >= 128 && r.h >= 120 && r.hit(p.0, p.1) {
                         viewport = r;
-                        if GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_VSCROLL != 0 {
+                        // 浏览器渲染子窗和富文本编辑器不一定声明 WS_VSCROLL。
+                        let mut class = [0u16; 96];
+                        let n = GetClassNameW(h, class.as_mut_ptr(), 96).max(0) as usize;
+                        let class = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
+                        if GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_VSCROLL != 0
+                            || class.contains("renderwidgethost")
+                            || class.starts_with("richedit")
+                            || matches!(class.as_str(), "scintilla" | "internet explorer_server" | "syslistview32")
+                        {
                             scrollable = Some(r)
                         }
                     }
@@ -232,7 +240,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isiz
     let event = match m {
         WM_CLOSE => SHUT,
         WM_CLIPBOARDUPDATE => RECLIP,
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED => {
             // WM_DPICHANGED 的建议矩形只在消息期间有效，不把临时地址投递到消息队列。
             PostMessageW(h, CHANGE, m as usize, 0);
             return 0;
@@ -503,6 +511,35 @@ pub fn drop_files(a: usize) -> (POINT, Vec<String>) {
         (p, out)
     }
 }
+/// 只在选择跟随系统时读取个人主题。键不存在时保持默认浅色。
+pub fn dark_mode(appearance: usize) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    if appearance != 2 {
+        return appearance == 1;
+    }
+    let mut light = 1u32;
+    let mut size = 4;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut size,
+        ) == 0
+            && light == 0
+    }
+}
+
+pub fn week_start() -> String {
+    let mut local: SYSTEMTIME = unsafe { zeroed() };
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut local);
+    }
+    date(crate::model::now().saturating_sub(u64::from((local.wDayOfWeek + 6) % 7) * 86400000))
+}
 pub fn date(ms: u64) -> String {
     unsafe {
         let t = ms.saturating_mul(10000).saturating_add(116444736000000000);
@@ -512,6 +549,35 @@ pub fn date(ms: u64) -> String {
         FileTimeToLocalFileTime(&src, &mut local);
         FileTimeToSystemTime(&local, &mut date);
         format!("{:04}-{:02}-{:02}", date.wYear, date.wMonth, date.wDay)
+    }
+}
+/// 分层窗口不承载原生子编辑框，搜索时把无标题编辑框定位在搜索栏内以保留输入法和选区。
+pub fn search_edit(owner: HWND, r: Area, value: &str, dpi: f32) -> io::Result<(HWND, HFONT)> {
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("EDIT"),
+            wide(value).as_ptr(),
+            WS_POPUP | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let font = CreateFontW(-(16. * dpi) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, w!("Microsoft YaHei UI"));
+        SendMessageW(h, WM_SETFONT, font as usize, 1);
+        SendMessageW(h, 0xc5, 256, 0);
+        SetForegroundWindow(h);
+        SetFocus(h);
+        SendMessageW(h, 0xb1, 0, -1);
+        Ok((h, font))
     }
 }
 /// 原生多行编辑框保留输入法、选区、粘贴和系统撤销行为。Esc 取消，Ctrl+Enter 确认。

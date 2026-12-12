@@ -185,7 +185,28 @@ struct Preview {
     result: Canvas,
 }
 const EFFECTS: [&str; 9] = ["亮度", "对比度", "饱和度", "黑白", "反相", "高对比", "复古", "暖色", "模糊"];
+pub const BAR_NAMES: [&str; 13] = [
+    "选区",
+    "矩形",
+    "椭圆",
+    "箭头",
+    "画笔",
+    "文字",
+    "马赛克",
+    "更多",
+    "撤销",
+    "重做",
+    "长截图 / 调色",
+    "贴图",
+    "另存为",
+];
 pub struct Editor {
+    pub bar_order: Vec<usize>,
+    pub bar_position: Option<(i32, i32)>,
+    pub bar_drag: Option<(i32, i32)>,
+    pub crosshair: bool,
+    pub magnify: bool,
+    pub dark: bool,
     preview: Option<Preview>,
     pub source: Rc<Canvas>,
     pub area: Area,
@@ -233,6 +254,12 @@ impl Editor {
     pub fn new(source: Canvas, editing: bool) -> Self {
         let area = if editing { source.area() } else { Area::default() };
         Self {
+            bar_order: (0..13).collect(),
+            bar_position: None,
+            bar_drag: None,
+            crosshair: true,
+            magnify: true,
+            dark: false,
             preview: None,
             source: Rc::new(source),
             region_drag: None,
@@ -291,6 +318,12 @@ impl Editor {
         ed.area = view;
         ed.original = Some((Rc::new(original), view));
         Ok(ed)
+    }
+    pub fn configure(&mut self, state: &crate::model::State) {
+        self.dark = native::dark_mode(state.appearance);
+        self.crosshair = state.crosshair;
+        self.magnify = state.lens;
+        self.bar_order = state.toolbar.clone();
     }
     pub fn bounds(&self) -> Area {
         self.original.as_ref().map_or_else(|| self.source.area(), |(_, v)| *v)
@@ -479,6 +512,46 @@ impl Editor {
             self.marks.push(m)
         }
         true
+    }
+    /// 返回底图重选，允许 Ctrl+Z 恢复上次框选和标注。
+    pub fn reselect(&mut self) -> bool {
+        if self.editing || self.busy() || self.area.w == 0 || self.previewing() {
+            return false;
+        }
+        self.remember();
+        self.area = Area::default();
+        self.marks.clear();
+        self.tool = 0;
+        self.white = false;
+        self.selected = None;
+        self.pending = None;
+        self.guide = true;
+        self.flash = "重新框选    Ctrl+Z 恢复上次选区    Esc 退出".into();
+        true
+    }
+    pub fn select_at(&mut self, point: (i32, i32)) -> bool {
+        if self.busy() || self.pending.is_some() {
+            return false;
+        }
+        if let Some(i) = self.marks.iter().rposition(|m| m.contains(point.0, point.1)) {
+            self.tool = 0;
+            self.selected = Some(i);
+            self.guide = true;
+            return true;
+        }
+        false
+    }
+    fn guides(&self, c: &mut Canvas, dpi: f32, avoid: Area) {
+        let (x, y) = self.pointer;
+        if self.crosshair && !self.editing && (self.area.w == 0 || self.start.is_some()) {
+            for (a, b, dx, dy) in [((0, y), (c.w - 1, y), 0, 1), ((x, 0), (x, c.h - 1), 1, 0)] {
+                c.stroke(&[(a.0 + dx, a.1 + dy), (b.0 + dx, b.1 + dy)], 1., 0xaaffffff);
+                c.stroke(&[a, b], 1., 0xcf1674d4);
+            }
+        }
+        if self.magnify || self.lens || self.pick_only {
+            draw_lens(c, &self.source, self.pointer, dpi, avoid)
+        }
     }
     pub fn choose(&mut self, tool: usize) {
         self.finish_line();
@@ -1208,7 +1281,7 @@ impl Editor {
                 "单击窗口    Tab 选控件    拖动框选    C 取色    Esc 取消"
             };
             c.text(msg, hint, 16, WHITE, true, true);
-            draw_lens(c, &self.source, self.pointer, dpi);
+            self.guides(c, dpi, suggested);
             return;
         }
         for a in [
@@ -1241,16 +1314,18 @@ impl Editor {
         c.rounded(badge, 7, INK);
         c.text(&format!("{rw} × {rh}"), badge, 14, WHITE, true, true);
         if self.lens || !self.editing && self.start.is_some() && self.tool == 0 && self.moving.is_none() {
-            draw_lens(c, &self.source, self.pointer, dpi);
+            self.guides(c, dpi, r);
         }
         if !self.guide || self.start.is_some() {
             return;
         }
         // 图片、指针和选区始终使用物理像素，只对工具条应用系统缩放。
-        let min_w = if self.previewing() { 842. } else { 588. };
+        let min_w = if self.previewing() { 842. } else { 604. };
         let k = dpi.min(w as f32 / min_w).min(h as f32 / 210.).max(0.1);
         c.scale(k);
+        c.dark = self.dark;
         self.toolbar(c, hits, hot, k);
+        c.dark = false;
         c.scale(1.);
         for (r, _) in hits {
             *r = rect(
@@ -1269,19 +1344,33 @@ impl Editor {
             || !matches!(self.tool, 0 | 8 | 9 | 12)
             || !self.flash.is_empty()
             || !self.history_label.is_empty();
-        let (bw, bh) = if self.previewing() { (1012.min(w - 14), 94) } else { (572, 48) };
-        let x = (unit(self.area.x + self.area.w) - bw).clamp(7, (w - 7 - bw).max(7));
+        let bw = if self.previewing() { 1012.min(w - 14) } else { (self.bar_order.len() as i32 + 2) * 35 + 62 };
+        let bh = if self.previewing() { 94 } else { 48 };
+        let mut x = (unit(self.area.x + self.area.w) - bw).clamp(7, (w - 7 - bw).max(7));
         let bottom = unit(self.area.y + self.area.h);
         let top = unit(self.area.y);
         let space = bh + if aux && !self.previewing() { 50 } else { 0 } + 16;
         let below = bottom + space <= h || (top < space && h - bottom > top);
-        let y = if below {
+        let mut y = if below {
             (bottom + 10).min(h - space + 8)
         } else if top >= space {
             top - bh - 10
         } else {
             h - bh - 9
         };
+        // 高而窄的选区上下无余量时，优先把工具条摆在有空间的一侧。
+        if bottom + space > h && top < space && !self.previewing() {
+            let (left, right) = (unit(self.area.x), unit(self.area.x + self.area.w));
+            if w - right >= bw + 18 || left >= bw + 18 {
+                x = if w - right >= bw + 18 { right + 10 } else { left - bw - 10 };
+                y = (h / 2 - bh / 2).clamp(7, (h - bh - 7).max(7));
+            }
+        }
+        if let Some((bx, by)) = self.bar_position.filter(|_| !self.previewing()) {
+            x = unit(bx).clamp(7, (w - 7 - bw).max(7));
+            y = unit(by).clamp(7, (h - 7 - bh).max(7));
+        }
+        let below = if self.bar_position.is_some() { y + bh + 53 < h } else { below };
         c.card(rect(x, y, bw, bh));
         // 工具条留白与禁用按钮不能被当成新的框选起点。
         hits.push((rect(x, y, bw, bh), Act::Toolbar));
@@ -1326,9 +1415,15 @@ impl Editor {
             "复制截图"
         };
         let mut hint = None;
-        let mut left = x + 7;
+        let mut left = x + 22;
+        hits.push((rect(x, y, 21, bh), Act::BarDrag));
+        for dx in [8, 13] {
+            for dy in [17, 23, 29] {
+                c.rounded(rect(x + dx, y + dy, 3, 3), 1, MUTED)
+            }
+        }
         let extra = if !self.editing { Act::Scroll } else { Act::Tool(1) };
-        for (i, (a, label)) in [
+        let tools = [
             (Act::Mark(0), "选区  V"),
             (Act::Mark(1), "矩形  F"),
             (Act::Mark(2), "椭圆  O"),
@@ -1344,11 +1439,10 @@ impl Editor {
             (Act::Save, "另存为  Ctrl+S"),
             (Act::Close, if self.long_mode { "返回  Esc" } else { "取消  Esc" }),
             (output, title),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if matches!(i, 8 | 10 | 13) {
+        ];
+        for id in self.bar_order.iter().copied().chain([13, 14]) {
+            let (a, label) = tools[id];
+            if matches!(id, 8 | 10 | 13) {
                 c.fill(rect(left + 4, y + 13, 1, 22), HAIR);
                 left += 11;
             }
@@ -1367,6 +1461,8 @@ impl Editor {
             left += 35;
         }
         let bar_y = if below { y + bh + 6 } else { y - 46 };
+        let x = x.min(w - 353).max(7);
+        let bw = bw.max(350).min(w - x - 7);
         let kind = selected.map_or(self.tool, |v| v.kind);
         let colors = matches!(kind, 1..=7 | 11 | 13);
         if selected.is_some() || colors {
@@ -1394,7 +1490,7 @@ impl Editor {
                     let r = rect(bx, bar_y + 9, 22, 22);
                     c.rounded(r, 11, if ink == col || hot == Act::Color(i) { BLUE } else { HAIR });
                     c.rounded(r.inset(2), 9, WHITE);
-                    c.rounded(r.inset(3), 8, col);
+                    c.rounded(r.inset(3), 8, if col == WHITE { 0xfffefefe } else { col });
                     hits.push((r, Act::Color(i)));
                     bx += 25
                 }
@@ -1439,7 +1535,7 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
     let color = if !enabled {
         0xffb2becc
     } else if primary {
-        WHITE
+        0xfffefefe
     } else if active || hot == a || a == Act::Scroll {
         if danger {
             RED
@@ -1577,15 +1673,22 @@ fn handles(c: &mut Canvas, r: Area) {
     }
 }
 /// 框选前、拖动中默认显示原始像素。靠近边缘时在光标另一侧显示，导出只读底图。
-fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32) {
+fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32, avoid: Area) {
     if !source.area().hit(x, y) {
         return;
     }
     let k = dpi.min(c.w as f32 / 214.).min(c.h as f32 / 196.).max(0.1);
     let (w, h) = ((c.w as f32 / k) as i32, (c.h as f32 / k) as i32);
     let (mx, my) = ((x as f32 / k) as i32, (y as f32 / k) as i32);
-    let left = if mx + 208 <= w { mx + 19 } else { (mx - 203).max(4) };
-    let top = if my + 188 <= h { my + 21 } else { (my - 184).max(4) };
+    let (left, top) = [(mx + 19, my + 21), (mx - 203, my + 21), (mx + 19, my - 184), (mx - 203, my - 184)]
+        .into_iter()
+        .filter(|(u, v)| *u >= 4 && *v >= 4 && u + 188 <= w && v + 164 <= h)
+        .min_by_key(|(u, v)| {
+            let dx = (avoid.x + avoid.w).min(((u + 184) as f32 * k) as i32) - avoid.x.max((*u as f32 * k) as i32);
+            let dy = (avoid.y + avoid.h).min(((v + 160) as f32 * k) as i32) - avoid.y.max((*v as f32 * k) as i32);
+            dx.max(0) * dy.max(0)
+        })
+        .unwrap_or(((mx + 19).clamp(2, (w - 186).max(2)), (my + 21).clamp(2, (h - 162).max(2))));
     c.scale(k);
     let a = rect(left, top, 184, 160);
     c.shadow(a, 11);
@@ -1620,6 +1723,29 @@ fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guides_and_dark_toolbar_do_not_modify_the_export() {
+        let _rt = Runtime::start().unwrap();
+        let mut src = Canvas::new(1024, 720).unwrap();
+        src.clear(WHITE);
+        let mut ed = Editor::new(src, false);
+        ed.area = rect(130, 100, 600, 430);
+        ed.bar_order = vec![0, 7, 3];
+        ed.dark = true;
+        let mut out = Canvas::new(1024, 720).unwrap();
+        let mut hits = vec![];
+        ed.draw(&mut out, &mut hits, Act::None, 1.5);
+        assert!(hits.iter().any(|(_, a)| *a == Act::Mark(4)));
+        assert!(!hits.iter().any(|(_, a)| *a == Act::Mark(1)));
+        assert!(ed.export().unwrap().pixels().iter().all(|&p| p == WHITE));
+        ed.choose(1);
+        ed.begin((190, 180), String::new());
+        ed.end((300, 250));
+        let before = ed.export().unwrap();
+        assert!(ed.reselect());
+        ed.undo();
+        assert_eq!(ed.export().unwrap().pixels(), before.pixels());
+    }
     #[test]
     fn suggested_window_tracks_pointer_and_drag_takes_priority() {
         let _rt = Runtime::start().unwrap();

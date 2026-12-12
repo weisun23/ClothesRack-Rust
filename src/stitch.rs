@@ -78,6 +78,22 @@ impl Stitch {
         let full = rect(0, 0, self.w as i32, self.height() as i32);
         Canvas::thumbnail(&self.pixels, self.w, full, bounds)
     }
+    /// 直接截取顶部和底部，避免裁剪时生成原尺寸临时图。裁剪结束后不再继续拼接。
+    pub fn trim(&mut self, top: usize, bottom: usize) -> bool {
+        let h = self.height();
+        if top >= h || bottom >= h - top || top + bottom == 0 {
+            return false;
+        }
+        self.pixels.copy_within(top * self.w..(h - bottom) * self.w, 0);
+        self.pixels.truncate((h - top - bottom) * self.w);
+        self.seams.clear();
+        self.pixels.shrink_to_fit();
+        self.paused = true;
+        self.stopped = true;
+        self.unmatched = false;
+        self.status = "已裁剪 · 可标注或保存";
+        true
+    }
     pub fn output(&self) -> io::Result<Canvas> {
         let mut c = Canvas::new(self.w as i32, self.height() as i32)?;
         c.data().copy_from_slice(&self.pixels);
@@ -195,14 +211,14 @@ impl Stitch {
         }
         let Some(cut) = seam else { return false };
         let new_h = self.height() + dy;
-        if new_h > 32000 || new_h * self.w > 15_000_000 {
+        if new_h > 32000 || new_h * self.w > 24_000_000 {
             self.stop("已到长度上限 · F8 完成");
             return false;
         }
         // 留出下次更新的容量，同时不让 Vec 倍增到像素上限以上。
         let target = new_h * self.w;
         if target > self.pixels.capacity() {
-            let reserve = (target + self.w * self.h).min(15_000_000).min(self.w * 32000);
+            let reserve = (target + (self.w * self.h).min(2_000_000)).min(24_000_000).min(self.w * 32000);
             if self.pixels.try_reserve_exact(reserve - self.pixels.len()).is_err() {
                 self.stop("内存不足，按 F8 保存已有部分");
                 return false;
@@ -213,7 +229,8 @@ impl Stitch {
         self.seams.push(Seam { offset, tail: self.pixels[offset..].to_vec(), rows: old_rows });
         // 最多八步，常规历史上限为八百万像素。极大视口至少保留最近一步。
         while self.seams.len() > 1
-            && (self.seams.len() > 8 || self.seams.iter().map(|s| s.tail.len()).sum::<usize>() > 8_000_000)
+            && (self.seams.len() > 8
+                || self.seams.iter().map(|s| s.tail.len()).sum::<usize>() > 8_000_000.min(28_000_000 - target))
         {
             self.seams.remove(0);
         }
@@ -344,6 +361,17 @@ mod tests {
         assert!(!s.push(&view(160, 320, 10000, 0, false)));
         assert!(s.stopped && s.unmatched);
         assert_eq!(s.pixels, prior.pixels());
+    }
+    #[test]
+    fn crop_is_exact_and_rejects_empty_range() {
+        let _runtime = crate::paint::Runtime::start().unwrap();
+        let source = view(0, 340, 800, 0, false);
+        let mut s = Stitch::start(&source);
+        assert!(!s.trim(183, 157));
+        assert!(!s.trim(usize::MAX, 1));
+        assert!(s.trim(12, 30));
+        assert!(s.stopped && s.paused && !s.can_back());
+        assert_eq!(s.output().unwrap().pixels(), source.crop(rect(0, 12, 352, 298)).unwrap().pixels());
     }
     #[test]
     fn live_preview_tracks_tail_and_undo_without_writing_over_the_source() {
