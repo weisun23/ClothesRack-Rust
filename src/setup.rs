@@ -12,7 +12,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         System::{Com::*, LibraryLoader::*, Registry::*, Threading::*},
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{Controls::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 const KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ClothesRackRust");
@@ -253,9 +253,17 @@ fn ours(dir: &Path) -> bool {
     fs::read_to_string(dir.join(".clothesrack-rust")).is_ok_and(|v| v == ID)
 }
 fn install(dir: &Path, system: bool) -> io::Result<()> {
-    install_checked(dir, system, || if system { register_at(dir, KEY, false) } else { Ok(()) })
+    install_checked(dir, system, null_mut(), || if system { register_at(dir, KEY, false) } else { Ok(()) })
 }
-fn install_checked(dir: &Path, system: bool, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn install_checked(dir: &Path, system: bool, owner: HWND, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let progress = |n| {
+        if !owner.is_null() {
+            unsafe {
+                PostMessageW(owner, TDM_SET_PROGRESS_BAR_POS as u32, n, 0);
+            }
+        }
+    };
+    progress(5);
     let program = asset(101)?;
     let notice = asset(102)?;
     if !program.starts_with(b"MZ") {
@@ -269,11 +277,13 @@ fn install_checked(dir: &Path, system: bool, commit: impl FnOnce() -> io::Result
     let upgrade = system && exe.exists();
     let stage = dir.join(format!(".install-{}", std::process::id()));
     fs::create_dir(&stage)?;
+    progress(15);
     fs::write(stage.join("ClothesRack.exe"), program)?;
     fs::write(stage.join("LICENSE.txt"), notice)?;
     fs::write(stage.join(".clothesrack-rust"), ID)?;
     fs::copy(std::env::current_exe()?, stage.join("Uninstall.exe"))?;
     let names = ["ClothesRack.exe", "LICENSE.txt", "Uninstall.exe", ".clothesrack-rust"];
+    progress(35);
     let mut written = vec![];
     let result = (|| -> io::Result<()> {
         if upgrade {
@@ -286,12 +296,15 @@ fn install_checked(dir: &Path, system: bool, commit: impl FnOnce() -> io::Result
                 fs::rename(&path, &backup)?
             }
             written.push((path.clone(), backup));
-            fs::rename(stage.join(name), &path)?
+            fs::rename(stage.join(name), &path)?;
+            progress(45 + n * 10);
         }
         if fs::read(&exe)? != program {
             return Err(fail("安装后校验失败"));
         }
+        progress(85);
         commit()?;
+        progress(95);
         Ok(())
     })();
     for (path, backup) in written.into_iter().rev() {
@@ -423,11 +436,250 @@ fn verify_running(root: &Path, exe: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// 安装在后台完成，界面线程仍能重绘。写入期间禁止退出，避免中断备份和回滚。
+struct Wizard {
+    dir: PathBuf,
+    system: bool,
+    worker: Option<std::thread::JoinHandle<io::Result<()>>>,
+    result: Option<io::Result<()>>,
+}
+const INSTALL: i32 = 101;
+const BROWSE: i32 = 102;
+
+fn choose_directory(owner: HWND) -> io::Result<Option<PathBuf>> {
+    unsafe {
+        let info = BROWSEINFOW {
+            hwndOwner: owner,
+            lpszTitle: w!("选择安装位置，程序将新建 ClothesRack-Rust 子目录"),
+            ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS,
+            ..std::mem::zeroed()
+        };
+        let pidl = SHBrowseForFolderW(&info);
+        if pidl.is_null() {
+            return Ok(None);
+        }
+        let mut buf = [0u16; 260];
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+        CoTaskMemFree(pidl.cast());
+        if ok == 0 {
+            return Err(fail("目录无效"));
+        }
+        let path = String::from_utf16_lossy(&buf[..buf.iter().position(|&x| x == 0).unwrap_or(buf.len())]);
+        Ok(Some(PathBuf::from(path).join("ClothesRack-Rust")))
+    }
+}
+fn dialog_text(hwnd: HWND, element: i32, s: &str) {
+    unsafe {
+        SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT as u32, element as usize, wide(s).as_ptr() as isize);
+    }
+}
+unsafe extern "system" fn wizard_event(h: HWND, msg: i32, id: usize, _: isize, data: isize) -> i32 {
+    if !matches!(msg, TDN_CREATED | TDN_BUTTON_CLICKED | TDN_TIMER) {
+        return 0;
+    }
+    // 目录选择器会进入嵌套消息循环，打开时不保留可变借用。
+    if msg == TDN_BUTTON_CLICKED && id as i32 == BROWSE {
+        if (*(data as *const Wizard)).worker.is_some() || (*(data as *const Wizard)).result.is_some() {
+            return 1;
+        }
+        match choose_directory(h) {
+            Ok(Some(path)) => {
+                let wizard = &mut *(data as *mut Wizard);
+                wizard.dir = path;
+                dialog_text(h, TDE_CONTENT, &wizard.content());
+            }
+            Ok(None) => (),
+            Err(e) => dialog_text(h, TDE_FOOTER, &e.to_string()),
+        }
+        return 1;
+    }
+    let wizard = &mut *(data as *mut Wizard);
+    let enable = |button: i32, on: bool| {
+        SendMessageW(h, TDM_ENABLE_BUTTON as u32, button as usize, on as isize);
+    };
+    match msg {
+        TDN_CREATED if !wizard.system => {
+            PostMessageW(h, TDM_CLICK_BUTTON as u32, INSTALL as usize, 0);
+        }
+        TDN_BUTTON_CLICKED => {
+            if wizard.worker.is_some() {
+                return 1;
+            }
+            if wizard.result.is_some() || id as i32 == IDCANCEL {
+                return 0;
+            }
+            if id as i32 != INSTALL {
+                return 1;
+            }
+            for b in [INSTALL, BROWSE, IDCANCEL] {
+                enable(b, false);
+            }
+            dialog_text(h, TDE_MAIN_INSTRUCTION, "正在安装晾衣架");
+            dialog_text(h, TDE_FOOTER, "正在准备文件并安全退出旧版，请稍候…");
+            let owner = h as usize;
+            let dir = wizard.dir.clone();
+            let system = wizard.system;
+            wizard.worker = Some(std::thread::spawn(move || {
+                if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+                    return Err(fail("安装线程初始化失败"));
+                }
+                let result = install_checked(&dir, system, owner as HWND, || {
+                    if system {
+                        register_at(&dir, KEY, false)
+                    } else {
+                        Ok(())
+                    }
+                });
+                CoUninitialize();
+                result
+            }));
+            return 1;
+        }
+        TDN_TIMER if wizard.worker.as_ref().is_some_and(|job| job.is_finished()) => {
+            let mut result = wizard.worker.take().unwrap().join().unwrap_or_else(|_| Err(fail("安装线程异常退出")));
+            if !wizard.system && result.is_ok() {
+                unsafe extern "system" fn check_progress(control: HWND, data: isize) -> BOOL {
+                    let mut name = [0u16; 64];
+                    let n = GetClassNameW(control, name.as_mut_ptr(), 64) as usize;
+                    if String::from_utf16_lossy(&name[..n]).eq_ignore_ascii_case("msctls_progress32") {
+                        *(data as *mut isize) = SendMessageW(control, PBM_GETPOS, 0, 0);
+                        return 0;
+                    }
+                    1
+                }
+                let mut progress = 0isize;
+                EnumChildWindows(h, Some(check_progress), (&mut progress as *mut isize) as isize);
+                if progress < 5 {
+                    result = Err(fail("安装进度条未响应"));
+                }
+            }
+            let success = result.is_ok();
+            wizard.result = Some(result);
+            if success {
+                SendMessageW(h, TDM_SET_PROGRESS_BAR_POS as u32, 100, 0);
+                dialog_text(h, TDE_MAIN_INSTRUCTION, "安装完成");
+                dialog_text(
+                    h,
+                    TDE_CONTENT,
+                    &format!(
+                        "晾衣架 Rust {} 已准备就绪。\n\n安装位置\n{}",
+                        env!("CARGO_PKG_VERSION"),
+                        wizard.dir.display()
+                    ),
+                );
+                dialog_text(h, TDE_FOOTER, "启动后可在系统托盘打开晾衣架，或在偏好设置中修改快捷键。");
+                let browse = GetDlgItem(h, BROWSE);
+                if !browse.is_null() {
+                    ShowWindow(browse, SW_HIDE);
+                }
+                SetDlgItemTextW(h, INSTALL, w!("立即启动"));
+                SetDlgItemTextW(h, IDCANCEL, w!("关闭"));
+                enable(INSTALL, true);
+                enable(IDCANCEL, true);
+            }
+            if !success || !wizard.system {
+                enable(IDCANCEL, true);
+                PostMessageW(h, TDM_CLICK_BUTTON as u32, IDCANCEL as usize, 0);
+            }
+        }
+        _ => (),
+    }
+    0
+}
+impl Wizard {
+    fn content(&self) -> String {
+        let hint = if ours(&self.dir) {
+            "将正常退出正在运行的 Rust 版，保留图片、文字和个人设置。"
+        } else {
+            "仅为当前用户安装，与原 1.x 版互不影响。"
+        };
+        format!("{hint}\n\n安装位置\n{}", self.dir.display())
+    }
+    fn show(dir: PathBuf, system: bool) -> io::Result<()> {
+        let mut wizard = Self { dir, system, worker: None, result: None };
+        let upgrade = ours(&wizard.dir);
+        let verb = if upgrade { "升级" } else { "安装" };
+        let title = wide(&format!("{}晾衣架 Rust  {}", verb, env!("CARGO_PKG_VERSION")));
+        let content = wide(&wizard.content());
+        let buttons = [
+            TASKDIALOG_BUTTON {
+                nButtonID: INSTALL,
+                pszButtonText: if upgrade { w!("开始升级") } else { w!("开始安装") },
+            },
+            TASKDIALOG_BUTTON { nButtonID: IDCANCEL, pszButtonText: w!("取消") },
+            TASKDIALOG_BUTTON { nButtonID: BROWSE, pszButtonText: w!("更改位置…") },
+        ];
+        let mut button = 0;
+        unsafe {
+            let icon = LoadIconW(GetModuleHandleW(null()), 1 as _);
+            let config = TASKDIALOGCONFIG {
+                cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+                dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
+                    | TDF_CALLBACK_TIMER
+                    | TDF_SHOW_PROGRESS_BAR
+                    | TDF_USE_HICON_MAIN,
+                Anonymous1: TASKDIALOGCONFIG_0 { hMainIcon: icon },
+                pszWindowTitle: w!("晾衣架安装程序"),
+                pszMainInstruction: title.as_ptr(),
+                pszContent: content.as_ptr(),
+                pszFooter: w!("安装程序会校验写入的文件，并在桌面创建快捷方式。"),
+                cButtons: if upgrade { 2 } else { 3 },
+                pButtons: buttons.as_ptr(),
+                nDefaultButton: INSTALL,
+                pfCallback: Some(wizard_event),
+                lpCallbackData: (&mut wizard as *mut Self) as isize,
+                cxWidth: 285,
+                ..std::mem::zeroed()
+            };
+            let hr = TaskDialogIndirect(&config, &mut button, null_mut(), null_mut());
+            if hr < 0 {
+                return Err(io::Error::other(format!("安装窗口初始化失败 {hr:#x}")));
+            }
+        }
+        if let Some(result) = wizard.result {
+            result?;
+            if system && button == INSTALL {
+                Command::new(wizard.dir.join("ClothesRack.exe")).spawn()?;
+            }
+        } else if !system {
+            return Err(fail("安装向导未完成"));
+        }
+        Ok(())
+    }
+}
+
+/// 在独立桌面走真实的安装按钮、进度和关闭事件，禁止写入系统安装记录。
+fn verify_wizard(dir: PathBuf) -> io::Result<()> {
+    use windows_sys::Win32::System::StationsAndDesktops::*;
+    std::thread::spawn(move || unsafe {
+        let original = GetThreadDesktop(GetCurrentThreadId());
+        let name = wide(&format!("RackSetup-{}", std::process::id()));
+        let desk = CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x1ff, null());
+        if desk.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = if SetThreadDesktop(desk) == 0 {
+            Err(io::Error::last_os_error())
+        } else if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            Err(fail("安装测试初始化失败"))
+        } else {
+            let result = Wizard::show(dir, false);
+            CoUninitialize();
+            result
+        };
+        SetThreadDesktop(original);
+        CloseDesktop(desk);
+        result
+    })
+    .join()
+    .unwrap_or_else(|_| Err(fail("安装界面校验失败")))
+}
+
 fn run(mode: &str) -> io::Result<()> {
     if mode == "--verify" {
         let root = std::env::current_dir()?.join(format!("安装校验-{}", std::process::id()));
         fs::create_dir(&root)?;
-        install(&root, false)?;
+        verify_wizard(root.clone())?;
         let exe = root.join("ClothesRack.exe");
         let old = root.join("晾衣架 Rust 预览版.lnk");
         let link = root.join("晾衣架 Rust.lnk");
@@ -455,7 +707,7 @@ fn run(mode: &str) -> io::Result<()> {
         if let Some(previous) = std::env::args_os().nth(2) {
             fs::copy(previous, &exe)?;
         }
-        install(&root, false)?;
+        verify_wizard(root.clone())?;
         if fs::read(exe)? != asset(101)? {
             return Err(fail("升级验证失败"));
         }
@@ -468,7 +720,7 @@ fn run(mode: &str) -> io::Result<()> {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
         ));
-        let injected = install_checked(&root, false, || register_at(&root, key.as_ptr(), true));
+        let injected = install_checked(&root, false, null_mut(), || register_at(&root, key.as_ptr(), true));
         let mut handle = null_mut();
         let code = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_QUERY_VALUE, &mut handle) };
         if code == 0 {
@@ -501,7 +753,7 @@ fn run(mode: &str) -> io::Result<()> {
         }
         fs::write(
             root.join("result.txt"),
-            "临时安装、Alpha 快捷方式迁移与个人链接保护、不同路径进程保护、运行实例正常退出、重复安装、主程序逐字节、登记失败的文件与临时注册表回滚、再次升级、卸载程序文件并保留个人文件通过",
+            "独立桌面首次安装与升级向导、进度和完成、Alpha 快捷方式迁移与个人链接保护、不同路径进程保护、运行实例正常退出、重复安装、主程序逐字节、登记失败的文件与临时注册表回滚、再次升级、卸载程序文件并保留个人文件通过",
         )?;
         return Ok(());
     }
@@ -564,59 +816,10 @@ fn run(mode: &str) -> io::Result<()> {
             }
             dir = chosen;
         }
-    } else if !ours(&dir) {
-        let pick = unsafe {
-            MessageBoxW(
-                null_mut(),
-                wide(&format!("安装到默认目录？\n\n{}\n\n选择“否”可自定义安装位置。", dir.display())).as_ptr(),
-                wide(PRODUCT).as_ptr(),
-                MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST,
-            )
-        };
-        if pick == IDCANCEL {
-            return Ok(());
-        }
-        if pick == IDNO {
-            unsafe {
-                let info = BROWSEINFOW {
-                    lpszTitle: w!("选择安装位置，程序将新建 ClothesRack-Rust 子目录"),
-                    ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS,
-                    ..std::mem::zeroed()
-                };
-                let pidl = SHBrowseForFolderW(&info);
-                if pidl.is_null() {
-                    return Ok(());
-                }
-                let mut buf = [0u16; 260];
-                let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
-                CoTaskMemFree(pidl.cast());
-                if ok == 0 {
-                    return Err(fail("目录无效"));
-                }
-                dir = PathBuf::from(String::from_utf16_lossy(
-                    &buf[..buf.iter().position(|&x| x == 0).unwrap_or(buf.len())],
-                ))
-                .join("ClothesRack-Rust");
-            }
-        }
+        install(&dir, true)
+    } else {
+        Wizard::show(dir, true)
     }
-    if !silent
-        && !message(
-            &format!(
-                "安装晾衣架 Rust {}？\n\n{}\n\n与 1.x 独立安装，不自动迁移资料。已安装的 Rust 版会先尝试正常退出。",
-                env!("CARGO_PKG_VERSION"),
-                dir.display()
-            ),
-            MB_YESNO | MB_ICONINFORMATION,
-        )
-    {
-        return Ok(());
-    }
-    install(&dir, true)?;
-    if !silent && message("已安装。现在启动晾衣架 Rust 吗？", MB_YESNO | MB_ICONINFORMATION) {
-        Command::new(dir.join("ClothesRack.exe")).spawn()?;
-    }
-    Ok(())
 }
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();

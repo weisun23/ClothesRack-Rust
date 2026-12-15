@@ -164,6 +164,109 @@ pub fn child_bounds(mut h: HWND, screen: Area, p: (i32, i32), mut parent: Area, 
         }
     }
 }
+/// 从截图前缓存的目标窗口进入系统辅助功能树，避免命中截图遮罩。只读取控件边界。
+pub fn accessible_regions(hwnd: usize, screen: Area, point: (i32, i32), parent: Area) -> Vec<Area> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::{
+        System::{
+            Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+            Variant::*,
+        },
+        UI::Accessibility::*,
+    };
+    type Obj = *mut c_void;
+    let mut result = Vec::new();
+    let (x, y) = (screen.x + point.0, screen.y + point.1);
+    unsafe {
+        if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
+            return result;
+        }
+        let iid = GUID::from_u128(0x618736e0_3c3d_11cf_810c_00aa00389b71);
+        let slot = |p: Obj, i: usize| *(*(p as *const *const usize)).add(i);
+        let release = |p: Obj| {
+            let f: unsafe extern "system" fn(Obj) -> u32 = std::mem::transmute(slot(p, 2));
+            f(p);
+        };
+        let root = hwnd as HWND;
+        let mut h = root;
+        for _ in 0..16 {
+            let mut pt = POINT { x, y };
+            if ScreenToClient(h, &mut pt) == 0 {
+                break;
+            }
+            let child = ChildWindowFromPointEx(h, pt, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT | CWP_SKIPDISABLED);
+            if child.is_null() || child == h {
+                break;
+            }
+            h = child;
+        }
+        let mut current = null_mut();
+        if IsWindow(root) != 0
+            && AccessibleObjectFromWindow(h, OBJID_CLIENT as u32, &iid, &mut current) >= 0
+            && !current.is_null()
+        {
+            // IAccessible 继承 IDispatch。accHitTest 返回子编号或带引用的 IDispatch。
+            for _ in 0..24 {
+                let hit: unsafe extern "system" fn(Obj, i32, i32, *mut VARIANT) -> i32 =
+                    std::mem::transmute(slot(current, 24));
+                let locate: unsafe extern "system" fn(Obj, *mut i32, *mut i32, *mut i32, *mut i32, VARIANT) -> i32 =
+                    std::mem::transmute(slot(current, 22));
+                let mut child: VARIANT = zeroed();
+                let ok = hit(current, x, y, &mut child) >= 0;
+                let mut id: VARIANT = zeroed();
+                id.Anonymous.Anonymous.vt = VT_I4;
+                let simple = ok && child.Anonymous.Anonymous.vt == VT_I4;
+                if simple {
+                    id.Anonymous.Anonymous.Anonymous.lVal = child.Anonymous.Anonymous.Anonymous.lVal
+                }
+                let (mut a, mut b, mut w, mut height) = (0, 0, 0, 0);
+                if locate(current, &mut a, &mut b, &mut w, &mut height, id) >= 0 && w >= 10 && height >= 8 {
+                    let l = a.saturating_sub(screen.x).max(parent.x);
+                    let t = b.saturating_sub(screen.y).max(parent.y);
+                    let right = a.saturating_add(w).saturating_sub(screen.x).min(parent.x + parent.w);
+                    let bottom = b.saturating_add(height).saturating_sub(screen.y).min(parent.y + parent.h);
+                    if l <= point.0
+                        && t <= point.1
+                        && right > point.0
+                        && bottom > point.1
+                        && right - l >= 10
+                        && bottom - t >= 8
+                    {
+                        let r = rect(l, t, right - l, bottom - t);
+                        if r != parent && !result.contains(&r) {
+                            result.push(r)
+                        }
+                    }
+                }
+                let mut next = null_mut();
+                if ok && child.Anonymous.Anonymous.vt == VT_DISPATCH {
+                    let disp = child.Anonymous.Anonymous.Anonymous.pdispVal;
+                    if !disp.is_null() {
+                        let query: unsafe extern "system" fn(Obj, *const GUID, *mut Obj) -> i32 =
+                            std::mem::transmute(slot(disp, 0));
+                        if query(disp, &iid, &mut next) < 0 {
+                            next = null_mut()
+                        }
+                    }
+                }
+                VariantClear(&mut child);
+                if next.is_null() {
+                    break;
+                }
+                if next == current {
+                    release(next);
+                    break;
+                }
+                release(current);
+                current = next;
+            }
+            release(current);
+        }
+        CoUninitialize();
+    }
+    result.sort_by_key(|a| a.w * a.h);
+    result
+}
 pub fn device(x: i32, y: i32) -> String {
     unsafe {
         let mut info: MONITORINFOEXW = zeroed();
@@ -302,6 +405,27 @@ pub fn window(title: &str, extra: u32) -> io::Result<HWND> {
         Ok(h)
     }
 }
+/// 主窗口复用于挂架、截图和普通面板。切换页面前同步 Z 序，避免设置压住别的应用。
+pub fn topmost(h: HWND, on: bool) -> io::Result<()> {
+    unsafe {
+        if (GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0) == on {
+            return Ok(());
+        }
+        if SetWindowPos(
+            h,
+            if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 pub fn show(h: HWND, active: bool) {
     unsafe {
         ShowWindow(h, if active { SW_SHOW } else { SW_SHOWNOACTIVATE });
@@ -325,7 +449,8 @@ pub fn pos(h: HWND) -> Area {
 }
 pub fn move_to(h: HWND, x: i32, y: i32) {
     unsafe {
-        SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        // 拖动仅改变位置，保留普通窗口与挂架各自的层级。
+        SetWindowPos(h, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
     }
 }
 pub fn tray(h: HWND, icon: HICON, add: bool) -> bool {
@@ -555,7 +680,7 @@ pub fn date(ms: u64) -> String {
 pub fn search_edit(owner: HWND, r: Area, value: &str, dpi: f32) -> io::Result<(HWND, HFONT)> {
     unsafe {
         let h = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW,
             w!("EDIT"),
             wide(value).as_ptr(),
             WS_POPUP | WS_VISIBLE | ES_AUTOHSCROLL as u32,
@@ -592,7 +717,7 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
         let h = (if multi { 268. } else { 130. } * ratio) as i32;
         let pad = (14. * ratio) as i32;
         let frame = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOOLWINDOW | if record_keys { 0 } else { WS_EX_TOPMOST },
             w!("STATIC"),
             wide(title).as_ptr(),
             WS_CAPTION | WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
@@ -696,7 +821,14 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
                         | u32::from(GetKeyState(16) < 0) << 2
                         | u32::from(GetKeyState(91) < 0 || GetKeyState(92) < 0) << 3
                 };
-                if (112..=135).contains(&key) || mask & 11 != 0 && matches!(key,48..=57 | 65..=90) {
+                if key == 8 && mask == 0 {
+                    SetWindowTextW(edit, w!(""));
+                    continue;
+                }
+                if matches!(key, 44 | 112..=135)
+                    || mask != 0 && key == 32
+                    || mask & 11 != 0 && matches!(key,48..=57 | 65..=90)
+                {
                     SetWindowTextW(edit, wide(&crate::desk::key_label(key, mask)).as_ptr());
                     SendMessageW(edit, 0x00B1, 0, -1);
                     continue;

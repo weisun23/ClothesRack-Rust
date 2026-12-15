@@ -66,6 +66,12 @@ pub enum Act {
     Root,
     Key,
     CaptureKey,
+    Binding(usize),
+    EnableKeys,
+    ResetKeys,
+    PinSelection,
+    Width(i32),
+    Bold,
     Preferences(usize),
     Appearance,
     Customize,
@@ -174,6 +180,8 @@ pub struct Ui {
     pub clearing: HashSet<String>,
     pub startup: bool,
     pub conflict: bool,
+    pub conflicts: u32,
+    pub update_status: String,
     pub page_size: usize,
     // 拖动期间位置不变的挂件只栅格化一次，切换状态或关闭后丢弃。
     sprites: HashMap<(usize, usize, i32, i32, usize, bool), Canvas>,
@@ -185,13 +193,21 @@ const CLIPS: [u32; 6] = [0xffd9938f, 0xffedc76f, 0xff9ab997, 0xff8aaaca, 0xffc0a
 const RAIN: [u32; 7] = [0xffe96e76, 0xfff3a65c, 0xffffd760, 0xff8ac584, 0xff67bed2, 0xff7b94d8, 0xffb794d1];
 /// 首页、快捷键设置使用同一套按键名称。
 pub fn key_label(k: u32, m: u32) -> String {
+    if k == 0 {
+        return "未设置".into();
+    }
     format!(
         "{}{}{}{}{}",
         if m & 2 != 0 { "Ctrl+" } else { "" },
         if m & 1 != 0 { "Alt+" } else { "" },
         if m & 4 != 0 { "Shift+" } else { "" },
         if m & 8 != 0 { "Win+" } else { "" },
-        if (112..=135).contains(&k) { format!("F{}", k - 111) } else { char::from_u32(k).unwrap_or('?').to_string() }
+        match k {
+            32 => "Space".into(),
+            44 => "PrtSc".into(),
+            112..=135 => format!("F{}", k - 111),
+            _ => char::from_u32(k).unwrap_or('?').to_string(),
+        }
     )
 }
 /// 首页线形图标直接以当前 DPI 绘制，避免依赖系统符号字体。
@@ -957,7 +973,7 @@ impl Ui {
             Page::Home => {
                 let actions = [
                     (Act::Capture, "区域截图", "框选、标注、取色"),
-                    (Act::Pin, "剪贴板贴图", "图片、文字或色卡"),
+                    (Act::Pin, "剪贴板钉图", "可连续钉多张，拖动摆放"),
                     (Act::File, "添加文件", "图片、文件或快捷方式"),
                     (Act::Folder, "挂载文件夹", "快速打开常用目录"),
                     (Act::Note, "新建便签", "写下文字并挂到杆上"),
@@ -994,9 +1010,10 @@ impl Ui {
                     "全局快捷键已关闭，点此设置".to_owned()
                 } else {
                     format!(
-                        "展开挂架  {}       截图  {}       贴图  Ctrl+Alt+V",
+                        "挂架  {}     截图  {}     贴图  {}",
                         key_label(s.shortcut_key, s.shortcut_mod),
-                        key_label(s.capture_key, s.capture_mod)
+                        key_label(s.capture_key, s.capture_mod),
+                        key_label(s.hotkey(3).0, s.hotkey(3).1)
                     )
                 };
                 let r = rect(205, 454, 589, 36);
@@ -1064,10 +1081,10 @@ impl Ui {
                     1 => "滚轮浏览挂件，移动到边缘可继续滚动。按住空格临时预览。",
                     2 => "拖动工具条左端可移动。按 X 切换辅助线，按 Z 切换放大镜。",
                     3 => "悬停预览时滚轮切换图片，固定后滚轮缩放，按住 Ctrl 调整透明度。",
-                    4 => "输入组合键或功能键。新键已被占用时保留原组合。",
+                    4 => "点击按键直接录入，退格清除。系统占用时保留原组合。",
                     _ => "自动清理默认关闭，仅清过期记录，原始图片、收藏和挂件保留。",
                 };
-                c.rounded(rect(204, 154, 590, 220), 12, 0xfff6f9fc);
+                c.rounded(rect(204, 154, 590, if tab == 4 { 307 } else { 220 }), 12, 0xfff6f9fc);
                 for (pos, &i) in toggles.iter().enumerate() {
                     let (label, on) = flags[i];
                     let r = rect(213 + (pos % 2) as i32 * 287, 166 + (pos / 2) as i32 * 40, 279, 36);
@@ -1097,30 +1114,52 @@ impl Ui {
                             &format!("自动滚动速度    {}", ["慢", "中", "快"][s.scroll_speed]),
                         );
                     }
-                    3 => action(Act::PinMenu, rect(219, 226, 253, 40), "管理贴图组"),
-                    4 => {
-                        action(
-                            Act::Key,
-                            rect(220, 174, 546, 40),
-                            &format!(
-                                "挂架    {}      ·      全局快捷键{}",
-                                key_label(s.shortcut_key, s.shortcut_mod),
-                                if s.shortcuts { "已开" } else { "已关" }
-                            ),
-                        );
-                        action(
-                            Act::CaptureKey,
-                            rect(220, 228, 546, 40),
-                            &format!("截图    {}", key_label(s.capture_key, s.capture_mod)),
-                        );
+                    3 => {
+                        action(Act::PinMenu, rect(219, 226, 253, 40), "管理贴图组");
+                        action(Act::Go(Page::Images), rect(486, 226, 282, 40), "从图片篮子批量钉图");
                         c.text(
-                            "搜索   Ctrl+Alt+Space         贴图   Ctrl+Alt+V",
-                            rect(222, 292, 541, 38),
+                            "截图后按 F3 钉到桌面。每次钉图会保留之前的贴图。",
+                            rect(218, 285, 552, 46),
                             14,
                             MUTED,
                             false,
-                            true,
+                            false,
                         );
+                    }
+                    4 => {
+                        action(
+                            Act::EnableKeys,
+                            rect(215, 162, 207, 33),
+                            if s.shortcuts { "全局快捷键   已启用" } else { "全局快捷键   已关闭" },
+                        );
+                        action(Act::ResetKeys, rect(657, 162, 125, 33), "恢复默认");
+                        for (i, (name, _)) in SHORTCUTS.iter().enumerate() {
+                            let x = 215 + (i % 2) as i32 * 287;
+                            let y = 203 + (i / 2) as i32 * 32;
+                            let (key, mods) = s.hotkey(i);
+                            let bad = self.conflicts & (1 << i) != 0;
+                            c.text(name, rect(x, y, 102, 28), 13, if bad { RED } else { INK }, false, false);
+                            let r = rect(x + 101, y, 172, 28);
+                            let a = Act::Binding(i);
+                            c.rounded(r, 7, if hot == a { PALE } else { WHITE });
+                            let label = key_label(key, mods);
+                            let title = if bad { format!("{label} · 占用") } else { label };
+                            c.text(
+                                &title,
+                                r,
+                                12,
+                                if bad {
+                                    RED
+                                } else if key == 0 {
+                                    MUTED
+                                } else {
+                                    BLUE
+                                },
+                                key != 0,
+                                true,
+                            );
+                            self.hits.push((r, a));
+                        }
                     }
                     _ => {
                         action(
@@ -1144,6 +1183,18 @@ impl Ui {
                             action(a, rect(218 + (i % 2) as i32 * 284, 232 + (i / 2) as i32 * 55, 271, 40), t)
                         }
                     }
+                }
+                if tab == 0 {
+                    let status = if self.update_status.is_empty() {
+                        format!(
+                            "当前版本 {}   ·   自动检查{}",
+                            env!("CARGO_PKG_VERSION"),
+                            if s.update_notice { "已开" } else { "已关" }
+                        )
+                    } else {
+                        self.update_status.clone()
+                    };
+                    c.text(&status, rect(210, 393, 570, 40), 14, MUTED, false, false);
                 }
                 if tab == 1 || tab == 3 {
                     for (i, name) in ["触发距离", "预览占屏", "悬停放大", "最小宽度", "最大宽度"].iter().enumerate()
@@ -1408,7 +1459,7 @@ impl Ui {
                         Act::Prev => self.index > 0,
                         Act::Next => self.index + 1 < pages,
                         Act::SelectAll => total > 0,
-                        Act::Hang | Act::Forget => selected > 0,
+                        Act::Hang | Act::Forget | Act::PinSelection => selected > 0,
                         Act::Delete => {
                             if text {
                                 selected > 0
@@ -1445,7 +1496,8 @@ impl Ui {
                 let mount = if selected > 0 { format!("挂上 {selected}") } else { "挂上".to_owned() };
                 btn(Act::Hang, rect(423, 506, 88, 33), &mount);
                 if img {
-                    btn(Act::Forget, rect(521, 506, 119, 33), if selected == 0 { "仅清记录" } else { "仅清所选记录" })
+                    btn(Act::PinSelection, rect(519, 506, 76, 33), "钉图");
+                    btn(Act::Forget, rect(602, 506, 89, 33), "仅清记录")
                 }
                 if text {
                     btn(Act::Date, rect(521, 506, 119, 33), "按日期清空")
@@ -1458,7 +1510,14 @@ impl Ui {
                         (false, _) if owned == 0 => "仅可清记录".to_owned(),
                         (false, _) => format!("移回收站 {owned} 张"),
                     };
-                    btn(Act::Delete, rect(651, 506, 140, 33), &label)
+                    let label = if img && owned > 0 {
+                        format!("回收 {owned} 张")
+                    } else if img {
+                        "回收截图".to_owned()
+                    } else {
+                        label
+                    };
+                    btn(Act::Delete, if img { rect(698, 506, 93, 33) } else { rect(651, 506, 140, 33) }, &label)
                 }
             }
             _ => {}

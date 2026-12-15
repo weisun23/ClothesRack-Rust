@@ -13,6 +13,7 @@ struct Mark {
     points: Vec<(i32, i32)>,
     size: i32,
     label: String,
+    bold: bool,
     turn: i32,
     image: Option<Rc<Canvas>>,
 }
@@ -107,7 +108,7 @@ impl Mark {
                 for (i, line) in self.label.lines().enumerate() {
                     let sz = 16 + self.size * 2;
                     let (x, y) = if self.turn != 0 { (0, 0) } else { a };
-                    c.text(line, rect(x, y + i as i32 * (sz + 4), c.w.max(c.h), sz + 4), sz, self.ink, true, false)
+                    c.text(line, rect(x, y + i as i32 * (sz + 4), c.w.max(c.h), sz + 4), sz, self.ink, self.bold, false)
                 }
                 if self.turn != 0 {
                     c.rotate_text(0, 0, 0)
@@ -185,7 +186,7 @@ struct Preview {
     result: Canvas,
 }
 const EFFECTS: [&str; 9] = ["亮度", "对比度", "饱和度", "黑白", "反相", "高对比", "复古", "暖色", "模糊"];
-pub const BAR_NAMES: [&str; 13] = [
+pub const BAR_NAMES: [&str; 30] = [
     "选区",
     "矩形",
     "椭圆",
@@ -197,9 +198,62 @@ pub const BAR_NAMES: [&str; 13] = [
     "撤销",
     "重做",
     "长截图 / 调色",
-    "贴图",
+    "钉图",
     "另存为",
+    "直线",
+    "高亮",
+    "模糊",
+    "折线",
+    "多边形",
+    "橡皮擦",
+    "白板",
+    "选区尺寸",
+    "调色 / 滤镜",
+    "插入图片",
+    "旋转",
+    "翻转",
+    "调整输出尺寸",
+    "快速保存",
+    "打印",
+    "恢复原图",
+    "滤镜",
 ];
+/// 原有工具编号保持不变，绘制和折叠菜单统一按此映射，防止排序后点错工具。
+pub fn bar_action(id: usize, editing: bool) -> Act {
+    match id {
+        0..=6 => Act::Mark([0, 1, 2, 4, 5, 7, 8][id]),
+        7 => Act::More,
+        8 => Act::UndoMark,
+        9 => Act::RedoMark,
+        10 => {
+            if editing {
+                Act::Tool(1)
+            } else {
+                Act::Scroll
+            }
+        }
+        11 => Act::Pin,
+        12 => Act::Save,
+        13..=19 => Act::Mark([3, 6, 9, 11, 13, 12, 10][id - 13]),
+        20 => Act::Size,
+        21 => {
+            if editing {
+                Act::Tool(2)
+            } else {
+                Act::Tool(1)
+            }
+        }
+        22 => Act::Tool(4),
+        23 => Act::Tool(5),
+        24 => Act::Tool(7),
+        25 => Act::Tool(3),
+        26 => Act::Quick,
+        27 => Act::Print,
+        28 => Act::Reset,
+        29 => Act::Tool(2),
+        _ => Act::None,
+    }
+}
 pub struct Editor {
     pub bar_order: Vec<usize>,
     pub bar_position: Option<(i32, i32)>,
@@ -213,6 +267,9 @@ pub struct Editor {
     pub tool: usize,
     pub color: usize,
     pub size: i32,
+    bold: bool,
+    // 各类工具分别保留本次编辑的宽度，调大文字不影响下一次画线。
+    widths: [i32; 14],
     pub white: bool,
     pub editing: bool,
     pub guide: bool,
@@ -227,9 +284,19 @@ pub struct Editor {
     moving: Option<(usize, Mark)>,
     pub lens: bool,
     pub pick_only: bool,
+    /// 取色反馈单独绘制，不受文字提醒开关影响，也不进入导出图。
+    pub picked: Option<(u32, String, bool)>,
     /// 从长截图入口开始时，首次有效框选后直接切换到滚动采集。
     pub scroll_pick: bool,
     pub elements: bool,
+    pub regions: Vec<Area>,
+    pub region_at: Option<(i32, i32)>,
+    pub region_index: usize,
+    cell: Option<Area>,
+    // 繁忙的辅助功能提供程序可能延迟返回。只允许一个任务，像素识别独立工作。
+    probe: Option<std::thread::JoinHandle<Vec<Area>>>,
+    probe_at: (i32, i32),
+    probe_ticks: u8,
     pub screen: Area,
     pub parents: Vec<HWND>,
     pub pointer_image: Option<(Area, Canvas)>,
@@ -254,7 +321,7 @@ impl Editor {
     pub fn new(source: Canvas, editing: bool) -> Self {
         let area = if editing { source.area() } else { Area::default() };
         Self {
-            bar_order: (0..13).collect(),
+            bar_order: crate::model::default_toolbar(),
             bar_position: None,
             bar_drag: None,
             crosshair: true,
@@ -268,6 +335,8 @@ impl Editor {
             tool: if editing { 1 } else { 0 },
             color: 0,
             size: 3,
+            bold: true,
+            widths: [3; 14],
             editing,
             white: false,
             guide: true,
@@ -279,8 +348,16 @@ impl Editor {
             moving: None,
             lens: false,
             pick_only: false,
+            picked: None,
             scroll_pick: false,
             elements: false,
+            regions: vec![],
+            region_at: None,
+            region_index: 0,
+            cell: None,
+            probe: None,
+            probe_at: (0, 0),
+            probe_ticks: 0,
             screen: Area::default(),
             parents: vec![],
             pointer_image: None,
@@ -328,10 +405,79 @@ impl Editor {
     pub fn bounds(&self) -> Area {
         self.original.as_ref().map_or_else(|| self.source.area(), |(_, v)| *v)
     }
-    fn suggested(&self, p: (i32, i32)) -> Area {
+    /// 原生窗口先给出候选，停留后补入表格线和辅助功能边界。旧位置的结果绝不参与新点击。
+    /// 返回是否重绘、是否继续等待。每 40 毫秒检查一次，最多等待 800 毫秒。
+    pub fn refine(&mut self) -> io::Result<(bool, bool)> {
+        if self.editing || self.pick_only || !self.elements || self.scroll_pick || self.busy() || self.area.w != 0 {
+            return Ok((false, false));
+        }
+        let point = self.pointer;
+        if self.probe.as_ref().is_some_and(|job| job.is_finished()) {
+            let regions = self.probe.take().unwrap().join().map_err(|_| io::Error::other("窗口识别线程异常"))?;
+            if self.probe_at == point && self.region_at == Some(point) {
+                let chosen = self.regions.get(self.region_index).copied().filter(|_| self.region_index > 0);
+                for r in regions {
+                    if !self.regions.contains(&r) {
+                        self.regions.push(r)
+                    }
+                }
+                // 优先选格子，避免指针落在文字上时只框选金额。尊重等待期间手动滚轮选择。
+                self.regions.sort_by_key(|r| (self.cell != Some(*r), r.w * r.h));
+                if let Some(r) = chosen {
+                    self.region_index = self.regions.iter().position(|item| *item == r).unwrap_or_default();
+                }
+                return Ok((true, false));
+            }
+        }
+        if self.region_at == Some(point) && self.probe.is_some() {
+            self.probe_ticks = self.probe_ticks.saturating_add(1);
+            return Ok((false, self.probe_ticks < 20));
+        }
+        if self.region_at == Some(point) && self.probe_at == point {
+            return Ok((false, false));
+        }
+        self.regions.clear();
+        self.region_index = 0;
+        self.region_at = Some(point);
+        self.probe_ticks = 0;
+        let Some((i, &parent)) = self.candidates.iter().enumerate().find(|(_, r)| r.hit(point.0, point.1)) else {
+            return Ok((false, false));
+        };
+        self.cell = bordered_region(&self.source, parent, point);
+        if let Some(r) = self.cell {
+            self.regions.push(r);
+        }
+        if let Some(&h) = self.parents.get(i) {
+            let child = native::child_bounds(h, self.screen, point, parent, false);
+            if child != parent && !self.regions.contains(&child) {
+                self.regions.push(child);
+            }
+            if !h.is_null() && self.probe.is_none() {
+                self.probe_at = point;
+                let hwnd = h as usize;
+                let screen = self.screen;
+                self.probe = Some(
+                    std::thread::Builder::new()
+                        .name("snap-bounds".into())
+                        .spawn(move || native::accessible_regions(hwnd, screen, point, parent))?,
+                );
+            }
+        }
+        if !self.regions.contains(&parent) {
+            self.regions.push(parent);
+        }
+        self.regions.sort_by_key(|r| (self.cell != Some(*r), r.w * r.h));
+        Ok((true, self.probe.is_some()))
+    }
+    pub fn suggested(&self, p: (i32, i32)) -> Area {
         let Some((i, &parent)) = self.candidates.iter().enumerate().find(|(_, a)| a.hit(p.0, p.1)) else {
             return Area::default();
         };
+        if self.elements && self.region_at == Some(p) {
+            if let Some(&r) = self.regions.get(self.region_index).filter(|r| r.hit(p.0, p.1)) {
+                return r;
+            }
+        }
         if self.elements || self.scroll_pick {
             if let Some(&h) = self.parents.get(i) {
                 return native::child_bounds(h, self.screen, p, parent, self.scroll_pick && !self.elements);
@@ -559,6 +705,9 @@ impl Editor {
             self.selected = None
         }
         self.tool = tool;
+        if let Some(width) = self.widths.get(tool) {
+            self.size = *width;
+        }
         self.flash.clear();
         if matches!(tool, 11 | 13) {
             self.flash = "单击添加顶点，双击或 Enter 完成".into()
@@ -606,6 +755,7 @@ impl Editor {
             size: 1,
             points: vec![(x, y), (x + box_.w, y + box_.h)],
             label: String::new(),
+            bold: self.bold,
             turn: 0,
             image: Some(Rc::new(img)),
         });
@@ -656,18 +806,34 @@ impl Editor {
             }
         }
     }
+    /// 按当前选中的标注调整，否则只改变接下来新建的笔画。
     pub fn width(&mut self, delta: i32) {
-        if let Some(i) = self.selected.filter(|&i| self.marks[i].kind != 14) {
-            let size = (self.marks[i].size + delta).clamp(1, 48);
-            if size != self.marks[i].size {
-                self.remember();
-                self.marks[i].size = size
-            }
-            self.size = size;
-        } else {
-            self.size = (self.size + delta).clamp(1, 48)
+        let kind = self.selected.map_or(self.tool, |i| self.marks[i].kind);
+        if !matches!(kind, 1..=9 | 11 | 13) {
+            return;
         }
-        self.flash = format!("粗细 {} px", self.size)
+        let current = self.selected.map_or(self.size, |i| self.marks[i].size);
+        let size = (current + delta).clamp(1, 48);
+        if let Some(i) = self.selected.filter(|_| size != current) {
+            self.remember();
+            self.marks[i].size = size;
+        }
+        self.widths[kind] = size;
+        if self.tool == kind {
+            self.size = size
+        }
+        if let Some(m) = &mut self.pending {
+            m.size = size
+        }
+    }
+    pub fn toggle_bold(&mut self) {
+        if let Some(i) = self.selected.filter(|&i| self.marks[i].kind == 7) {
+            self.remember();
+            self.marks[i].bold = !self.marks[i].bold;
+            self.bold = self.marks[i].bold;
+        } else {
+            self.bold = !self.bold
+        }
     }
     /// 命中四角和四边。使用拖动起点计算每帧位置，避免来回移动造成累计舍入误差。
     fn edge(r: Area, (x, y): (i32, i32)) -> Option<(i32, i32)> {
@@ -762,6 +928,7 @@ impl Editor {
                 size: self.size,
                 points: vec![],
                 label: String::new(),
+                bold: self.bold,
                 turn: 0,
                 image: None,
             });
@@ -787,6 +954,7 @@ impl Editor {
             points: vec![pos],
             size: self.size,
             label,
+            bold: self.bold,
             turn: 0,
             image: None,
         });
@@ -838,9 +1006,7 @@ impl Editor {
         }
     }
     pub fn end(&mut self, p: (i32, i32)) {
-        if self.start.is_none() {
-            return;
-        }
+        let Some(origin) = self.start else { return };
         self.drag(p);
         if let Some((before, _, _)) = self.region_drag.take() {
             let after = self.area;
@@ -863,8 +1029,9 @@ impl Editor {
             self.start = None;
             return;
         }
-        if self.start.is_some() && self.pending.is_none() && self.area.w < 3 && self.area.h < 3 && !self.editing {
-            self.area = self.suggested(p);
+        if self.pending.is_none() && self.area.w < 3 && self.area.h < 3 && !self.editing {
+            // 单击时允许一两个像素的手抖，保持按下时看到的吸附范围。
+            self.area = self.suggested(origin);
             if self.area.w == 0 {
                 self.flash = "未识别到窗口，请拖动框选".into()
             }
@@ -920,6 +1087,7 @@ impl Editor {
                 label: String::new(),
                 size: a.clamp(1, 20),
                 kind: 9,
+                bold: false,
                 turn: 0,
                 image: None,
             };
@@ -1197,7 +1365,37 @@ impl Editor {
             mark.draw(c)
         }
     }
+    pub fn sampled_color(&self, rgb: bool) -> Option<(u32, String)> {
+        let (x, y) = self.pointer;
+        if !self.source.area().hit(x, y) {
+            return None;
+        }
+        let col = self.source.pixels()[(y * self.source.w + x) as usize];
+        let v = if rgb {
+            format!("rgb({}, {}, {})", col >> 16 & 255, col >> 8 & 255, col & 255)
+        } else {
+            format!("#{:06X}", col & 0xffffff)
+        };
+        Some((col, v))
+    }
     pub fn draw(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, dpi: f32) {
+        self.draw_content(c, hits, hot, dpi);
+        if let Some((color, value, ok)) = &self.picked {
+            let k = dpi.min(c.w as f32 / 360.).max(0.1);
+            c.scale(k);
+            let w = (c.w as f32 / k) as i32;
+            let h = (c.h as f32 / k) as i32;
+            let y = if self.pointer.1 as f32 > c.h as f32 * 0.72 { 74 } else { h - 73 };
+            let r = rect((w - 320) / 2, y, 320, 48);
+            c.rounded(r, 12, 0xfa172c42);
+            c.rounded(rect(r.x + 12, r.y + 10, 28, 28), 7, WHITE);
+            c.rounded(rect(r.x + 14, r.y + 12, 24, 24), 5, color | 0xff000000);
+            let status = if *ok { "已复制" } else { "复制失败" };
+            c.text(&format!("{status}    {value}"), rect(r.x + 48, r.y, 267, 48), 15, WHITE, true, true);
+            c.scale(1.);
+        }
+    }
+    fn draw_content(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, dpi: f32) {
         hits.clear();
         c.blit(&self.source, c.area());
         if let Some(p) = &self.preview {
@@ -1253,7 +1451,9 @@ impl Editor {
                     c.fill(a, 0x7709121d)
                 }
                 c.outline(suggested.inset(1), false, 3., 0xff2791ff);
-                let name = if self.elements {
+                let name = if self.elements && self.region_at == Some(self.pointer) && self.regions.len() > 1 {
+                    "智能吸附"
+                } else if self.elements {
                     "控件"
                 } else if self.scroll_pick {
                     "滚动区"
@@ -1276,7 +1476,7 @@ impl Editor {
             } else if self.scroll_pick {
                 "长截图    单击选取滚动区或拖动框选    Esc 取消"
             } else if self.elements {
-                "控件识别    Tab 切换窗口    拖动框选    Esc 取消"
+                "智能吸附   滚轮切换范围   Tab 整窗   拖动框选   C 取色"
             } else {
                 "单击窗口    Tab 选控件    拖动框选    C 取色    Esc 取消"
             };
@@ -1320,8 +1520,7 @@ impl Editor {
             return;
         }
         // 图片、指针和选区始终使用物理像素，只对工具条应用系统缩放。
-        let min_w = if self.previewing() { 842. } else { 604. };
-        let k = dpi.min(w as f32 / min_w).min(h as f32 / 210.).max(0.1);
+        let k = self.toolbar_scale(w, h, dpi);
         c.scale(k);
         c.dark = self.dark;
         self.toolbar(c, hits, hot, k);
@@ -1336,15 +1535,36 @@ impl Editor {
             )
         }
     }
+    /// 先收起靠后的扩展工具，保留基本标注、更多和输出入口的原始顺序。
+    pub fn visible_tools(&self, width: i32, dpi: f32) -> Vec<usize> {
+        let cap = (((width as f32 / dpi).round() as i32 - 85) / 35 - 2).max(13) as usize;
+        let mut order = self.bar_order.clone();
+        if self.editing && order.contains(&21) {
+            order.retain(|&id| id != 29)
+        }
+        while order.len() > cap {
+            if let Some(i) = order.iter().rposition(|&id| id >= 13) {
+                order.remove(i);
+            } else {
+                break;
+            }
+        }
+        order
+    }
+    pub fn toolbar_scale(&self, w: i32, h: i32, dpi: f32) -> f32 {
+        let min_w = if self.previewing() { 842. } else { 612. };
+        dpi.min(w as f32 / min_w).min(h as f32 / 210.).max(0.1)
+    }
     fn toolbar(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, k: f32) {
         let unit = |x: i32| (x as f32 / k).round() as i32;
         let (w, h) = (unit(c.w), unit(c.h));
         let selected = self.selected.map(|i| &self.marks[i]);
         let aux = selected.is_some()
-            || !matches!(self.tool, 0 | 8 | 9 | 12)
+            || !matches!(self.tool, 0 | 12)
             || !self.flash.is_empty()
             || !self.history_label.is_empty();
-        let bw = if self.previewing() { 1012.min(w - 14) } else { (self.bar_order.len() as i32 + 2) * 35 + 62 };
+        let visible = self.visible_tools(c.w, k);
+        let bw = if self.previewing() { 1012.min(w - 14) } else { (visible.len() as i32 + 2) * 35 + 62 };
         let bh = if self.previewing() { 94 } else { 48 };
         let mut x = (unit(self.area.x + self.area.w) - bw).clamp(7, (w - 7 - bw).max(7));
         let bottom = unit(self.area.y + self.area.h);
@@ -1422,33 +1642,52 @@ impl Editor {
                 c.rounded(rect(x + dx, y + dy, 3, 3), 1, MUTED)
             }
         }
-        let extra = if !self.editing { Act::Scroll } else { Act::Tool(1) };
-        let tools = [
-            (Act::Mark(0), "选区  V"),
-            (Act::Mark(1), "矩形  F"),
-            (Act::Mark(2), "椭圆  O"),
-            (Act::Mark(4), "箭头  A"),
-            (Act::Mark(5), "画笔  B"),
-            (Act::Mark(7), "文字  T"),
-            (Act::Mark(8), "马赛克  M"),
-            (Act::More, "更多工具"),
-            (Act::UndoMark, "撤销  Ctrl+Z"),
-            (Act::RedoMark, "重做  Ctrl+Y"),
-            (extra, if self.editing { "调色" } else { "滚动长截图  L" }),
-            (Act::Pin, "贴图  F3"),
-            (Act::Save, "另存为  Ctrl+S"),
-            (Act::Close, if self.long_mode { "返回  Esc" } else { "取消  Esc" }),
-            (output, title),
-        ];
-        for id in self.bar_order.iter().copied().chain([13, 14]) {
-            let (a, label) = tools[id];
-            if matches!(id, 8 | 10 | 13) {
+        for id in visible.iter().copied().chain([30, 31]) {
+            let a = match id {
+                30 => Act::Close,
+                31 => output,
+                _ => bar_action(id, self.editing),
+            };
+            let label = match id {
+                0 => "选区  V",
+                1 => "矩形  F",
+                2 => "椭圆  O",
+                3 => "箭头  A",
+                4 => "画笔  B",
+                5 => "文字  T",
+                6 => "马赛克  M",
+                8 => "撤销  Ctrl+Z",
+                9 => "重做  Ctrl+Y",
+                10 if self.editing => "调色",
+                10 => "滚动长截图  L",
+                11 => "钉到桌面  F3",
+                12 => "另存为  Ctrl+S",
+                13 => "直线  I",
+                14 => "高亮  H",
+                15 => "局部模糊  G",
+                16 => "折线  P",
+                18 => "橡皮擦  E",
+                19 => "白板  W",
+                21 if self.editing => "滤镜",
+                21 => "调色",
+                22 => "插入图片  Ctrl+O",
+                23 => "顺时针旋转 90°",
+                24 => "水平翻转",
+                26 => "快速保存  Ctrl+Shift+S",
+                27 => "打印  Ctrl+P",
+                30 if self.long_mode => "返回  Esc",
+                30 => "取消  Esc",
+                31 => title,
+                _ => BAR_NAMES[id],
+            };
+            if matches!(id, 8 | 10 | 30) {
                 c.fill(rect(left + 4, y + 13, 1, 22), HAIR);
                 left += 11;
             }
             let r = rect(left, y + 7, 34, 34);
-            let active =
-                a == Act::Mark(self.tool) || a == Act::More && (matches!(self.tool, 3 | 6 | 9..=13) || self.white);
+            let active = a == Act::Mark(self.tool)
+                || a == Act::Mark(10) && self.white
+                || a == Act::More && !visible.iter().any(|&j| bar_action(j, self.editing) == Act::Mark(self.tool));
             let enabled = match a {
                 Act::UndoMark => !self.undo.is_empty() || self.pending.is_some(),
                 Act::RedoMark => !self.redo.is_empty(),
@@ -1461,11 +1700,12 @@ impl Editor {
             left += 35;
         }
         let bar_y = if below { y + bh + 6 } else { y - 46 };
-        let x = x.min(w - 353).max(7);
-        let bw = bw.max(350).min(w - x - 7);
+        let x = x.min(w - 542).max(7);
+        let bw = bw.max(535).min(w - x - 7);
         let kind = selected.map_or(self.tool, |v| v.kind);
         let colors = matches!(kind, 1..=7 | 11 | 13);
-        if selected.is_some() || colors {
+        let adjustable = colors || matches!(kind, 8 | 9);
+        if selected.is_some() || adjustable {
             let actions = [
                 (Act::Edit, "修改文字  F2"),
                 (Act::RotateText, "旋转文字  Ctrl+R"),
@@ -1480,7 +1720,11 @@ impl Editor {
             } else {
                 3
             };
-            let width = 16 + if colors { 154 } else { 0 } + n * 34;
+            let width = 16
+                + if colors { 154 } else { 0 }
+                + if adjustable { 148 } else { 0 }
+                + if kind == 7 { 36 } else { 0 }
+                + n * 34;
             let mut bx = x + 8;
             c.card(rect(x, bar_y, width, 40));
             hits.push((rect(x, bar_y, width, 40), Act::Toolbar));
@@ -1495,6 +1739,36 @@ impl Editor {
                     bx += 25
                 }
                 bx += 4;
+            }
+            if adjustable {
+                let amount = selected.map_or(self.size, |m| m.size);
+                let value = match kind {
+                    7 => format!("字号 {}", 16 + amount * 2),
+                    8 | 9 => format!("强度 {amount}"),
+                    6 => format!("{} px", amount * 5),
+                    _ => format!("{} px", amount),
+                };
+                c.fill(rect(bx, bar_y + 8, 1, 24), HAIR);
+                bx += 6;
+                button(c, hits, Act::Width(-1), rect(bx, bar_y + 5, 31, 30), "−", false, hot);
+                c.text(&value, rect(bx + 31, bar_y, 72, 40), 13, INK, true, true);
+                button(c, hits, Act::Width(1), rect(bx + 103, bar_y + 5, 31, 30), "＋", false, hot);
+                bx += 142;
+                if kind == 7 {
+                    button(
+                        c,
+                        hits,
+                        Act::Bold,
+                        rect(bx, bar_y + 5, 31, 30),
+                        "B",
+                        selected.map_or(self.bold, |m| m.bold),
+                        hot,
+                    );
+                    if hot == Act::Bold {
+                        hint = Some((rect(bx, bar_y + 5, 31, 30), "文字加粗"))
+                    }
+                    bx += 36;
+                }
             }
             for &(a, label) in actions.iter().skip((5 - n) as usize) {
                 let r = rect(bx, bar_y + 4, 32, 32);
@@ -1521,8 +1795,11 @@ impl Editor {
             c.rounded(r, 7, INK);
             c.text(label, r, 13, WHITE, false, true)
         } else if !self.flash.is_empty() || !self.history_label.is_empty() {
-            let a =
-                if selected.is_some() || colors { rect(x + 350, bar_y, bw - 350, 36) } else { rect(x, bar_y, bw, 36) };
+            let a = if selected.is_some() || adjustable {
+                rect(x, if below { (y - 41).max(5) } else { (y + bh + 6).min(h - 41) }, bw, 36)
+            } else {
+                rect(x, bar_y, bw, 36)
+            };
             c.rounded(a, 8, INK);
             c.text(if self.flash.is_empty() { &self.history_label } else { &self.flash }, a, 13, WHITE, false, true)
         }
@@ -1575,6 +1852,88 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
             line(c, &[(11, 11), (17, 18)])
         }
         Act::Mark(1) | Act::Mark(2) => c.outline(rect(x + 2, y + 3, 16, 14), a == Act::Mark(2), 1.9, color),
+        Act::Mark(3) => {
+            line(c, &[(3, 17), (17, 3)]);
+            for (a, b) in [(1, 15), (15, 1)] {
+                c.rounded(rect(x + a, y + b, 4, 4), 2, color)
+            }
+        }
+        Act::Mark(6) => {
+            line(c, &[(4, 12), (14, 2), (18, 6), (8, 16), (4, 12), (2, 16), (6, 16)]);
+            c.fill(rect(x + 1, y + 18, 18, 2), 0xffe8aa1b);
+        }
+        Act::Mark(9) => {
+            line(c, &[(10, 1), (4, 9), (3, 13), (5, 17), (10, 19), (15, 17), (17, 13), (16, 9), (10, 1)]);
+            for i in 0..3 {
+                c.rounded(rect(x + 6 + i * 3, y + 10 + i, 2, 3), 1, color);
+            }
+        }
+        Act::Mark(11) | Act::Mark(13) => {
+            let points = if a == Act::Mark(11) {
+                [(2, 16), (7, 6), (12, 13), (18, 3)]
+            } else {
+                [(2, 8), (10, 2), (18, 9), (12, 17)]
+            };
+            line(c, &points);
+            if a == Act::Mark(13) {
+                line(c, &[points[3], points[0]])
+            }
+            for (u, v) in points {
+                c.rounded(rect(x + u - 2, y + v - 2, 4, 4), 2, color)
+            }
+        }
+        Act::Mark(12) => {
+            line(c, &[(2, 13), (12, 3), (18, 9), (9, 18), (7, 18), (2, 13)]);
+            line(c, &[(6, 9), (12, 15)]);
+            line(c, &[(7, 18), (18, 18)])
+        }
+        Act::Mark(10) => {
+            c.outline(rect(x + 1, y + 2, 18, 12), false, 1.8, color);
+            line(c, &[(10, 14), (10, 18)]);
+            line(c, &[(6, 18), (14, 18)]);
+        }
+        Act::Size => {
+            line(c, &[(1, 6), (14, 6), (14, 19)]);
+            line(c, &[(6, 1), (6, 14), (19, 14)]);
+        }
+        Act::Tool(2) => {
+            for (u, v) in [(5, 1), (1, 9), (9, 9)] {
+                c.outline(rect(x + u, y + v, 10, 10), true, 1.45, color)
+            }
+        }
+        Act::Tool(3) => {
+            c.outline(rect(x + 2, y + 2, 16, 16), false, 1.5, color);
+            line(c, &[(6, 14), (14, 6), (9, 6)]);
+            line(c, &[(14, 6), (14, 11)])
+        }
+        Act::Tool(4) => {
+            c.outline(rect(x + 1, y + 2, 18, 16), false, 1.6, color);
+            line(c, &[(2, 15), (7, 9), (11, 13), (14, 10), (18, 15)]);
+            c.rounded(rect(x + 12, y + 5, 3, 3), 2, color)
+        }
+        Act::Tool(5) | Act::Reset => {
+            line(c, &[(4, 6), (7, 3), (12, 2), (16, 5), (18, 10), (16, 15), (11, 18), (6, 17), (3, 14)]);
+            if a == Act::Reset {
+                line(c, &[(3, 1), (3, 7), (9, 7)])
+            } else {
+                line(c, &[(18, 3), (18, 10), (12, 9)])
+            }
+        }
+        Act::Tool(7) => {
+            line(c, &[(2, 16), (7, 4), (7, 16), (2, 16)]);
+            line(c, &[(18, 16), (13, 4), (13, 16), (18, 16)]);
+            line(c, &[(10, 1), (10, 19)])
+        }
+        Act::Quick => {
+            line(c, &[(2, 2), (15, 2), (18, 5), (18, 18), (2, 18), (2, 2)]);
+            c.outline(rect(x + 6, y + 10, 8, 8), false, 1.6, color);
+            line(c, &[(6, 2), (6, 6), (13, 6), (13, 2)]);
+        }
+        Act::Print => {
+            line(c, &[(5, 14), (1, 14), (1, 7), (19, 7), (19, 14), (15, 14)]);
+            c.outline(rect(x + 5, y + 11, 10, 8), false, 1.6, color);
+            line(c, &[(5, 7), (5, 1), (15, 1), (15, 7)])
+        }
         Act::Mark(4) => {
             line(c, &[(3, 17), (17, 3)]);
             line(c, &[(7, 3), (17, 3), (17, 13)]);
@@ -1661,6 +2020,99 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
         _ => {}
     }
 }
+/// 在冻结图像中找出包围鼠标的四条连续边。短字形和单根分隔线不算闭合单元格。
+pub fn bordered_region(source: &Canvas, bounds: Area, (px, py): (i32, i32)) -> Option<Area> {
+    if !bounds.hit(px, py)
+        || bounds.w < 18
+        || bounds.h < 12
+        || bounds.x < 0
+        || bounds.y < 0
+        || bounds.x + bounds.w > source.w
+        || bounds.y + bounds.h > source.h
+    {
+        return None;
+    }
+    let pixels = source.pixels();
+    let at = |x: i32, y: i32| pixels[(y * source.w + x) as usize];
+    let contrast =
+        |a: u32, b: u32| [0, 8, 16].iter().any(|shift| ((a >> *shift) & 255u32).abs_diff((b >> *shift) & 255u32) >= 17);
+    let mut edges = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (dir, edge) in edges.iter_mut().enumerate() {
+        let horizontal = dir >= 2;
+        let (o, limit, center, low, high) = if horizontal {
+            (py, if dir == 2 { bounds.y } else { bounds.y + bounds.h - 1 }, px, bounds.x, bounds.x + bounds.w - 1)
+        } else {
+            (px, if dir == 0 { bounds.x } else { bounds.x + bounds.w - 1 }, py, bounds.y, bounds.y + bounds.h - 1)
+        };
+        let sign = if dir % 2 == 0 { -1 } else { 1 };
+        let start = (center - 8).max(low);
+        let end = (center + 8).min(high);
+        for d in 1..=(limit - o).abs().min(if horizontal { 750 } else { 1200 }) {
+            let a = o + d * sign;
+            let mut n = 0;
+            for b in start..=end {
+                let (p, q) = if horizontal { (at(b, a), at(b, a - sign)) } else { (at(a, b), at(a - sign, b)) };
+                if contrast(p, q) {
+                    n += 1
+                }
+                if b - start + 1 - n > (end - start + 1) / 3 {
+                    break;
+                }
+            }
+            if n * 3 >= (end - start + 1) * 2 && edge.last().is_none_or(|last: &i32| last.abs_diff(a) > 2) {
+                edge.push(a);
+                if edge.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if edge.is_empty() {
+            return None;
+        }
+    }
+    let continuous = |line: i32, start: i32, end: i32, horizontal: bool, sign: i32| {
+        let span = end - start - 1;
+        if span < 6 {
+            return false;
+        }
+        let n = span.min(48);
+        let mut found = 0;
+        for i in 0..n {
+            let p = start + 1 + i * span / n;
+            if if horizontal {
+                contrast(at(p, line), at(p, line + sign))
+            } else {
+                contrast(at(line, p), at(line + sign, p))
+            } {
+                found += 1
+            }
+        }
+        found * 10 >= n * 8
+    };
+    let mut best = None;
+    for &l in &edges[0] {
+        for &r in &edges[1] {
+            if r - l < 18 {
+                continue;
+            }
+            for &t in &edges[2] {
+                for &b in &edges[3] {
+                    if b - t < 12 || best.is_some_and(|a: Area| a.w * a.h <= (r - l + 1) * (b - t + 1)) {
+                        continue;
+                    }
+                    if continuous(l, t, b, false, 1)
+                        && continuous(r, t, b, false, -1)
+                        && continuous(t, l, r, true, 1)
+                        && continuous(b, l, r, true, -1)
+                    {
+                        best = Some(rect(l, t, r - l + 1, b - t + 1))
+                    }
+                }
+            }
+        }
+    }
+    best
+}
 fn handles(c: &mut Canvas, r: Area) {
     for x in [r.x, r.x + r.w / 2, r.x + r.w] {
         for y in [r.y, r.y + r.h / 2, r.y + r.h] {
@@ -1723,6 +2175,97 @@ fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32, avoi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snap_grid_respects_drag_and_toolbar_capacity() {
+        let _rt = Runtime::start().unwrap();
+        let mut src = Canvas::new(1280, 720).unwrap();
+        src.clear(WHITE);
+        assert_eq!(bordered_region(&src, src.area(), (110, 60)), None);
+        for x in [32, 142, 252] {
+            src.fill(rect(x, 41, 1, 65), 0xffd8dce0)
+        }
+        for y in [41, 73, 105] {
+            src.fill(rect(32, y, 221, 1), 0xffd8dce0)
+        }
+        // GDI+ 抗锯齿会把一条线分布在相邻像素，允许视觉边界偏一像素。
+        let soft = bordered_region(&src, src.area(), (110, 60)).unwrap();
+        assert!(
+            soft.x.abs_diff(32) <= 1
+                && soft.y.abs_diff(41) <= 1
+                && soft.w.abs_diff(111) <= 1
+                && soft.h.abs_diff(33) <= 1
+        );
+        // 精确的单像素网格则要求四边与源像素完全重合。
+        src.clear(WHITE);
+        let pixels = src.data();
+        for y in 41..=105 {
+            for x in 32..=252 {
+                if [32, 142, 252].contains(&x) || [41, 73, 105].contains(&y) {
+                    pixels[y * 1280 + x] = 0xffd8dce0;
+                }
+            }
+        }
+        let mut ed = Editor::new(src, false);
+        ed.candidates = vec![ed.bounds()];
+        ed.elements = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        ed.probe_at = (74, 85);
+        ed.probe = Some(std::thread::spawn(move || {
+            rx.recv().unwrap();
+            vec![rect(100, 45, 30, 25)]
+        }));
+        ed.pointer = (110, 60);
+        assert_eq!(ed.refine().unwrap(), (true, true));
+        assert_eq!(ed.suggested(ed.pointer), rect(32, 41, 111, 33));
+        assert_eq!(ed.refine().unwrap(), (false, true));
+        tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ed.probe.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(ed.refine().unwrap(), (true, false));
+        assert!(!ed.regions.contains(&rect(100, 45, 30, 25)));
+        ed.begin(ed.pointer, String::new());
+        ed.end((111, 61));
+        assert_eq!(ed.area, rect(32, 41, 111, 33));
+        ed.area = Area::default();
+        ed.begin(ed.pointer, String::new());
+        ed.end((213, 165));
+        assert_eq!(ed.area, rect(110, 60, 103, 105));
+        assert_eq!(ed.visible_tools(1920, 1.5).len(), BAR_NAMES.len());
+        let narrow = ed.visible_tools(800, 1.25);
+        assert!((0..13).all(|id| narrow.contains(&id)) && narrow.len() < BAR_NAMES.len());
+    }
+    #[test]
+    fn widths_are_independent_and_editable() {
+        let _rt = Runtime::start().unwrap();
+        let mut ed = Editor::new(Canvas::new(800, 400).unwrap(), true);
+        ed.choose(5);
+        ed.width(3);
+        ed.choose(4);
+        assert_eq!(ed.size, 3);
+        ed.width(5);
+        ed.begin((140, 80), String::new());
+        ed.end((326, 142));
+        ed.width(2);
+        assert_eq!(ed.marks[0].size, 10);
+        ed.undo();
+        assert_eq!(ed.marks[0].size, 8);
+        ed.choose(5);
+        assert_eq!(ed.size, 6);
+        ed.choose(7);
+        ed.width(4);
+        ed.toggle_bold();
+        ed.begin((200, 265), "文字".into());
+        ed.end((200, 265));
+        assert_eq!(ed.marks[1].size, 7);
+        assert!(!ed.marks[1].bold);
+        ed.toggle_bold();
+        assert!(ed.marks[1].bold);
+        ed.width(80);
+        assert_eq!(ed.marks[1].size, 48);
+    }
     #[test]
     fn guides_and_dark_toolbar_do_not_modify_the_export() {
         let _rt = Runtime::start().unwrap();

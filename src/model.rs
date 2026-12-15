@@ -221,6 +221,12 @@ pub struct State {
     pub capture_key: u32,
     pub shortcut_mod: u32,
     pub capture_mod: u32,
+    /// 除挂架和截图外的全局组合，沿用原搜索和贴图键。键值为 0 表示未绑定。
+    pub extra_keys: [(u32, u32); 14],
+}
+/// 优先排列绘图和输出工具。保留原编号，旧版自定义顺序不受升级影响。
+pub fn default_toolbar() -> Vec<usize> {
+    vec![0, 1, 2, 13, 3, 5, 4, 14, 6, 15, 18, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 8, 9, 10, 11, 12]
 }
 impl Default for State {
     fn default() -> Self {
@@ -230,7 +236,7 @@ impl Default for State {
             scene: 0,
             theme: 0,
             appearance: 0,
-            toolbar: (0..13).collect(),
+            toolbar: default_toolbar(),
             crosshair: true,
             lens: true,
             shot_preview: true,
@@ -282,10 +288,58 @@ impl Default for State {
             capture_key: 83,
             shortcut_mod: 3,
             capture_mod: 3,
+            extra_keys: [
+                (32, 3),
+                (86, 3),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
         }
     }
 }
+pub const SHORTCUTS: [(&str, usize); 16] = [
+    ("展开挂架", 14),
+    ("区域截图", 1),
+    ("搜索全部", 13),
+    ("剪贴板贴图", 6),
+    ("滚动长截图", 15),
+    ("取色", 5),
+    ("全屏截图", 2),
+    ("上次选区", 3),
+    ("白板", 4),
+    ("显隐贴图", 9),
+    ("管理贴图", 11),
+    ("快捷操作", 0),
+    ("偏好设置", 12),
+    ("显示贴图", 7),
+    ("隐藏贴图", 8),
+    ("解除穿透", 10),
+];
 impl State {
+    pub fn hotkey(&self, index: usize) -> (u32, u32) {
+        match index {
+            0 => (self.shortcut_key, self.shortcut_mod),
+            1 => (self.capture_key, self.capture_mod),
+            _ => self.extra_keys[index - 2],
+        }
+    }
+    pub fn set_hotkey(&mut self, index: usize, binding: (u32, u32)) {
+        match index {
+            0 => (self.shortcut_key, self.shortcut_mod) = binding,
+            1 => (self.capture_key, self.capture_mod) = binding,
+            _ => self.extra_keys[index - 2] = binding,
+        }
+    }
     pub fn rack(&self) -> &Scene {
         &self.scenes[self.scene]
     }
@@ -471,7 +525,7 @@ impl State {
         self.appearance = self.appearance.min(2);
         self.scroll_speed = self.scroll_speed.min(2);
         let mut seen = HashSet::new();
-        self.toolbar.retain(|&id| id < 13 && seen.insert(id));
+        self.toolbar.retain(|&id| id < crate::editor::BAR_NAMES.len() && seen.insert(id));
         for id in [0, 7] {
             if !seen.contains(&id) {
                 self.toolbar.push(id);
@@ -551,7 +605,13 @@ impl State {
             if json["version"].as_u64() != Some(2) || !json["scenes"].is_array() {
                 return Err(io::Error::other("请选择晾衣架配置文件"));
             }
-            serde_json::from_value(json)?
+            // 仅对旧版原始工具栏补齐新图标。新版手动精简为同样顺序时也应保留。
+            let legacy = json.get("extra_keys").is_none();
+            let mut restored: Self = serde_json::from_value(json)?;
+            if legacy && restored.toolbar.iter().copied().eq(0..13) {
+                restored.toolbar = default_toolbar();
+            }
+            restored
         };
         if import {
             // 通过备份导入时不继承自动清理，需在本机重新选择。
@@ -867,6 +927,28 @@ mod tests {
         assert_eq!(state.images, [r"D:\外部\截图_1300.png"]);
         assert_eq!(state.texts.len(), 3);
         assert_eq!(state.scenes[1].locate(&list[2]), Some((0, 0)));
+    }
+    #[test]
+    fn migrate_toolbar_only_once_and_restore_all_bindings() {
+        let mut state = State { toolbar: (0..13).collect(), ..State::default() };
+        let file = std::env::temp_dir().join(format!("ClothesRack-keys-{}-{}.json", std::process::id(), now()));
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy.as_object_mut().unwrap().remove("extra_keys");
+        std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let migrated = State::read(&file, false).unwrap();
+        assert_eq!(migrated.toolbar, default_toolbar());
+        assert_eq!(migrated.hotkey(2), (32, 3));
+        assert_eq!(migrated.hotkey(3), (86, 3));
+        for i in 0..SHORTCUTS.len() {
+            state.set_hotkey(i, (65 + i as u32, 6))
+        }
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let restored = State::read(&file, false).unwrap();
+        assert_eq!(restored.toolbar, state.toolbar);
+        for i in 0..SHORTCUTS.len() {
+            assert_eq!(restored.hotkey(i), (65 + i as u32, 6))
+        }
+        std::fs::remove_file(file).unwrap();
     }
     #[test]
     fn preferences_compatibility_and_toolbar_bounds() {

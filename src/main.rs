@@ -13,7 +13,7 @@ mod update;
 mod verify;
 use desk::{hit, Act, Page, Ui};
 use editor::Editor;
-use model::{now, stretch, wide, Item, Rod, Scene, State, CAPACITY, MATERIALS, MAX_ROPES};
+use model::{now, stretch, wide, Item, Rod, Scene, State, CAPACITY, MATERIALS, MAX_ROPES, SHORTCUTS};
 use native::*;
 use paint::{rect, Area, Canvas, INK, WHITE};
 use pin::{release_mouse, Pin};
@@ -45,6 +45,8 @@ const SHOT: usize = 20;
 const CLEAN: usize = 21;
 const AUTO_SCROLL: usize = 22;
 const RECOVER: usize = 23;
+const PICKED: usize = 24;
+const SNAP: usize = 25;
 const DEFER: usize = 7;
 const SNIP: usize = 8;
 const CACHE: usize = 9;
@@ -162,7 +164,7 @@ fn run() -> io::Result<()> {
         transfer::revoke(app.h);
         tray(app.h, ico, false);
         RemoveClipboardFormatListener(app.h);
-        for id in 1..=7 {
+        for id in 1..=SHORTCUTS.len() as i32 + 7 {
             UnregisterHotKey(app.h, id);
         }
         let pending = app.pending_update.take().filter(|_| !app.pins_dirty);
@@ -566,25 +568,25 @@ impl App {
     fn sync(&mut self) {
         unsafe {
             self.ui.startup = startup(None);
-            self.ui.conflict = false;
-            for id in 1..=4 {
-                UnregisterHotKey(self.h, id);
+            // 5 到 7 是长截图期间临时使用的按键。全局入口从 8 起独立注册。
+            self.ui.conflicts = 0;
+            for i in 0..SHORTCUTS.len() {
+                UnregisterHotKey(self.h, i as i32 + 8);
             }
             if self.s.shortcuts {
-                for (id, key, mods) in [
-                    (1, self.s.shortcut_key, self.s.shortcut_mod),
-                    (2, self.s.capture_key, self.s.capture_mod),
-                    (3, 32, 3),
-                    (4, 86, 3),
-                ] {
-                    if (1..=254).contains(&key)
-                        && mods <= 15
-                        && RegisterHotKey(self.h, id, mods | MOD_NOREPEAT, key) == 0
+                for i in 0..SHORTCUTS.len() {
+                    let (key, mods) = self.s.hotkey(i);
+                    if key != 0
+                        && (key > 254
+                            || mods > 15
+                            || RegisterHotKey(self.h, i as i32 + 8, mods | MOD_NOREPEAT, key) == 0)
                     {
-                        self.ui.conflict = true
+                        self.ui.conflicts |= 1 << i;
+                        records::log(&self.root, &format!("全局快捷键注册失败 入口={i} 错误={}", GetLastError()));
                     }
                 }
             }
+            self.ui.conflict = self.ui.conflicts != 0;
             RemoveClipboardFormatListener(self.h);
             self.read_cancelled = true;
             self.notified = GetClipboardSequenceNumber();
@@ -786,6 +788,8 @@ impl App {
             unsafe { CancelWaitableTimer(self.frame_clock) };
         }
         self.timer(HOVER, 0);
+        self.timer(PICKED, 0);
+        self.timer(SNAP, 0);
         self.timer(CACHE, 10000);
         self.timer(PULSE, 85);
         if self.ui.thumbs > 6_000_000 {
@@ -867,6 +871,7 @@ impl App {
         }
         let animate = page == Page::Rack && self.ui.page != Page::Rack && self.drop_strip.is_none();
         self.close();
+        topmost(self.h, page == Page::Rack)?;
         self.ui.page = page;
         self.ui.index = 0;
         self.ui.query.clear();
@@ -1326,6 +1331,7 @@ impl App {
         }
         self.drag_entered = None;
         if let Some(r) = area {
+            topmost(self.h, true)?;
             let mut probe = Canvas::new(r.w, r.h)?;
             probe.clear(0x01000000);
             probe.present(self.h, r.x, r.y, 255)?;
@@ -1875,6 +1881,7 @@ impl App {
             }
         }
         if !preview {
+            self.stagger_pin(pin.hwnd);
             show(pin.hwnd, false)
         }
         self.pins.push(pin);
@@ -1882,6 +1889,56 @@ impl App {
             self.dirty_pins()
         }
         Ok(())
+    }
+    /// 同组多图错开放置，不移动用户已经摆好的窗口。
+    fn stagger_pin(&self, h: HWND) {
+        let a = pos(h);
+        let (work, dpi) = screen(a.x + a.w / 2, a.y + a.h / 2, true);
+        let step = (32. * dpi).round() as i32;
+        let occupied: Vec<_> = self
+            .pins
+            .iter()
+            .filter(|p| {
+                p.hwnd != h
+                    && !p.preview
+                    && p.group == self.group
+                    && p.scene == self.s.rack().id
+                    && unsafe { IsWindowVisible(p.hwnd) != 0 }
+            })
+            .map(|p| pos(p.hwnd))
+            .collect();
+        if occupied.is_empty() {
+            return;
+        }
+        let candidate = |x: i32, y: i32| {
+            (x.clamp(work.x, (work.x + work.w - a.w).max(work.x)), y.clamp(work.y, (work.y + work.h - a.h).max(work.y)))
+        };
+        let mut best = None;
+        let mut overlap = i64::MAX;
+        for (dx, dy) in
+            [(0, 0), (a.w + 10, 0), (-a.w - 10, 0), (0, a.h + 10), (0, -a.h - 10)].into_iter().chain((1..=12).flat_map(
+                |i| [(i * step, i * step), (-i * step, -i * step), (i * step, -i * step), (-i * step, i * step)],
+            ))
+        {
+            let (x, y) = candidate(a.x + dx, a.y + dy);
+            let coverage = occupied
+                .iter()
+                .map(|b| {
+                    ((x + a.w).min(b.x + b.w) - x.max(b.x)).max(0) as i64
+                        * ((y + a.h).min(b.y + b.h) - y.max(b.y)).max(0) as i64
+                })
+                .sum::<i64>();
+            if coverage < overlap {
+                overlap = coverage;
+                best = Some((x, y));
+                if coverage == 0 {
+                    break;
+                }
+            }
+        }
+        if let Some((x, y)) = best {
+            move_to(h, x, y)
+        }
     }
     fn paste(&mut self) -> io::Result<()> {
         match read_clip(false, true, true) {
@@ -2157,7 +2214,7 @@ impl App {
                 (26, "滚动长截图…", false),
                 (27, "找回刚取消的长图", self.recovery.is_some()),
                 (4, "延时 3 秒截图", false),
-                (5, "剪贴板贴图", false),
+                (5, "钉图 · 从剪贴板贴出", false),
                 (6, "管理贴图", false),
                 (0, "", false),
                 (7, "图片篮子", false),
@@ -2866,71 +2923,59 @@ impl App {
                 self.ui.startup = startup(Some(!self.ui.startup));
                 self.paint()?
             }
-            Act::Key | Act::CaptureKey => {
-                let k1 = format!("展开挂架   {}", desk::key_label(self.s.shortcut_key, self.s.shortcut_mod));
-                let k2 = format!("区域截图   {}", desk::key_label(self.s.capture_key, self.s.capture_mod));
-                let cmd = if a == Act::CaptureKey && self.s.shortcuts {
-                    2
+            Act::Key => {
+                self.ui.preferences = 4;
+                if p == Page::Settings {
+                    self.paint()?
                 } else {
-                    popup(
-                        self.h,
-                        &[
-                            (1, &k1, false),
-                            (2, &k2, false),
-                            (3, "启用全局快捷键", self.s.shortcuts),
-                            (0, "", false),
-                            (4, "允许拖到其他应用", self.s.drag_out),
-                            (5, "搜索 Ctrl+Alt+Space · 贴图 Ctrl+Alt+V", false),
-                        ],
-                    )
-                };
-                if cmd == 3 {
-                    self.s.shortcuts = !self.s.shortcuts
-                } else if cmd == 4 {
-                    self.s.drag_out = !self.s.drag_out
-                } else if cmd == 1 || cmd == 2 {
-                    let other = if cmd == 1 {
-                        (self.s.capture_key, self.s.capture_mod)
-                    } else {
-                        (self.s.shortcut_key, self.s.shortcut_mod)
-                    };
-                    let (key, mods) = if cmd == 1 {
-                        (&mut self.s.shortcut_key, &mut self.s.shortcut_mod)
-                    } else {
-                        (&mut self.s.capture_key, &mut self.s.capture_mod)
-                    };
-                    let title = if cmd == 2 {
-                        "截图快捷键 · 直接按下组合键或 F1，再确认"
-                    } else {
-                        "挂架快捷键 · 直接按下组合键或功能键，再确认"
-                    };
-                    let Some(v) = input_dialog(title, &desk::key_label(*key, *mods), false, true) else {
-                        return Ok(());
-                    };
-                    let (code, mask) = parse_hotkey(&v, other)?;
-                    if (code, mask) == (*key, *mods) {
-                        return Ok(());
-                    }
-                    // 在释放旧组合前试注册，避免冲突令正在使用的组合失效。
-                    if self.s.shortcuts {
-                        unsafe {
-                            if RegisterHotKey(self.h, 91, mask | MOD_NOREPEAT, code) == 0 {
-                                return Err(io::Error::other("快捷键已占用，已保留原组合"));
-                            }
-                            UnregisterHotKey(self.h, 91);
+                    self.open(Page::Settings)?
+                }
+            }
+            Act::CaptureKey => return self.action(Act::Binding(1)),
+            Act::Binding(i) if i < SHORTCUTS.len() => {
+                let old = self.s.hotkey(i);
+                let title = format!("{} · 直接按下组合键，退格清除", SHORTCUTS[i].0);
+                let initial = if old.0 == 0 { String::new() } else { desk::key_label(old.0, old.1) };
+                let Some(v) = input_dialog(&title, &initial, false, true) else { return Ok(()) };
+                let binding = parse_hotkey(&v, &self.s, i)?;
+                if binding == old {
+                    return Ok(());
+                }
+                if binding.0 != 0 && self.s.shortcuts {
+                    unsafe {
+                        if RegisterHotKey(self.h, 91, binding.1 | MOD_NOREPEAT, binding.0) == 0 {
+                            return Err(io::Error::other("快捷键已被占用，已保留原组合"));
                         }
+                        UnregisterHotKey(self.h, 91);
                     }
-                    *key = code;
-                    *mods = mask;
-                    records::log(&self.root, &format!("修改快捷键 入口={cmd} 键值={code} 修饰键={mask}"));
+                }
+                self.invalidate_undo();
+                self.s.set_hotkey(i, binding);
+                self.save()?;
+                self.sync();
+                if self.ui.conflicts & (1 << i) != 0 {
+                    self.s.set_hotkey(i, old);
+                    self.save()?;
+                    self.sync();
+                    self.flash("快捷键冲突，已恢复原组合");
+                }
+                records::log(&self.root, &format!("修改快捷键 入口={i} 已绑定={}", self.s.hotkey(i).0 != 0));
+                self.paint()?
+            }
+            Act::EnableKeys | Act::ResetKeys => {
+                if a == Act::EnableKeys {
+                    self.s.shortcuts = !self.s.shortcuts
+                } else if confirm("恢复全部全局快捷键的默认值？") {
+                    let defaults = State::default();
+                    for i in 0..SHORTCUTS.len() {
+                        self.s.set_hotkey(i, defaults.hotkey(i))
+                    }
                 } else {
                     return Ok(());
                 }
+                self.invalidate_undo();
                 self.save()?;
                 self.sync();
-                if self.ui.conflict {
-                    self.flash("部分快捷键已占用，请更换组合")
-                }
                 self.paint()?
             }
             Act::Focus => {
@@ -3141,6 +3186,35 @@ impl App {
                     self.flash("当前没有可撤销的操作")
                 }
             }
+            Act::PinSelection if p == Page::Images => {
+                let selected: Vec<_> = self
+                    .ui
+                    .list
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.ui.selected.contains(i))
+                    .map(|(_, it)| it.clone())
+                    .collect();
+                if selected.is_empty() {
+                    return Ok(());
+                }
+                let mut done = 0;
+                for it in &selected {
+                    match self.pin_item(it.clone(), false) {
+                        Ok(()) => done += 1,
+                        Err(e) => {
+                            records::log(&self.root, &format!("批量钉图中断 已完成={done} 原因={e}"));
+                            self.flash(&format!("已钉 {done} 张，{e}"));
+                            break;
+                        }
+                    }
+                }
+                records::log(&self.root, &format!("批量钉图 请求={} 完成={done}", selected.len()));
+                if done == selected.len() {
+                    self.close();
+                    self.flash(&format!("已钉到桌面 {done} 张"))
+                }
+            }
             Act::Pin => self.paste()?,
             Act::Capture => self.capture(1)?,
             Act::Scroll => self.command(15)?,
@@ -3154,6 +3228,7 @@ impl App {
                     stitch.unmatched = false;
                     stitch.status = "已恢复 · 可裁剪、标注或保存";
                     self.long = Some((stitch, selection, null_mut()));
+                    topmost(self.h, true)?;
                     self.ui.page = Page::Long;
                     self.area = bar;
                     self.dpi = scale;
@@ -3363,6 +3438,10 @@ impl App {
         if self.pending_update.is_some() {
             if manual && confirm("已安排退出时安装更新，取消这次安排？") {
                 self.pending_update = None;
+                self.ui.update_status = "已取消退出时安装".into();
+                if let Err(e) = self.paint() {
+                    self.report(&e)
+                }
             }
             return;
         }
@@ -3376,7 +3455,13 @@ impl App {
         if manual {
             self.flash("正在检查更新…")
         }
-        self.updates = Some(update::check(manual));
+        self.ui.update_status = "正在检查 GitHub 正式发布…".into();
+        if manual && self.ui.page == Page::Settings {
+            if let Err(e) = self.paint() {
+                self.report(&e)
+            }
+        }
+        self.updates = Some(update::check(manual, env!("CARGO_PKG_VERSION")));
         self.timer(UPDATE_RESULT, 400)
     }
     fn poll_update(&mut self) -> io::Result<()> {
@@ -3393,17 +3478,20 @@ impl App {
         use update::ResultItem::*;
         match job.task.join().map_err(|_| io::Error::other("更新检查中断"))? {
             Ok(Current) => {
+                self.ui.update_status = format!("当前已是最新正式版  {}", env!("CARGO_PKG_VERSION"));
                 if manual {
                     self.flash("已是最新版本")
                 }
             }
             Ok(Found(r)) => {
+                self.ui.update_status = format!("可更新到 {}  ·  {:.1} MiB", r.tag, r.size as f64 / 1048576.);
                 if manual || self.s.update_notice && self.s.notified_version != r.tag && !self.s.focused() {
                     if !manual {
                         self.s.notified_version = r.tag.clone();
                         records::save(&self.root, &self.s)?;
                     }
                     if confirm(&format!("发现晾衣架 Rust {}。下载并校验安装包？", r.tag)) {
+                        self.ui.update_status = format!("正在下载 {}，完成后自动校验…", r.tag);
                         self.updates = Some(update::download(self.root.clone(), r));
                         self.timer(UPDATE_RESULT, 400);
                         self.flash("正在下载安装器…")
@@ -3411,6 +3499,7 @@ impl App {
                 }
             }
             Ok(Downloaded(path, release)) => {
+                self.ui.update_status = format!("{} 已下载，安装包校验通过", release.tag);
                 let choice = unsafe {
                     MessageBoxW(
                         self.h,
@@ -3424,6 +3513,7 @@ impl App {
                         self.flash("免安装版请从发布页替换主程序");
                         return Ok(());
                     }
+                    self.ui.update_status = format!("{} 将在退出时安装", release.tag);
                     self.pending_update = Some((path, release));
                     self.flash("已安排退出时安装，可在检查更新中取消");
                 } else if choice == IDYES {
@@ -3436,11 +3526,15 @@ impl App {
                 }
             }
             Err(e) => {
+                self.ui.update_status = "更新未完成，请检查发布包、网络或仓库访问权限".into();
                 records::log(&self.root, &format!("检查更新失败 {e}"));
                 if manual && confirm(&format!("{e}\n打开 Rust 版发布页？")) {
                     shell(update::PAGE, None);
                 }
             }
+        }
+        if self.ui.page == Page::Settings {
+            self.paint()?
         }
         Ok(())
     }
@@ -3894,6 +3988,7 @@ impl App {
         ed.pointer_image = ed.source.pointer(a);
         ed.pointer = (x - a.x, y - a.y);
         ed.scroll_pick = mode == 15;
+        ed.elements = !ed.scroll_pick && mode != 5;
         if matches!(mode, 2 | 4) {
             ed.area = ed.bounds()
         }
@@ -3917,6 +4012,7 @@ impl App {
         self.show_editor(editor, a, k)
     }
     fn show_editor(&mut self, mut editor: Editor, a: Area, k: f32) -> io::Result<()> {
+        topmost(self.h, true)?;
         editor.configure(&self.s);
         self.dismiss_shot();
         self.editor_dpi = k;
@@ -3927,6 +4023,9 @@ impl App {
         self.read_cancelled = true;
         self.captured = true;
         self.timer(PULSE, 0);
+        if self.ed.as_ref().is_some_and(|e| e.elements && e.area.w == 0) {
+            self.timer(SNAP, 55)
+        }
         self.paint()?;
         show(self.h, true);
         Ok(())
@@ -4094,7 +4193,7 @@ impl App {
             let choice = popup(self.h, &options);
             match choice {
                 0 => return Ok(()),
-                90 => order = (0..13).collect(),
+                90 => order = model::default_toolbar(),
                 91 => break,
                 n => {
                     let id = n as usize - 1;
@@ -4115,7 +4214,7 @@ impl App {
                             }
                             _ => {}
                         }
-                    } else if id < 13 {
+                    } else if id < editor::BAR_NAMES.len() {
                         order.push(id)
                     }
                 }
@@ -4145,7 +4244,7 @@ impl App {
         if ed.busy() && a != Act::Close {
             return Ok(());
         }
-        if !matches!(a, Act::UndoMark | Act::RedoMark | Act::Close) {
+        if !matches!(a, Act::UndoMark | Act::RedoMark | Act::Close | Act::Width(_)) {
             ed.finish_line();
         }
         match a {
@@ -4184,41 +4283,28 @@ impl App {
                 }
             }
             Act::More => {
-                let mut options = vec![
-                    (19, "自定义工具栏…", false),
-                    (23, "直线    I", ed.tool == 3),
-                    (26, "高亮    H", ed.tool == 6),
-                    (29, "局部模糊    G", ed.tool == 9),
-                    (31, "折线    P", ed.tool == 11),
-                    (33, "多边形", ed.tool == 13),
-                    (32, "橡皮擦    E", ed.tool == 12),
-                    (30, "白板    W", ed.white),
-                    (0, "", false),
-                    (18, "选区尺寸…", false),
-                    (1, "调色…", false),
-                    (2, "滤镜…", false),
-                    (3, "调整输出尺寸…", false),
-                    (4, "插入图片…", false),
-                    (5, "顺时针旋转 90°", false),
-                    (6, "逆时针旋转 90°", false),
-                    (7, "水平翻转", false),
-                    (8, "垂直翻转", false),
-                    (9, "旋转选中文字    Ctrl+R", false),
-                    (10, "恢复原图", false),
-                    (11, "快速保存    Ctrl+Shift+S", false),
-                    (12, "打印    Ctrl+P", false),
-                ];
+                let mut options = vec![(19, "自定义工具栏…", false), (0, "", false)];
+                let visible =
+                    ed.visible_tools(self.area.w, ed.toolbar_scale(self.area.w, self.area.h, self.editor_dpi));
                 for (i, &label) in editor::BAR_NAMES.iter().enumerate() {
-                    if !ed.bar_order.contains(&i) {
-                        options.push((40 + i as u32, label, false))
+                    if !visible.contains(&i) && !(ed.editing && i == 29 && visible.contains(&21)) {
+                        options.push((40 + i as u32, label, editor::bar_action(i, ed.editing) == Act::Mark(ed.tool)))
                     }
                 }
+                options.extend([
+                    (6, "逆时针旋转 90°", false),
+                    (8, "垂直翻转", false),
+                    (9, "旋转选中文字    Ctrl+R", false),
+                ]);
                 if ed.file_mode {
                     options.push((13, "保存副本并完成    Ctrl+S", false));
                     options.push((14, "复制图片    Ctrl+Shift+C", false))
                 }
                 if !ed.editing {
-                    options.extend([(15, "上一张截图    ,", false), (16, "显示指针    `", ed.show_pointer)])
+                    if self.history.is_none() {
+                        options.push((15, "上一张截图    ,", false));
+                    }
+                    options.push((16, "显示指针    `", ed.show_pointer))
                 }
                 if self.history.is_some() {
                     options.extend([(15, "上一张截图    ,", false), (17, "下一张截图    .", false)])
@@ -4240,22 +4326,7 @@ impl App {
                     16 => Act::Tool(10),
                     17 => Act::History(-1),
                     18 => Act::Size,
-                    n @ 40..=52 => [
-                        Act::Mark(0),
-                        Act::Mark(1),
-                        Act::Mark(2),
-                        Act::Mark(4),
-                        Act::Mark(5),
-                        Act::Mark(7),
-                        Act::Mark(8),
-                        Act::More,
-                        Act::UndoMark,
-                        Act::RedoMark,
-                        if editing { Act::Tool(1) } else { Act::Scroll },
-                        Act::Pin,
-                        Act::Save,
-                    ][n as usize - 40],
-                    n @ 20..=33 => Act::Mark((n - 20) as usize),
+                    n @ 40..=69 => editor::bar_action(n as usize - 40, editing),
                     _ => Act::None,
                 });
             }
@@ -4306,11 +4377,14 @@ impl App {
             }
             Act::Mark(i) => ed.choose(i),
             Act::Color(i) => ed.recolor(i),
+            Act::Width(step) => ed.width(step),
+            Act::Bold => ed.toggle_bold(),
             Act::UndoMark => ed.undo(),
             Act::RedoMark => ed.redo(),
             Act::Close => return self.close_editor(),
             Act::Scroll if !ed.editing && !ed.drawn() && (ed.area.w == 0 || ed.area.h == 0) => {
                 ed.scroll_pick = true;
+                ed.elements = false;
                 ed.tool = 0;
                 ed.flash.clear();
             }
@@ -4807,6 +4881,8 @@ impl App {
             }
             if k == 9 && !ed.editing {
                 ed.elements = !ed.elements;
+                ed.region_index = 0;
+                self.timer(SNAP, 30);
                 return self.paint();
             }
             if k == 82 && !ctrl && !ed.editing {
@@ -4870,15 +4946,20 @@ impl App {
                 return Ok(());
             }
             if !ctrl && k == 67 {
-                let (x, y) = ed.pointer;
-                if ed.source.area().hit(x, y) {
-                    let col = ed.source.pixels()[(y * ed.source.w + x) as usize];
-                    let v = if shift {
-                        format!("rgb({}, {}, {})", col >> 16 & 255, col >> 8 & 255, col & 255)
+                if let Some((col, v)) = ed.sampled_color(shift) {
+                    let ok = copy_text(self.h, &v);
+                    self.notified = unsafe { GetClipboardSequenceNumber() };
+                    if !ok {
+                        records::log(&self.root, "取色写入剪贴板失败")
+                    }
+                    if ed.pick_only && ok {
+                        self.close();
+                        self.flash(&format!("已复制色值   {v}"));
                     } else {
-                        format!("#{:06X}", col & 0xffffff)
-                    };
-                    self.notice_copy(copy_text(self.h, &v), false)
+                        ed.picked = Some((col, v, ok));
+                        self.timer(PICKED, 2000);
+                        self.paint()?;
+                    }
                 }
                 return Ok(());
             }
@@ -5111,9 +5192,7 @@ impl App {
                     let e = self.ed.as_mut().unwrap();
                     if e.pick_only {
                         e.pointer = (x, y);
-                        self.key(67)?;
-                        self.close();
-                        return Ok(());
+                        return self.key(67);
                     }
                     let text = if e.tool == 7 && e.area.hit(x, y) {
                         let Some(value) =
@@ -5155,6 +5234,9 @@ impl App {
                         return Ok(());
                     }
                     if e.area.w == 0 || e.area.h == 0 || e.lens {
+                        if e.elements && e.area.w == 0 {
+                            self.timer(SNAP, 65)
+                        }
                         self.animate();
                         return Ok(());
                     }
@@ -5388,7 +5470,11 @@ impl App {
                     self.action(if d == 1 { Act::Next } else { Act::Prev })?
                 } else if let Some(ed) = &mut self.ed {
                     if !ed.busy() {
-                        ed.width(-d)
+                        if ed.area.w == 0 && ed.elements && ed.region_at == Some(ed.pointer) && !ed.regions.is_empty() {
+                            ed.region_index = (ed.region_index as i32 + d).rem_euclid(ed.regions.len() as i32) as usize;
+                        } else {
+                            ed.width(-d)
+                        }
                     }
                     self.paint()?
                 }
@@ -5524,6 +5610,25 @@ impl App {
                 THUMBNAILS => self.accept_thumbs()?,
                 DATES => self.accept_dates()?,
                 PULSE => self.pulse()?,
+                SNAP => {
+                    self.timer(SNAP, 0);
+                    if let Some(ed) = &mut self.ed {
+                        let (changed, waiting) = ed.refine()?;
+                        if waiting {
+                            self.timer(SNAP, 40);
+                        }
+                        if changed {
+                            self.paint()?
+                        }
+                    }
+                }
+                PICKED => {
+                    self.timer(PICKED, 0);
+                    if let Some(ed) = &mut self.ed {
+                        ed.picked = None;
+                        self.paint()?
+                    }
+                }
                 INFO => {
                     if self.ui.page != Page::Long {
                         hide(self.tip);
@@ -5606,21 +5711,17 @@ impl App {
             },
             WM_HOTKEY => {
                 if !self.captured {
-                    match m.wParam {
-                        1 => self.toggle()?,
-                        2 => self.capture(1)?,
-                        3 => {
-                            self.open(Page::Search)?;
+                    if let Some((_, cmd)) = m.wParam.checked_sub(8).and_then(|i| SHORTCUTS.get(i)) {
+                        self.command(*cmd)?;
+                        if *cmd == 13 {
                             self.action(Act::Query)?
                         }
-                        4 => self.paste()?,
-                        _ => {}
                     }
                 } else if self.long.is_some() {
-                    // 用户若已把 F7/F8 设为截图或展开键，采集期间复用原来的注册。
+                    // 用户将 F7/F8 绑定到其他入口时，长图会话仍然接收暂停和完成。
                     let id = match (m.wParam, m.lParam as u32 & 15, (m.lParam as u32) >> 16) {
-                        (1 | 2, 0, 118) => 7,
-                        (1 | 2, 0, 119) => 6,
+                        (8..=23, 0, 118) => 7,
+                        (8..=23, 0, 119) => 6,
                         _ => m.wParam,
                     };
                     if self.ed.is_some() {
@@ -5645,7 +5746,8 @@ impl App {
                 }
                 self.paint()?
             }
-            WM_SYSKEYDOWN if self.ed.is_some() && (37..=40).contains(&m.wParam) => self.key(m.wParam)?,
+            // 按住 Alt 查看放大镜时，Windows 将 C 投递成系统按键，需和普通取色共用处理。
+            WM_SYSKEYDOWN if self.ed.is_some() && matches!(m.wParam, 37..=40 | 67) => self.key(m.wParam)?,
             WM_KEYDOWN if m.wParam == 32 && self.ed.as_ref().is_some_and(|e| e.file_mode && !e.busy()) => {
                 if let Some(ed) = &mut self.ed {
                     ed.comparing = true
@@ -5803,8 +5905,11 @@ impl App {
         Ok(true)
     }
 }
-/// 解析自定义组合。搜索、贴图和另一个可配置入口必须保留各自的按键。
-fn parse_hotkey(value: &str, other: (u32, u32)) -> io::Result<(u32, u32)> {
+/// 校验当前实际绑定，解除的快捷键可以重新分配给其他操作。
+fn parse_hotkey(value: &str, state: &State, index: usize) -> io::Result<(u32, u32)> {
+    if value.trim().is_empty() {
+        return Ok((0, 0));
+    }
     let (mut code, mut mask) = (0, 0);
     for part in value.to_ascii_uppercase().split('+') {
         match part.trim() {
@@ -5812,6 +5917,8 @@ fn parse_hotkey(value: &str, other: (u32, u32)) -> io::Result<(u32, u32)> {
             "ALT" => mask |= 1,
             "SHIFT" => mask |= 4,
             "WIN" => mask |= 8,
+            "SPACE" | "空格" if code == 0 => code = 32,
+            "PRTSC" | "PRINTSCREEN" if code == 0 => code = 44,
             s if code == 0 && s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => code = s.as_bytes()[0] as u32,
             s if code == 0 && s.starts_with('F') => {
                 let n = s[1..]
@@ -5824,10 +5931,10 @@ fn parse_hotkey(value: &str, other: (u32, u32)) -> io::Result<(u32, u32)> {
             _ => return Err(io::Error::other("请使用修饰键和一个字母、数字或功能键")),
         }
     }
-    if code == 0 || mask == 0 && !(112..=135).contains(&code) {
+    if code == 0 || mask == 0 && code != 44 && !(112..=135).contains(&code) {
         return Err(io::Error::other("请使用组合键或功能键"));
     }
-    if (code, mask) == other || matches!((code, mask), (86 | 32, 3)) {
+    if (0..SHORTCUTS.len()).any(|i| i != index && state.hotkey(i) == (code, mask)) {
         return Err(io::Error::other("与晾衣架其他快捷键重复"));
     }
     Ok((code, mask))
@@ -5915,15 +6022,18 @@ mod command_tests {
     }
     #[test]
     fn hotkey_conflicts() {
-        let other = (83, 3);
+        let mut state = State::default();
         for s in ["Ctrl+Alt+S", "Ctrl+Alt+V", "S", "Ctrl", "Win+A+A", "F25"] {
-            assert!(parse_hotkey(s, other).is_err())
+            assert!(parse_hotkey(s, &state, 0).is_err())
         }
-        assert_eq!(parse_hotkey(" shift + ctrl + f10 ", other).unwrap(), (121, 6));
-        assert_eq!(parse_hotkey("F1", other).unwrap(), (112, 0));
+        assert_eq!(parse_hotkey(" shift + ctrl + f10 ", &state, 0).unwrap(), (121, 6));
+        assert_eq!(parse_hotkey("F1", &state, 0).unwrap(), (112, 0));
+        assert_eq!(parse_hotkey("Ctrl+Alt+Space", &state, 2).unwrap(), (32, 3));
+        state.set_hotkey(3, (0, 0));
+        assert_eq!(parse_hotkey("Ctrl+Alt+V", &state, 4).unwrap(), (86, 3));
         for binding in [(112, 0), (83, 3), (81, 6), (135, 9)] {
             let label = desk::key_label(binding.0, binding.1);
-            assert_eq!(parse_hotkey(&label, (84, 3)).unwrap(), binding)
+            assert_eq!(parse_hotkey(&label, &state, 1).unwrap(), binding)
         }
     }
     #[test]

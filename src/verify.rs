@@ -85,6 +85,40 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let thread = unsafe { GetWindowThreadProcessId(app.h, null_mut()) };
     assert_ok(thread != 0 && unsafe { GetThreadDesktop(thread) } == desk, "桌面隔离失败")?;
     writeln!(report, "创建隐藏窗口 {:?}，初始工作集与私有提交量 KiB {:?}", t.elapsed(), memory())?;
+    // 联网验收仅在显式传参时运行。按旧版检查和下载，绝不启动安装器。
+    if std::env::args_os().nth(2).is_some_and(|arg| arg == "--update-test") {
+        let result = update::check(true, "2.0.0").task.join().map_err(|_| io::Error::other("检查更新线程异常"))??;
+        let update::ResultItem::Found(release) = result else { return Err(io::Error::other("未发现新版本")) };
+        writeln!(report, "识别正式版 {} 匿名访问={}", release.tag, release.public)?;
+        let result =
+            update::download(root.clone(), release).task.join().map_err(|_| io::Error::other("下载线程异常"))??;
+        let update::ResultItem::Downloaded(path, info) = result else {
+            return Err(io::Error::other("下载结果异常"));
+        };
+        update::validate(&path, &info)?;
+        return writeln!(report, "通过 {} 安装包下载、摘要和产品版本核验 {}", info.tag, info.digest);
+    }
+    if std::env::args_os().nth(2).is_some_and(|arg| arg == "--web-test") {
+        // 用本地 Edge 渲染的固定样本测试，验收不读取当前桌面或用户网页。
+        let mut ed = Editor::new(Canvas::load("web-grid.png", 2048)?, false);
+        ed.elements = true;
+        ed.candidates = vec![ed.bounds()];
+        for (p, area) in [
+            ((221, 130), rect(198, 110, 147, 41)),
+            ((328, 135), rect(198, 110, 147, 41)),
+            ((121, 174), rect(52, 150, 147, 41)),
+            ((315, 350), rect(53, 277, 420, 156)),
+        ] {
+            ed.pointer = p;
+            ed.refine()?;
+            writeln!(report, "网页取点 {p:?} 识别 {:?}", ed.suggested(p))?;
+            ed.begin(p, String::new());
+            ed.end((p.0 + 1, p.1 + 1));
+            assert_ok(ed.area == area, "网页单元格或卡片范围不符")?;
+            ed.area = Area::default();
+        }
+        return Ok(());
+    }
     if std::env::args_os().nth(2).is_some_and(|arg| arg == "--scroll-test") {
         return verify_long_editor(&mut app, &root, &mut report);
     }
@@ -219,9 +253,26 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         }
         if page == Page::Settings {
             assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::CaptureKey), "设置缺少修改截图键的入口")?;
+            assert_ok(
+                unsafe { GetWindowLongPtrW(app.h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 },
+                "设置窗口仍然置顶",
+            )?;
+            let original = pos(app.h);
+            move_to(app.h, original.x + 5, original.y + 4);
+            assert_ok(
+                unsafe { GetWindowLongPtrW(app.h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 },
+                "拖动设置窗口后重新置顶",
+            )?;
+            move_to(app.h, original.x, original.y);
             let mut found = vec![];
             for tab in 0..6 {
                 app.action(Act::Preferences(tab))?;
+                if tab == 4 {
+                    for i in 0..SHORTCUTS.len() {
+                        assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Binding(i)), "快捷键入口缺失")?;
+                    }
+                    writeln!(report, "通过 设置取消置顶和 {} 个快捷键配置入口", SHORTCUTS.len())?;
+                }
                 found.extend(app.ui.hits.iter().filter_map(|(_, a)| match a {
                     Act::Autostart => Some(15),
                     Act::Switch(n) => Some(*n),
@@ -422,6 +473,24 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     assert_ok(app.ui.selected.len() == 6 && !app.ui.selected.contains(&0), "区间多选错误")?;
     app.action(Act::Favorites)?;
     assert_ok(app.ui.list == [item.clone()] && app.ui.selected.is_empty(), "只看收藏错误")?;
+    app.action(Act::Favorites)?;
+    app.ui.selected.extend([0, 1, 2]);
+    app.paint()?;
+    assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::PinSelection), "批量钉图按钮缺失")?;
+    app.action(Act::PinSelection)?;
+    let positions: std::collections::HashSet<_> = app
+        .pins
+        .iter()
+        .filter(|p| !p.preview && unsafe { IsWindowVisible(p.hwnd) != 0 })
+        .map(|p| {
+            let r = pos(p.hwnd);
+            (r.x, r.y)
+        })
+        .collect();
+    assert_ok(app.pins.len() == 3 && positions.len() == 3, "批量钉图窗口数量或错位错误")?;
+    app.pins.clear();
+    app.save_pins();
+    writeln!(report, "通过 篮子多选生成三个独立、可见且错位的贴图窗口")?;
     app.s = saved.clone();
     app.close();
     app.s.retention_days = 7;
@@ -728,6 +797,22 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     ed.parents.push(app.h);
     ed.candidates.push(ed.bounds());
     let point = (expected.x + 10, expected.y + 10);
+    let handle = app.h as usize;
+    let bounds = ed.bounds();
+    // 独立线程访问原生按钮，窗口线程继续派发 COM 回调。
+    let probe = std::thread::spawn(move || accessible_regions(handle, a, point, bounds));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !probe.is_finished() && Instant::now() < deadline {
+        pump(app, 10)?;
+    }
+    assert_ok(probe.is_finished(), "原生控件识别超时")?;
+    let regions = probe.join().map_err(|_| io::Error::other("原生识别线程异常"))?;
+    assert_ok(
+        regions.iter().any(|r| r.hit(point.0, point.1) && r.w <= expected.w && r.h <= expected.h),
+        "辅助功能未返回测试按钮",
+    )?;
+    writeln!(report, "通过 原生辅助功能异步获取控件边界")?;
+    let ed = app.ed.as_mut().unwrap();
     ed.begin(point, String::new());
     ed.end(point);
     unsafe {
@@ -1412,6 +1497,9 @@ fn verify_snip(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<
         PostThreadMessageW(tid, WM_KEYDOWN, 13, 0);
         let recorded = input_dialog("测试设置截图快捷键", "Ctrl+Alt+S", false, true);
         assert_ok(recorded.as_deref() == Some("F1"), "F1 快捷键录入失败")?;
+        PostThreadMessageW(tid, WM_KEYDOWN, 8, 0);
+        PostThreadMessageW(tid, WM_KEYDOWN, 13, 0);
+        assert_ok(input_dialog("测试清除快捷键", "F1", false, true).as_deref() == Some(""), "退格未解除组合键")?;
         PostThreadMessageW(tid, WM_KEYDOWN, 27, 0);
         assert_ok(input_dialog("测试快捷键取消", "F1", false, true).is_none(), "Esc 未取消快捷键修改")?;
     }
@@ -1479,6 +1567,23 @@ fn verify_snip(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<
         )?;
     }
     app.frame.as_ref().unwrap().save(&root.join("截图工具栏.png"))?;
+    assert_ok(unsafe { GetWindowLongPtrW(app.h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }, "截图窗口未置顶")?;
+    let ed = app.ed.as_mut().unwrap();
+    let (col, value) = ed.sampled_color(false).unwrap();
+    assert_ok(value == "#1E5072" && ed.sampled_color(true).unwrap().1 == "rgb(30, 80, 114)", "取色值与原图不符")?;
+    ed.picked = Some((col, value, true));
+    app.edit_action(Act::Mark(7))?;
+    for action in [Act::Width(-1), Act::Width(1), Act::Bold] {
+        let b = button(app, action)?;
+        assert_ok(hit(&app.ui.hits, b.x + b.w / 2, b.y + b.h / 2) == action, "标注属性无法点击")?;
+        app.edit_action(action)?;
+    }
+    app.frame.as_ref().unwrap().save(&root.join("取色与字号.png"))?;
+    let ed = app.ed.as_mut().unwrap();
+    assert_ok(ed.export()?.pixels() == expected.pixels(), "取色提示污染导出")?;
+    ed.picked = None;
+    app.edit_action(Act::Mark(0))?;
+    writeln!(report, "通过 截图置顶、原图 HEX 和 RGB、取色反馈、字号和粗体点击及导出无污染")?;
     let grip = button(app, Act::BarDrag)?;
     mouse(app, WM_LBUTTONDOWN, grip.x + 6, grip.y + 10)?;
     mouse(app, WM_MOUSEMOVE, grip.x + 34, grip.y + 32)?;

@@ -1,4 +1,4 @@
-//! 私有仓库更新使用用户已登录的 GitHub CLI。版本、归属、官方资产摘要和安装器版本均通过后才允许启动。
+//! 公开发布走系统 HTTPS，私有仓库回退到已登录的 GitHub CLI。两种渠道共用资产、版本与摘要校验。
 use crate::model::{now, wide};
 use std::{
     fs, io,
@@ -17,6 +17,7 @@ pub struct Release {
     pub tag: String,
     pub digest: String,
     pub size: u64,
+    pub public: bool,
 }
 pub enum ResultItem {
     Current,
@@ -56,6 +57,7 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
     let installed = version(installed).ok_or_else(|| invalid("本地版本格式异常"))?;
     let mut newest = installed;
     let mut found = None;
+    let mut missing = None;
     for row in all {
         let Some(tag) = row["tag_name"].as_str() else { continue };
         let Some(v) = version(tag) else { continue };
@@ -66,6 +68,7 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
         {
             continue;
         }
+        missing = Some(missing.map_or(v, |prev| std::cmp::max(prev, v)));
         let Some(asset) = row["assets"].as_array().and_then(|a| a.iter().find(|item| item["name"] == NAME)) else {
             continue;
         };
@@ -75,9 +78,89 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
             continue;
         }
         newest = v;
-        found = Some(Release { tag: tag.into(), digest: digest.to_lowercase(), size })
+        found = Some(Release { tag: tag.into(), digest: digest.to_lowercase(), size, public: false })
+    }
+    if missing.is_some_and(|v| v > newest) {
+        return Err(invalid("新版本的安装包或 SHA-256 尚未就绪，请稍后重试。"));
     }
     Ok(found)
+}
+/// 使用系统证书和代理，不携带本机凭证。下载上限由发布元数据和安装包大小共同限制。
+fn public_get(host: &str, path: &str, limit: usize) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Networking::WinHttp::*;
+    unsafe {
+        let agent = wide(concat!("ClothesRack/", env!("CARGO_PKG_VERSION")));
+        let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+        if session.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut server = null_mut();
+        let mut request = null_mut();
+        let result = (|| {
+            if WinHttpSetTimeouts(session, 5000, 6500, 8000, 20000) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            server = WinHttpConnect(session, wide(host).as_ptr(), 443, 0);
+            if server.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            request = WinHttpOpenRequest(
+                server,
+                wide("GET").as_ptr(),
+                wide(path).as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            let policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+            if request.is_null()
+                || WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, (&policy as *const u32).cast(), 4) == 0
+                || WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0) == 0
+                || WinHttpReceiveResponse(request, null_mut()) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut code = 0u32;
+            let mut bytes = 4;
+            if WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut code as *mut u32).cast(),
+                &mut bytes,
+                null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if code != 200 {
+                return Err(invalid(&format!("GitHub 响应 {code}")));
+            }
+            let mut data = Vec::new();
+            let mut buf = [0u8; 32768];
+            loop {
+                let mut len = 0;
+                if WinHttpReadData(request, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if len == 0 {
+                    break;
+                }
+                if data.len() + len as usize > limit {
+                    return Err(invalid("更新数据超出预期大小"));
+                }
+                data.extend_from_slice(&buf[..len as usize]);
+            }
+            Ok(data)
+        })();
+        for handle in [request, server, session] {
+            if !handle.is_null() {
+                WinHttpCloseHandle(handle);
+            }
+        }
+        result
+    }
 }
 fn gh(args: &[&str]) -> io::Result<Vec<u8>> {
     let mut dirs = Vec::new();
@@ -99,6 +182,7 @@ fn gh(args: &[&str]) -> io::Result<Vec<u8>> {
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_HOST", "github.com")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GODEBUG", "http2client=0")
         .creation_flags(0x08000000)
         .output()?;
     if !out.status.success() {
@@ -159,12 +243,25 @@ pub fn validate(path: &Path, release: &Release) -> io::Result<()> {
     }
     Ok(())
 }
-pub fn check(manual: bool) -> Job {
+/// 仅获取版本和校验信息。用户确认下载前不创建安装包。
+pub fn check(manual: bool, installed: &'static str) -> Job {
     Job {
         manual,
         task: thread::spawn(move || {
-            let out = gh(&["api", "repos/weisun23/ClothesRack-Rust/releases?per_page=30"])?;
-            Ok(latest(&out, env!("CARGO_PKG_VERSION"))?.map_or(ResultItem::Current, ResultItem::Found))
+            let route = format!("repos/{REPO}/releases?per_page=30");
+            let (out, public) = match public_get("api.github.com", &format!("/{route}"), 4 * 1024 * 1024) {
+                Ok(data) => (data, true),
+                Err(http) => {
+                    (gh(&["api", &route]).map_err(|cli| invalid(&format!("无法读取发布列表。{http}。{cli}")))?, false)
+                }
+            };
+            Ok(match latest(&out, installed)? {
+                Some(mut release) => {
+                    release.public = public;
+                    ResultItem::Found(release)
+                }
+                None => ResultItem::Current,
+            })
         }),
     }
 }
@@ -175,17 +272,27 @@ pub fn download(root: PathBuf, release: Release) -> Job {
             let dir = root.join("Updates").join(format!("{}-{}", release.tag, now()));
             fs::create_dir_all(&dir)?;
             let out = dir.join(NAME);
-            gh(&[
-                "release",
-                "download",
-                &release.tag,
-                "--repo",
-                REPO,
-                "--pattern",
-                NAME,
-                "--dir",
-                &dir.to_string_lossy(),
-            ])?;
+            if release.public {
+                // 不接受返回 JSON 中的任意下载地址，始终限定本项目的正式资产。
+                let route = format!("/{REPO}/releases/download/{}/{NAME}", release.tag);
+                let bytes = public_get("github.com", &route, release.size as usize)?;
+                if bytes.len() as u64 != release.size || digest(&bytes)? != release.digest {
+                    return Err(invalid("公开安装包摘要不符"));
+                }
+                fs::write(&out, bytes)?;
+            } else {
+                gh(&[
+                    "release",
+                    "download",
+                    &release.tag,
+                    "--repo",
+                    REPO,
+                    "--pattern",
+                    NAME,
+                    "--dir",
+                    &dir.to_string_lossy(),
+                ])?;
+            }
             validate(&out, &release)?;
             Ok(ResultItem::Downloaded(out, release))
         }),
@@ -193,8 +300,12 @@ pub fn download(root: PathBuf, release: Release) -> Job {
 }
 pub fn verify_package(path: &Path) -> io::Result<()> {
     let data = fs::read(path)?;
-    let mut r =
-        Release { tag: format!("v{}", env!("CARGO_PKG_VERSION")), size: data.len() as u64, digest: digest(&data)? };
+    let mut r = Release {
+        tag: format!("v{}", env!("CARGO_PKG_VERSION")),
+        size: data.len() as u64,
+        digest: digest(&data)?,
+        public: false,
+    };
     drop(data);
     validate(path, &r)?;
     // 另走一次 Alpha 的固定表读取路径，防止改动安装资源后旧版无法升级。
@@ -228,6 +339,8 @@ mod tests {
         let bytes = serde_json::to_vec(&rows).unwrap();
         assert_eq!(latest(&bytes, "2.0.0").unwrap().unwrap().tag, "v2.1.0");
         assert!(latest(&bytes, "2.1.0").unwrap().is_none());
+        let invalid_release = serde_json::json!([{"tag_name":"v2.2.0","draft":false,"prerelease":false,"assets":[{"name":NAME,"size":10}]}]);
+        assert!(latest(&serde_json::to_vec(&invalid_release).unwrap(), "2.1.0").is_err());
         let rows = serde_json::json!([{"tag_name":"v2.0.0","draft":false,"prerelease":false,"assets":[asset]}]);
         let release = serde_json::to_vec(&rows).unwrap();
         assert_eq!(latest(&release, "2.0.0-alpha.4").unwrap().unwrap().tag, "v2.0.0");
