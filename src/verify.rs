@@ -1,4 +1,4 @@
-//! 内置验收仅在指定参数下运行。独立桌面、合成窗口和临时数据，不注册热键、不接触系统剪贴板。
+//! 内置验收仅在指定参数下运行。使用合成窗口和临时数据，取色专项另用非交互窗口站的剪贴板。
 use super::*;
 use std::io::Write;
 use windows_sys::Win32::System::{ProcessStatus::*, StationsAndDesktops::*};
@@ -52,6 +52,9 @@ fn pump(app: &mut App, ms: u64) -> io::Result<()> {
 }
 pub fn run() -> io::Result<()> {
     unsafe {
+        if std::env::args_os().nth(2).is_some_and(|arg| arg == "--color-test") {
+            return verify_color();
+        }
         let name = wide(&format!("RackVerify-{}", GetCurrentProcessId()));
         let original = GetThreadDesktop(GetCurrentThreadId());
         let desk = CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x1ff, null());
@@ -70,6 +73,160 @@ pub fn run() -> io::Result<()> {
         ret
     }
 }
+/// 同一窗口站内的桌面共享剪贴板。只在非交互窗口站执行，隔离失败时禁止写入。
+fn verify_color() -> io::Result<()> {
+    unsafe {
+        let rights = WINSTA_READATTRIBUTES | WINSTA_CREATEDESKTOP | WINSTA_ACCESSCLIPBOARD | WINSTA_ACCESSGLOBALATOMS;
+        let original = GetProcessWindowStation();
+        let station = CreateWindowStationW(null(), 0, rights as u32, null());
+        let failed = |step: &str| io::Error::other(format!("{step} {}", io::Error::last_os_error()));
+        if station.is_null() {
+            return Err(failed("创建独立窗口站"));
+        }
+        if SetProcessWindowStation(station) == 0 {
+            return Err(failed("切换到测试窗口站"));
+        }
+        let desk = CreateDesktopW(w!("ColorCheck"), null(), null(), 0, 0x1ff, null());
+        if desk.is_null() {
+            return Err(failed("创建测试桌面"));
+        }
+        if SetThreadDesktop(desk) == 0 {
+            return Err(failed("进入测试桌面"));
+        }
+        let mut flags: USEROBJECTFLAGS = zeroed();
+        let mut length = 0;
+        let actual = GetProcessWindowStation();
+        if actual == original
+            || actual != station
+            || GetUserObjectInformationW(
+                actual,
+                UOI_FLAGS,
+                (&mut flags as *mut USEROBJECTFLAGS).cast(),
+                std::mem::size_of_val(&flags) as u32,
+                &mut length,
+            ) == 0
+            || flags.dwFlags & WSF_VISIBLE as u32 != 0
+        {
+            return Err(io::Error::other("剪贴板隔离校验失败"));
+        }
+        // 桌面剪贴板不参与测试，测试站已有内容时也不覆盖。
+        if OpenClipboard(null_mut()) == 0 {
+            return Err(failed("打开测试剪贴板"));
+        }
+        let empty = CountClipboardFormats() == 0 && GetClipboardOwner().is_null();
+        CloseClipboard();
+        assert_ok(empty, "测试站剪贴板已被占用，跳过写入")?;
+        let root = std::env::current_dir()?.join(format!("check-{}", GetCurrentProcessId()));
+        fs::create_dir(&root)?;
+        let mut report = fs::File::create(root.join("results.txt"))?;
+        writeln!(report, "进入独立非交互窗口站")?;
+        let _runtime = paint::Runtime::start()?;
+        let ico = icon();
+        init(ico)?;
+        let mut app = App::new(root, ico)?;
+        let edit = CreateWindowExW(
+            0,
+            w!("EDIT"),
+            null(),
+            WS_POPUP | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            300,
+            30,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert_ok(!edit.is_null(), "测试输入框创建失败")?;
+        let paste = || {
+            SetWindowTextW(edit, w!(""));
+            SendMessageW(edit, WM_PASTE, 0, 0);
+            let mut text = [0u16; 64];
+            let len = GetWindowTextW(edit, text.as_mut_ptr(), 64);
+            String::from_utf16_lossy(&text[..len as usize])
+        };
+        let mut src = Canvas::new(800, 600)?;
+        src.clear(0xff125abc);
+        src.data()[344 * 800 + 420] = 0xff118844;
+        let mut ed = Editor::new(src, false);
+        ed.pointer = (123, 200);
+        app.show_editor(ed, rect(0, 0, 800, 600), 1.)?;
+        let context = windows_sys::Win32::UI::Input::Ime::ImmGetContext(app.h);
+        if !context.is_null() {
+            windows_sys::Win32::UI::Input::Ime::ImmReleaseContext(app.h, context);
+            return Err(io::Error::other("绘图窗口仍关联输入法"));
+        }
+        let dispatch_c = |app: &mut App, msg, shift, ctrl| -> io::Result<()> {
+            let mut keys = [0u8; 256];
+            keys[16] = if shift { 128 } else { 0 };
+            keys[17] = if ctrl { 128 } else { 0 };
+            keys[18] = if msg == WM_SYSKEYDOWN { 128 } else { 0 };
+            assert_ok(SetKeyboardState(keys.as_ptr()) != 0, "模拟按键状态失败")?;
+            let target = GetFocus();
+            assert_ok(target == app.h, "截图主窗未获得键盘焦点")?;
+            assert_ok(PostMessageW(target, msg, 67, 0x002e0001) != 0, "测试按键投递失败")?;
+            pump(app, 90)
+        };
+        for (msg, shift, expected) in
+            [(WM_KEYDOWN, false, "#125ABC"), (WM_KEYDOWN, true, "rgb(18, 90, 188)"), (WM_SYSKEYDOWN, false, "#125ABC")]
+        {
+            dispatch_c(&mut app, msg, shift, false)?;
+            assert_ok(paste() == expected, "原生编辑框未能粘贴色值")?;
+            assert_ok(
+                app.ed.as_ref().unwrap().picked.as_ref().is_some_and(|(_, v, ok)| *ok && v == expected),
+                "取色提示与粘贴值不符",
+            )?;
+            writeln!(report, "通过 按键消息 {msg} Shift={shift} 实际粘贴 {expected}")?;
+        }
+        app.mouse(&MSG { hwnd: app.h, message: WM_LBUTTONDOWN, ..zeroed() }, 120, 192)?;
+        app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..zeroed() }, 420, 344)?;
+        dispatch_c(&mut app, WM_KEYDOWN, true, false)?;
+        assert_ok(paste() == "rgb(17, 136, 68)", "拖动选区时未收到取色结果")?;
+        dispatch_c(&mut app, WM_KEYDOWN, false, false)?;
+        assert_ok(paste() == "#118844", "按住左键时 C 取色失败")?;
+        app.frame.as_ref().unwrap().save(&app.root.join("取色回读.png"))?;
+        app.mouse(&MSG { hwnd: app.h, message: WM_LBUTTONUP, ..zeroed() }, 420, 344)?;
+        assert_ok(app.ed.as_ref().is_some_and(|e| e.area == rect(120, 192, 300, 152)), "取色改变原选区")?;
+        writeln!(report, "通过 拖动时按键取色并保留框选")?;
+        app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..zeroed() }, 125, 202)?;
+        dispatch_c(&mut app, WM_KEYDOWN, false, false)?;
+        app.key(27)?;
+        assert_ok(app.ed.is_none() && paste() == "#125ABC", "退出后色值丢失")?;
+        writeln!(report, "通过 框选后取色、Esc 退出、原生编辑框粘贴")?;
+        let mut solid = Canvas::new(800, 600)?;
+        solid.clear(0xff118844);
+        let mut picker = Editor::new(solid, false);
+        picker.pick_only = true;
+        picker.pointer = (45, 67);
+        app.show_editor(picker, rect(0, 0, 800, 600), 1.)?;
+        dispatch_c(&mut app, WM_KEYDOWN, false, false)?;
+        assert_ok(app.ed.is_none() && paste() == "#118844", "独立取色未退出或无法粘贴")?;
+        writeln!(report, "通过 独立取色自动退出并可粘贴")?;
+        let mut photo = Canvas::new(800, 600)?;
+        photo.clear(0xff125abc);
+        let mut ed = Editor::new(photo, false);
+        ed.area = rect(80, 60, 240, 105);
+        app.s.shot_preview = false;
+        app.s.auto_hang = false;
+        app.s.image_feedback = false;
+        app.show_editor(ed, rect(0, 0, 800, 600), 1.)?;
+        dispatch_c(&mut app, WM_KEYDOWN, false, true)?;
+        let bitmap = windows_sys::Win32::System::Ole::CF_BITMAP as u32;
+        let unicode = windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32;
+        assert_ok(
+            app.ed.is_none() && IsClipboardFormatAvailable(bitmap) != 0 && IsClipboardFormatAvailable(unicode) == 0,
+            "Ctrl+C 未复制截图",
+        )?;
+        assert_ok(OpenClipboard(app.h) != 0, "不能关闭测试剪贴板")?;
+        let cleared = GetClipboardOwner() == app.h && EmptyClipboard() != 0;
+        CloseClipboard();
+        DestroyWindow(edit);
+        assert_ok(cleared, "测试剪贴板清理失败")?;
+        writeln!(report, "通过 Ctrl+C 保留图片复制，测试站剪贴板已清理")
+    }
+}
+
 fn verify_ui(desk: HDESK) -> io::Result<()> {
     let root = std::env::current_dir()?.join(format!("check-{}", std::process::id()));
     fs::create_dir(&root)?;

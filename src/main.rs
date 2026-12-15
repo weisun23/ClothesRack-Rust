@@ -467,6 +467,10 @@ impl App {
         let s = records::load(&root)?;
         let def = s.rack().default;
         let h = window("晾衣架 · Rust", WS_EX_ACCEPTFILES)?;
+        // 绘图主窗只用快捷键。搜索框和文字标注有各自的 EDIT 窗口，继续使用中文输入法。
+        unsafe {
+            windows_sys::Win32::UI::Input::Ime::ImmAssociateContext(h, null_mut());
+        }
         let tip = window("晾衣架 · 操作提示", WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)?;
         records::log(
             &root,
@@ -4851,6 +4855,31 @@ impl App {
             return Ok(());
         }
         if let Some(ed) = &mut self.ed {
+            // 放大镜在按住左键框选时仍会跟随光标。取色只读冻结底图，不能被拖动保护拦截。
+            if !ctrl && k == 67 && !ed.comparing {
+                let Some((col, value)) = ed.sampled_color(shift) else {
+                    ed.flash = "请将取色点移回截图范围".into();
+                    return self.paint();
+                };
+                let ok = copy_text(self.h, &value);
+                if ok {
+                    self.notified = unsafe { GetClipboardSequenceNumber() };
+                } else {
+                    records::log(
+                        &self.root,
+                        &format!("取色写入剪贴板失败 拖动={} 独立取色={}", ed.busy(), ed.pick_only),
+                    );
+                }
+                if ed.pick_only && ok {
+                    self.close();
+                    self.flash(&format!("已复制到剪贴板   {value}"));
+                } else {
+                    ed.picked = Some((col, value, ok));
+                    self.timer(PICKED, 2200);
+                    self.paint()?;
+                }
+                return Ok(());
+            }
             if ed.busy() || ed.comparing {
                 return Ok(());
             }
@@ -4943,24 +4972,6 @@ impl App {
             if ctrl && k == 67 && ed.pin_edit && ed.area.w > 0 && ed.area.h > 0 {
                 let image = ed.export()?;
                 self.notice_copy(copy_image(self.h, &image, None), true);
-                return Ok(());
-            }
-            if !ctrl && k == 67 {
-                if let Some((col, v)) = ed.sampled_color(shift) {
-                    let ok = copy_text(self.h, &v);
-                    self.notified = unsafe { GetClipboardSequenceNumber() };
-                    if !ok {
-                        records::log(&self.root, "取色写入剪贴板失败")
-                    }
-                    if ed.pick_only && ok {
-                        self.close();
-                        self.flash(&format!("已复制色值   {v}"));
-                    } else {
-                        ed.picked = Some((col, v, ok));
-                        self.timer(PICKED, 2000);
-                        self.paint()?;
-                    }
-                }
                 return Ok(());
             }
             let a = match (ctrl, k) {
@@ -5190,8 +5201,8 @@ impl App {
                 }
                 if page == Page::Editor && a == Act::None {
                     let e = self.ed.as_mut().unwrap();
+                    e.pointer = (x, y);
                     if e.pick_only {
-                        e.pointer = (x, y);
                         return self.key(67);
                     }
                     let text = if e.tool == 7 && e.area.hit(x, y) {
@@ -5403,6 +5414,7 @@ impl App {
                 }
                 if let Some(e) = &mut self.ed {
                     if start == Act::None {
+                        e.pointer = (x, y);
                         e.end((x, y));
                         if e.scroll_pick && e.area.w > 0 && e.area.h > 0 {
                             e.scroll_pick = false;

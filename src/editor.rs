@@ -1381,17 +1381,17 @@ impl Editor {
     pub fn draw(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, dpi: f32) {
         self.draw_content(c, hits, hot, dpi);
         if let Some((color, value, ok)) = &self.picked {
-            let k = dpi.min(c.w as f32 / 360.).max(0.1);
+            let k = dpi.min(c.w as f32 / 400.).max(0.1);
             c.scale(k);
             let w = (c.w as f32 / k) as i32;
             let h = (c.h as f32 / k) as i32;
             let y = if self.pointer.1 as f32 > c.h as f32 * 0.72 { 74 } else { h - 73 };
-            let r = rect((w - 320) / 2, y, 320, 48);
+            let r = rect((w - 380) / 2, y, 380, 48);
             c.rounded(r, 12, 0xfa172c42);
             c.rounded(rect(r.x + 12, r.y + 10, 28, 28), 7, WHITE);
             c.rounded(rect(r.x + 14, r.y + 12, 24, 24), 5, color | 0xff000000);
-            let status = if *ok { "已复制" } else { "复制失败" };
-            c.text(&format!("{status}    {value}"), rect(r.x + 48, r.y, 267, 48), 15, WHITE, true, true);
+            let status = if *ok { "已复制到剪贴板" } else { "复制失败，请重试" };
+            c.text(&format!("{status}    {value}"), rect(r.x + 48, r.y, 327, 48), 15, WHITE, true, true);
             c.scale(1.);
         }
     }
@@ -1473,12 +1473,14 @@ impl Editor {
             c.rounded(hint, 14, 0xe5182a40);
             let msg = if !self.flash.is_empty() {
                 self.flash.as_str()
+            } else if self.pick_only {
+                "单击或 C 复制 HEX    Shift+C 复制 RGB    Esc 取消"
             } else if self.scroll_pick {
                 "长截图    单击选取滚动区或拖动框选    Esc 取消"
             } else if self.elements {
-                "智能吸附   滚轮切换范围   Tab 整窗   拖动框选   C 取色"
+                "智能吸附   滚轮切换范围   Tab 整窗   拖动框选   C 复制色值"
             } else {
-                "单击窗口    Tab 选控件    拖动框选    C 取色    Esc 取消"
+                "单击窗口    Tab 选控件    拖动框选    C 复制色值    Esc 取消"
             };
             c.text(msg, hint, 16, WHITE, true, true);
             self.guides(c, dpi, suggested);
