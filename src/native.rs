@@ -322,7 +322,7 @@ pub fn monitor(work: bool) -> (Area, f32) {
 }
 pub fn icon() -> HICON {
     unsafe {
-        let data = include_bytes!("../assets/ClothesRack.ico");
+        let data = include_bytes!("../assets/ClothesRackTray.ico");
         let n = u16::from_le_bytes([data[4], data[5]]) as usize;
         // 托盘实际使用 16～32 像素小图。优先按当前系统小图尺寸选取简化轮廓。
         let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 32);
@@ -371,10 +371,12 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isiz
 pub fn init(icon: HICON) -> io::Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 正式版窗口取主程序资源，未打包的本地调试版本仍可使用托盘小图。
+        let app_icon = LoadIconW(GetModuleHandleW(null()), 1 as _);
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: GetModuleHandleW(null()),
-            hIcon: icon,
+            hIcon: if app_icon.is_null() { icon } else { app_icon },
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             lpszClassName: PANEL_CLASS,
             style: CS_DBLCLKS,

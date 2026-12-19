@@ -22,6 +22,15 @@ pub enum Page {
     Editor,
     Long,
 }
+impl Page {
+    /// 侧栏的七个页面共用主面板，快速搜索由独立的显示状态区分。
+    pub fn is_panel(self) -> bool {
+        matches!(
+            self,
+            Self::Home | Self::Images | Self::Texts | Self::Search | Self::Settings | Self::Themes | Self::Scenes
+        )
+    }
+}
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum Act {
     #[default]
@@ -1195,9 +1204,9 @@ impl Ui {
         let hot = self.hot;
         c.rounded(rect(10, 10, 167, 547), 12, 0xfff2f6fb);
         c.fill(rect(166, 10, 11, 547), 0xfff2f6fb);
-        // 复用安装包中的多分辨率图标，避免为每次悬停重绘重复解码。
+        // 主面板使用与 README 相同的高清原稿，避免系统按小图标尺寸选帧。
         if self.logo.is_none() {
-            self.logo = Canvas::memory(include_bytes!("../assets/ClothesRack.ico"), 96).ok();
+            self.logo = Canvas::memory(include_bytes!("../assets/ClothesRack.png"), 160).ok();
         }
         if let Some(icon) = &self.logo {
             c.blit(icon, rect(24, 30, 44, 44));
@@ -1352,7 +1361,7 @@ impl Ui {
                 self.hits.push((r, Act::Key));
             }
             Page::Themes => {
-                c.text("顶部实时预览整套挂架。悬停试用，点击保存。", rect(204, 95, 584, 30), 14, MUTED, false, false);
+                c.text("悬停预览整套挂架，点击保存。", rect(204, 95, 584, 30), 14, MUTED, false, false);
                 for (i, (_, name)) in MATERIALS.iter().enumerate() {
                     let r = rect(205 + (i % 2) as i32 * 301, 140 + (i / 2) as i32 * 101, 289, 88);
                     let a = Act::Theme(i);

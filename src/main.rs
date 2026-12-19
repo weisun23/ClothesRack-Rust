@@ -319,6 +319,40 @@ fn scroll_frame(screen: Area, selection: Area) -> io::Result<Canvas> {
     }
     Ok(mask)
 }
+/// 所有主面板共用工作区、缩放和坐标。小屏只在四周没有预览空间时统一预留高度。
+fn panel_layout(work: Area, dpi: f32, saved: Option<[i32; 2]>) -> (Area, f32) {
+    let mut scale = dpi.min(work.w as f32 / 830.).min(work.h as f32 / 568.);
+    if work.w as f32 - 830. * scale < 160. {
+        scale = scale.min((work.h - 80).max(1) as f32 / 568.);
+    }
+    let w = ((830. * scale).ceil() as i32).min(work.w);
+    let h = ((568. * scale).ceil() as i32).min(work.h);
+    let [x, y] = saved.unwrap_or([work.x + (work.w - w) / 2, work.y + (work.h - h) / 2]);
+    let area = rect(x.clamp(work.x, work.x + work.w - w), y.clamp(work.y, work.y + work.h - h), w, h);
+    (area, scale)
+}
+/// 优先使用面板上方的空间。贴顶时选可容纳更多预览内容的空白区域，不移动面板。
+fn preview_slot(work: Area, panel: Area, height: i32, dpi: f32) -> Area {
+    let top = panel.y - work.y;
+    let below = panel.y + panel.h;
+    let right = panel.x + panel.w;
+    let mut slot = rect(work.x, work.y, work.w, top);
+    if top < 80 {
+        let candidates = [
+            rect(work.x, below, work.w, work.y + work.h - below),
+            rect(work.x, work.y, panel.x - work.x, work.h),
+            rect(right, work.y, work.x + work.w - right, work.h),
+        ];
+        // 预览沿用真实挂架的最小逻辑宽度，侧边过窄时优先使用下方。
+        for other in candidates {
+            if (other.h * 460).min(other.w * height) > (slot.h * 460).min(slot.w * height) {
+                slot = other
+            }
+        }
+    }
+    slot.h = slot.h.min((height as f32 * dpi.min(slot.w as f32 / 460.)).ceil() as i32).max(1);
+    slot
+}
 fn pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) < 0 }
 }
@@ -755,16 +789,10 @@ impl App {
         }
     }
     fn remember_window(&mut self) {
-        if self.ui.quick_find {
+        if self.ui.quick_find || !self.ui.page.is_panel() {
             return;
         }
-        let key = match self.ui.page {
-            Page::Images => "basket",
-            Page::Search => "search",
-            Page::Settings => "settings",
-            Page::Texts => "texts",
-            _ => return,
-        };
+        let key = "panel";
         let p = [self.area.x, self.area.y];
         let mut changed = self.s.positions.get(key) != Some(&p);
         self.s.positions.insert(key.into(), p);
@@ -863,6 +891,10 @@ impl App {
         }
     }
     fn close(&mut self) {
+        self.leave_page(false)
+    }
+    // 左侧导航只结束原页面的输入和任务，保留主窗及缓冲，避免切换时闪烁。
+    fn leave_page(&mut self, keep_panel: bool) {
         self.cancel_range();
         if self.draft_active {
             if let Err(e) = self.clear_draft() {
@@ -897,8 +929,10 @@ impl App {
         self.drag_entered = None;
         transfer::target(Page::Hidden, 0, 1., 0, 0, self.s.rod_gap, false);
         release_mouse();
-        hide(self.h);
-        self.frame = None;
+        if !keep_panel {
+            hide(self.h);
+            self.frame = None;
+        }
         self.end_search();
         self.preview_wanted = None;
         self.space_preview = false;
@@ -1011,17 +1045,7 @@ impl App {
             let (w, h) = ((544. * self.dpi).ceil() as i32, (362. * self.dpi).ceil() as i32);
             self.area = rect(screen.x + (screen.w - w) / 2, screen.y + (screen.h - h) / 3, w, h);
         } else {
-            // 外观面板为当前挂件留出可见空间，窄屏和高缩放下同步缩放。
-            let head = if self.theme_rack.is_some() { self.theme_height() } else { 0 };
-            self.dpi = k.min(screen.w as f32 / 830.).min(screen.h as f32 / (568 + head) as f32);
-            let (w, h) = ((830. * self.dpi).ceil() as i32, (568. * self.dpi).ceil() as i32);
-            let margin = (head as f32 * self.dpi).ceil() as i32;
-            self.area = rect(screen.x + (screen.w - w) / 2, screen.y + ((screen.h - h + margin) / 2).max(margin), w, h);
-            if let Some([x, y]) = saved {
-                self.area.x = x.clamp(screen.x, (screen.x + screen.w - w).max(screen.x));
-                self.area.y =
-                    y.clamp(screen.y + margin.min((screen.h - h).max(0)), (screen.y + screen.h - h).max(screen.y));
-            }
+            (self.area, self.dpi) = panel_layout(screen, k, saved);
         }
     }
     fn theme_height(&self) -> i32 {
@@ -1034,7 +1058,8 @@ impl App {
             return Ok(());
         }
         let animate = page == Page::Rack && self.ui.page != Page::Rack && self.drop_strip.is_none();
-        self.close();
+        let keep_panel = self.ui.page.is_panel() && page.is_panel() && !self.ui.quick_find;
+        self.leave_page(keep_panel);
         topmost(self.h, page == Page::Rack)?;
         if page == Page::Settings {
             self.ui.startup = startup(None)?;
@@ -1063,15 +1088,17 @@ impl App {
         }
         self.ui.refresh(&self.s);
         self.outside = pressed(1) || pressed(2);
-        let key = match page {
-            Page::Images => "basket",
-            Page::Search => "search",
-            Page::Settings => "settings",
-            Page::Texts => "texts",
-            _ => "",
-        };
-        let saved = self.s.positions.get(key).copied();
-        self.layout(saved, animate);
+        if !keep_panel {
+            // 旧配置分别保存了四个坐标。首次打开优先沿用设置位置，之后只写统一的 panel。
+            let saved = if page == Page::Rack {
+                None
+            } else {
+                ["panel", "settings", "basket", "texts", "search"]
+                    .iter()
+                    .find_map(|key| self.s.positions.get(*key).copied())
+            };
+            self.layout(saved, animate);
+        }
         self.timer(CACHE, 0);
         self.paint()?;
         show(self.h, page != Page::Rack);
@@ -1189,13 +1216,13 @@ impl App {
             self.ui.visible_images.clear();
             self.ui.requests.clear();
             if let Some(h) = self.theme_rack.filter(|_| matches!(page, Page::Themes | Page::Settings)) {
-                // 复用实际挂架绘制与异步缩略图缓存。随后 panel 重建设置页命中区，预览保持只读。
-                let (m, _) = screen(a.x + a.w / 2, a.y + a.h / 2, false);
-                let height = theme_height;
-                let mut preview = Canvas::new(m.w, (height as f32 * self.dpi).ceil() as i32)?;
-                preview.scale(self.dpi);
-                self.ui.rack(&mut preview, &self.s, (m.w as f32 / self.dpi) as i32, height);
-                preview.present(h, m.x, m.y, rack_alpha)?;
+                let (work, _) = screen(a.x + a.w / 2, a.y + a.h / 2, true);
+                let slot = preview_slot(work, a, theme_height, self.dpi);
+                let scale = self.dpi.min(slot.h as f32 / theme_height as f32).min(slot.w as f32 / 460.);
+                let mut preview = Canvas::new(slot.w, slot.h)?;
+                preview.scale(scale);
+                self.ui.rack(&mut preview, &self.s, (slot.w as f32 / scale).round() as i32, theme_height);
+                preview.present(h, slot.x, slot.y, rack_alpha)?;
                 show(h, false);
             }
         }
@@ -3101,10 +3128,6 @@ impl App {
                     }
                 }
             }
-            let center = self.area.x + self.area.w / 2;
-            self.layout(Some([self.area.x, self.area.y]), false);
-            let (work, _) = screen(center, self.area.y, true);
-            self.area.x = (center - self.area.w / 2).clamp(work.x, (work.x + work.w - self.area.w).max(work.x));
         }
         self.paint()
     }
@@ -3762,7 +3785,6 @@ impl App {
                 if let Some(n) = ask_number(desk::NUMBERS[i].0, v, min, max) {
                     self.s.set_number(i, n);
                     self.invalidate_undo();
-                    self.layout(Some([self.area.x, self.area.y]), false);
                     self.change()?;
                 }
             }
@@ -6233,7 +6255,6 @@ impl App {
                         self.down = None;
                         release_mouse();
                         self.invalidate_undo();
-                        self.layout(Some([self.area.x, self.area.y]), false);
                         self.save()?;
                         records::log(&self.root, &format!("调整挂架 参数={i} 数值={}", self.s.number(i).0));
                     }
@@ -7279,6 +7300,39 @@ fn valid_date(d: &str) -> bool {
 #[cfg(test)]
 mod command_tests {
     use super::*;
+    #[test]
+    fn panel_and_preview_stay_separate_across_scales() {
+        for work in [
+            rect(0, 0, 1920, 1128),
+            rect(-1366, 0, 1366, 720),
+            rect(0, -768, 1024, 768),
+            rect(32, 48, 800, 560),
+            rect(-3840, -1080, 3840, 2070),
+        ] {
+            for dpi in [1., 1.25, 1.5, 2., 3.] {
+                for saved in [
+                    None,
+                    Some([work.x, work.y]),
+                    Some([work.x + 70, work.y + 35]),
+                    Some([700000, 700000]),
+                    Some([-700000, -700000]),
+                ] {
+                    let (a, k) = panel_layout(work, dpi, saved);
+                    assert!(work.hit(a.x, a.y) && work.hit(a.x + a.w - 1, a.y + a.h - 1));
+                    assert_eq!(panel_layout(work, dpi, Some([a.x, a.y])), (a, k));
+                    for height in [136, 178, 236, 692] {
+                        let b = preview_slot(work, a, height, k);
+                        assert!(b.w > 0 && b.h > 0 && work.hit(b.x, b.y) && work.hit(b.x + b.w - 1, b.y + b.h - 1));
+                        assert!(b.x + b.w <= a.x || b.y + b.h <= a.y || b.x >= a.x + a.w || b.y >= a.y + a.h);
+                        if a.y - work.y >= 80 {
+                            assert_eq!(b.y, work.y);
+                            assert_eq!(b.w, work.w)
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn scroll_controls_with_negative_coordinates() {
         let m = rect(-2560, -1440, 2560, 1440);

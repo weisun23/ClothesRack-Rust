@@ -523,6 +523,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     writeln!(report, "通过 标注样式按工具记忆并重读")?;
     writeln!(report, "通过 白板、标注颜色和显示变化后选区与导出像素保留")?;
     verify_organize(&mut app, &root, &mut report)?;
+    verify_navigation(&mut app, &mut report)?;
     for (page, name) in [
         (Page::Home, "首页"),
         (Page::Settings, "设置"),
@@ -540,10 +541,13 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             let h = app.theme_rack.ok_or_else(|| io::Error::other("材质预览窗未建立"))?;
             let before = app.s.theme;
             let bounds = pos(h);
+            let area = pos(app.h);
+            let work = screen(area.x + area.w / 2, area.y + area.h / 2, true).0;
             assert_ok(
                 unsafe { IsWindowVisible(h) != 0 && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 }
-                    && bounds.y + bounds.h <= app.area.y + 1,
-                "挂架预览应常开、穿透且在面板上方",
+                    && bounds == preview_slot(work, area, app.theme_height(), app.dpi)
+                    && (area.y - work.y < 80 || bounds.y + bounds.h <= area.y),
+                "挂架预览须可见、穿透且优先位于主窗上方",
             )?;
             let card = app.ui.hits.iter().find(|(_, a)| *a == Act::Theme(5)).unwrap().0;
             app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, card.x + 30, card.y + 20)?;
@@ -844,6 +848,105 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         DestroyIcon(ico);
     }
     Ok(())
+}
+
+/// 使用不同的旧版坐标，从真实菜单命中区切页，验证主窗口和独立预览的几何关系。
+fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
+    app.close();
+    let original = app.s.positions.clone();
+    let old_tab = app.ui.preferences;
+    app.ui.preferences = 0;
+    let (work, _) = monitor(true);
+    app.s.positions.clear();
+    for (key, x, y) in [("settings", 335, 110), ("basket", 225, 85), ("texts", 337, 138), ("search", 312, 107)] {
+        app.s.positions.insert(key.into(), [work.x + x, work.y + y]);
+    }
+    app.open(Page::Settings)?;
+    let base = pos(app.h);
+    let expected = panel_layout(work, screen(work.x, work.y, true).1, app.s.positions.get("settings").copied()).0;
+    assert_ok(base == expected, "旧版坐标未优先沿用偏好设置")?;
+    let buffer = app.frame.as_ref().unwrap().pixels().as_ptr();
+    let (display, _) = screen(base.x + base.w / 2, base.y + base.h / 2, true);
+    let click = |app: &mut App, a: Act| -> io::Result<()> {
+        let b = app
+            .ui
+            .hits
+            .iter()
+            .find(|(_, act)| *act == a)
+            .ok_or_else(|| io::Error::other(format!("找不到导航 {a:?}")))?
+            .0;
+        let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
+        assert_ok(hit(&app.ui.hits, x, y) == a, "导航中心点命中错误")?;
+        for message in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            app.mouse(&MSG { hwnd: app.h, message, ..unsafe { zeroed() } }, x, y)?;
+        }
+        pump(app, 50)?;
+        if let Act::Go(page) = a {
+            assert_ok(app.ui.page == page, "侧栏点击未进入目标页面")?;
+        }
+        assert_ok(
+            unsafe { IsWindowVisible(app.h) != 0 && GetWindowLongPtrW(app.h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 },
+            "普通面板隐藏或置顶",
+        )?;
+        if let Some(h) = app.theme_rack {
+            let p = pos(h);
+            let r = pos(app.h);
+            assert_ok(
+                p.w > 0
+                    && p.h > 0
+                    && p.x >= display.x
+                    && p.y >= display.y
+                    && p.x + p.w <= display.x + display.w
+                    && p.y + p.h <= display.y + display.h,
+                "挂架预览超出工作区",
+            )?;
+            assert_ok(
+                p.x + p.w <= r.x || p.y + p.h <= r.y || r.x + r.w <= p.x || r.y + r.h <= p.y,
+                "挂架预览遮住了面板",
+            )?;
+        }
+        Ok(())
+    };
+    for page in [Page::Images, Page::Texts, Page::Search, Page::Home, Page::Scenes, Page::Themes, Page::Settings] {
+        click(app, Act::Go(page))?;
+        assert_ok(app.frame.as_ref().unwrap().pixels().as_ptr() == buffer, "导航切换时重新分配了窗口画布")?;
+        if pos(app.h) != base {
+            return Err(io::Error::other(format!("切换到 {page:?} 窗口发生位移 {base:?} → {:?}", pos(app.h))));
+        }
+    }
+    for tab in [1, 2, 0, 7, 4, 5, 6, 3, 1] {
+        click(app, Act::Preferences(tab))?;
+        assert_ok(pos(app.h) == base && app.theme_rack.is_some() == (tab == 1), "切换设置分类后位置或预览异常")?;
+    }
+    // 将拖动终点限定在测试桌面的工作区左上角，不移动用户的系统指针。
+    let (mx, my) = cursor();
+    app.moving = Some((mx - work.x, my - work.y));
+    app.down = Some((Act::None, 0, 0, Instant::now()));
+    for message in [WM_MOUSEMOVE, WM_LBUTTONUP] {
+        app.mouse(&MSG { hwnd: app.h, message, ..unsafe { zeroed() } }, 0, 0)?;
+    }
+    let edge = pos(app.h);
+    assert_ok(edge.x == work.x && edge.y == work.y, "主窗拖动没有在贴边位置停下")?;
+    click(app, Act::Go(Page::Themes))?;
+    assert_ok(pos(app.h) == edge && app.theme_rack.is_some(), "贴边切换外观移动了主面板")?;
+    app.close();
+    let saved = records::load(&app.root)?;
+    assert_ok(saved.positions.get("panel") == Some(&[edge.x, edge.y]), "拖动后主窗口坐标未保存")?;
+    app.open(Page::Search)?;
+    assert_ok(pos(app.h) == edge, "重新打开未使用主窗口位置")?;
+    app.action(Act::Find)?;
+    app.close();
+    app.open(Page::Home)?;
+    assert_ok(pos(app.h) == edge, "快速搜索覆盖了主窗口位置")?;
+    app.close();
+    app.s.positions = original;
+    app.ui.preferences = old_tab;
+    app.save()?;
+    writeln!(
+        report,
+        "通过 七个侧栏页面与八个设置分类切换，窗口保持 {} × {}，贴边预览避让、重开记忆与快速搜索独立",
+        base.w, base.h
+    )
 }
 
 /// 临时资料验证搜索栏、收藏和区间选择，不访问桌面剪贴板。
@@ -1148,7 +1251,7 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     let plain = plain.to_string_lossy().into_owned();
     let source = Item::Image(plain.clone());
     app.s.collect(plain.clone(), false, false);
-    app.s.positions.insert("basket".into(), [700_000, 700_000]);
+    app.s.positions.insert("panel".into(), [700_000, 700_000]);
     app.open(Page::Images)?;
     let area = screen(app.area.x, app.area.y, true).0;
     assert_ok(area.hit(app.area.x, app.area.y), "窗口未回到可见区域")?;

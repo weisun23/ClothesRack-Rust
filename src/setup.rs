@@ -343,9 +343,13 @@ fn install_checked(dir: &Path, system: bool, owner: HWND, commit: impl FnOnce() 
     fs::remove_dir(stage)?;
     result?;
     if system {
+        // 同路径升级后只通知外壳更新这两个项目，不覆盖用户快捷方式或清空全局图标缓存。
+        unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW, file(&exe).as_ptr().cast(), null()) }
         if let Ok(link) = desktop() {
             if let Err(e) = install_link(dir, &link) {
                 eprintln!("桌面快捷方式未更新 {e}");
+            } else if link.is_file() {
+                unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW, file(&link).as_ptr().cast(), null()) }
             }
         }
     }
