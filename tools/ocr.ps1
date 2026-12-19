@@ -1,4 +1,4 @@
-# 只使用 Windows 本机识别语言，逐行接收路径并返回单行结果。
+# 只使用 Windows 本机识别语言，每个文件返回一行 JSON，保留各行文字和空格。
 $ErrorActionPreference='Stop'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -30,7 +30,8 @@ while($null -ne ($line=[Console]::ReadLine())){
         $op=$decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,[Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied,$transform,[Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,[Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)
         $bitmap=Wait-RackOcr $op ([Windows.Graphics.Imaging.SoftwareBitmap])
         $result=Wait-RackOcr ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-        [Console]::WriteLine('OK '+($result.Text -replace '[\r\n]+',' '))
+        $recognized = ($result.Lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine
+        [Console]::WriteLine('OK '+(ConvertTo-Json -InputObject ([string]$recognized) -Compress))
     } catch {
         [Console]::WriteLine('FAIL')
     } finally {

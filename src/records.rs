@@ -125,9 +125,7 @@ pub fn recognize(paths: Vec<String>, tx: std::sync::mpsc::SyncSender<(String, Op
             if reader.read_line(&mut line)? == 0 {
                 return Err(io::Error::other("请检查系统 OCR 语言包"));
             }
-            let text = line
-                .strip_prefix("OK ")
-                .map(|v| v.chars().filter(|c| !c.is_whitespace()).take(12000).collect::<String>());
+            let text = line.strip_prefix("OK ").map(|v| serde_json::from_str::<String>(v.trim_end())).transpose()?;
             if tx.send((path, text)).is_err() {
                 break;
             }

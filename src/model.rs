@@ -33,6 +33,24 @@ pub fn is_image(s: &str) -> bool {
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "ico"
     )
 }
+/// 本地提取网站标识，不请求网络图标，避免预览泄露浏览记录及 URL 参数。
+pub fn website(url: &str) -> &str {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, s)| s)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.is_empty() {
+        "网页"
+    } else {
+        host
+    }
+}
 pub fn web(s: &str) -> bool {
     let Some((scheme, rest)) = s.split_once("://") else { return false };
     (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
@@ -58,6 +76,28 @@ impl Item {
             Self::Image(s)
         } else {
             Self::File(s)
+        }
+    }
+    /// 列表和挂件只显示别名或网站主机名；复制和启动始终使用实际内容。
+    pub fn label<'a>(&'a self, state: &'a State) -> &'a str {
+        if let Self::Note(id) = self {
+            return state.texts.iter().find(|n| &n.id == id).map_or("失效的便签", |n| {
+                if n.title.is_empty() {
+                    n.content.as_str()
+                } else {
+                    n.title.as_str()
+                }
+            });
+        }
+        if let Some(name) = state.labels.get(self.path()) {
+            return name;
+        }
+        match self {
+            Self::Link(url) => website(url),
+            Self::File(path) if path.to_ascii_lowercase().ends_with(".lnk") => {
+                Path::new(path).file_stem().and_then(|v| v.to_str()).unwrap_or(self.name(state))
+            }
+            _ => self.name(state),
         }
     }
     pub fn name<'a>(&'a self, store: &'a State) -> &'a str {
@@ -87,6 +127,9 @@ pub struct Note {
 pub struct Rod {
     pub name: String,
     pub items: Vec<Item>,
+    /// 仅保护这根杆免于下拉清空，不影响手动整理或外部文件。
+    #[serde(default)]
+    pub pull_locked: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Scene {
@@ -133,7 +176,7 @@ impl Scene {
     pub fn new(name: String) -> Self {
         Self {
             name,
-            rods: vec![Rod { name: "默认绳子".into(), items: vec![] }],
+            rods: vec![Rod { name: "默认绳子".into(), items: vec![], pull_locked: false }],
             default: 0,
             locked: vec![],
             id: now(),
@@ -181,6 +224,7 @@ pub struct State {
     /// 保留每种标注的粗细，共用颜色与文字粗体偏好。
     pub pen_widths: [i32; 14],
     pub pen_color: usize,
+    pub badge_size: i32,
     pub text_bold: bool,
     pub rod_gap: i32,
     pub rack_opacity: i32,
@@ -191,6 +235,7 @@ pub struct State {
     pub lens: bool,
     pub shot_preview: bool,
     pub pin_auto_hide: bool,
+    pub pin_snap: bool,
     pub scroll_speed: usize,
     pub favorites: HashSet<Item>,
     pub retention_days: u32,
@@ -209,6 +254,10 @@ pub struct State {
     pub basket_days: usize,
     pub basket_pending: bool,
     pub basket_page: usize,
+    /// 0 到 2 为紧凑、标准、大图，3 为列表，保留原有四列的默认值。
+    pub basket_view: usize,
+    /// 显示别名独立于路径和网址，避免重命名或改写外部文件。
+    pub labels: HashMap<String, String>,
     pub long_press: bool,
     pub update_notice: bool,
     pub notified_version: String,
@@ -254,12 +303,18 @@ pub struct State {
     pub pick_format: usize,
     /// 仅明确开启时临时保存已框选的截图。
     pub draft_enabled: bool,
+    /// 首页的两类内容由本机独立授权，默认不预览。
+    pub home_images: bool,
+    pub folded: bool,
+    /// 0 表示沿用 Windows 缩放，拖动窗口右下角后记录手动缩放百分比。
+    pub panel_zoom: i32,
+    pub home_notes: bool,
 }
 /// 优先排列绘图和输出工具。保留原编号，旧版自定义顺序不受升级影响。
 pub fn default_toolbar() -> Vec<usize> {
     vec![
-        0, 1, 2, 13, 3, 5, 4, 14, 6, 15, 18, 16, 17, 30, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 8, 9, 10, 11,
-        12,
+        0, 1, 2, 13, 3, 5, 4, 31, 14, 6, 15, 18, 16, 17, 30, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 8, 9, 10,
+        11, 12,
     ]
 }
 impl Default for State {
@@ -274,6 +329,7 @@ impl Default for State {
             toolbar_customized: false,
             pen_widths: [3; 14],
             pen_color: 0,
+            badge_size: 16,
             text_bold: true,
             rod_gap: 29,
             rack_opacity: 100,
@@ -283,6 +339,7 @@ impl Default for State {
             lens: true,
             shot_preview: true,
             pin_auto_hide: true,
+            pin_snap: true,
             scroll_speed: 1,
             favorites: HashSet::new(),
             retention_days: 0,
@@ -300,6 +357,8 @@ impl Default for State {
             basket_days: 0,
             basket_pending: false,
             basket_page: 0,
+            basket_view: 1,
+            labels: HashMap::new(),
             long_press: true,
             update_notice: true,
             notified_version: String::new(),
@@ -335,12 +394,16 @@ impl Default for State {
             sequence_key: (0, 0),
             find_key: (0, 0),
             clip_exclusions: vec![],
-            compact_tools: false,
+            compact_tools: true,
             pen_custom: None,
             stroke_style: 0,
             recent_colors: vec![],
             pick_format: 0,
             draft_enabled: false,
+            home_images: false,
+            folded: false,
+            panel_zoom: 0,
+            home_notes: false,
             extra_keys: [
                 (32, 3),
                 (86, 3),
@@ -412,6 +475,9 @@ impl State {
             23 => &mut s.update_notice,
             24 => &mut s.compact_tools,
             25 => &mut s.draft_enabled,
+            26 => &mut s.home_images,
+            27 => &mut s.home_notes,
+            28 => &mut s.pin_snap,
             _ => unreachable!(),
         }
     }
@@ -556,6 +622,9 @@ impl State {
                 _ => {}
             }
         }
+        for path in &images {
+            self.labels.remove(*path);
+        }
         if !images.is_empty() {
             self.images.retain(|p| !images.contains(p));
         }
@@ -646,6 +715,11 @@ impl State {
             self.owned.remove(p);
             self.screenshots.remove(p);
         }
+        if changed {
+            if let Some(label) = self.labels.remove(old.path()) {
+                self.labels.insert(new.path().to_owned(), label);
+            }
+        }
         if changed && self.favorites.remove(old) {
             self.favorites.insert(new);
         }
@@ -663,6 +737,7 @@ impl State {
             *w = (*w).clamp(1, 48)
         }
         self.pen_color = self.pen_color.min(5);
+        self.badge_size = self.badge_size.clamp(9, 48);
         self.pick_format = self.pick_format.min(3);
         self.pen_custom = self.pen_custom.map(|c| c | 0xff000000);
         self.stroke_style = self.stroke_style.min(2);
@@ -672,6 +747,9 @@ impl State {
         }
         self.rod_gap = self.rod_gap.clamp(26, 64);
         self.rack_opacity = self.rack_opacity.clamp(35, 100);
+        if self.panel_zoom != 0 {
+            self.panel_zoom = self.panel_zoom.clamp(75, 180)
+        }
         self.appearance = self.appearance.min(2);
         self.scroll_speed = self.scroll_speed.min(2);
         let mut seen = HashSet::new();
@@ -685,7 +763,8 @@ impl State {
             self.retention_days = 0;
         }
         self.basket_filter = self.basket_filter.min(2);
-        self.basket_days = self.basket_days.min(3);
+        self.basket_days = self.basket_days.min(6);
+        self.basket_view = self.basket_view.min(3);
         self.basket_page = self.basket_page.min(self.images.len());
         self.screenshots.extend(self.owned.iter().cloned());
         let note_ids: HashSet<_> = self.texts.iter().map(|t| &t.id).collect();
@@ -741,6 +820,7 @@ impl State {
         self.preview = self.preview.clamp(30, 95);
         self.slide = self.slide.clamp(0, 100);
         self.edge_band = self.edge_band.clamp(1, 16);
+        self.prune_labels();
         Ok(())
     }
     pub fn read(path: &Path, import: bool) -> io::Result<Self> {
@@ -761,7 +841,10 @@ impl State {
             let original = default_toolbar();
             if !restored.toolbar_customized
                 && (legacy && restored.toolbar.iter().copied().eq(0..13)
-                    || restored.toolbar.iter().copied().eq(original.iter().copied().filter(|&i| i != 30)))
+                    || [30, 31].iter().any(|&omitted| {
+                        restored.toolbar.iter().copied().eq(original.iter().copied().filter(|&i| i != omitted))
+                    })
+                    || restored.toolbar.iter().copied().eq(original.iter().copied().filter(|&i| i < 30)))
             {
                 restored.toolbar = original;
             }
@@ -772,6 +855,8 @@ impl State {
             state.retention_days = 0;
             // 未完成截图的保存授权只在本机生效，不能由备份开启。
             state.draft_enabled = false;
+            state.home_images = false;
+            state.home_notes = false;
             state.screenshots.extend(state.owned.drain());
             let base = now();
             for (i, scene) in state.scenes.iter_mut().enumerate() {
@@ -925,7 +1010,7 @@ impl State {
                     }
                     items.push(it);
                 }
-                scene.rods.push(Rod { name: string(&r["Name"]), items });
+                scene.rods.push(Rod { name: string(&r["Name"]), items, pull_locked: false });
             }
             s.scenes.push(scene)
         }
@@ -965,6 +1050,8 @@ impl State {
         old.watch = self.watch;
         old.daily_backup = self.daily_backup;
         old.draft_enabled = self.draft_enabled;
+        old.home_images = self.home_images;
+        old.home_notes = self.home_notes;
         old.clip_exclusions.clone_from(&self.clip_exclusions);
         if start == 0 {
             old.validate()?;
@@ -1013,6 +1100,27 @@ impl State {
         }
         merged.validate()?;
         Ok(merged)
+    }
+    /// 清掉已完全移除的文件与网址别名，不影响仍被其他场景引用的同一项目。
+    pub fn prune_labels(&mut self) {
+        if self.labels.is_empty() {
+            return;
+        }
+        let paths: HashSet<_> = self
+            .scenes
+            .iter()
+            .flat_map(|s| &s.rods)
+            .flat_map(|r| &r.items)
+            .filter(|it| !matches!(it, Item::Note(_)))
+            .map(Item::path)
+            .chain(self.images.iter().map(String::as_str))
+            .collect();
+        self.labels.retain(|path, name| {
+            paths.contains(path.as_str())
+                && !name.trim().is_empty()
+                && name.chars().count() <= 40
+                && !name.chars().any(char::is_control)
+        });
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let temp = path.with_extension("json.tmp");
@@ -1136,6 +1244,21 @@ mod tests {
         assert_eq!(old.toolbar, restored.toolbar);
         assert!(!restored.hover);
         std::fs::remove_file(file).unwrap();
+    }
+    #[test]
+    fn toolbar_upgrade_preserves_choice_and_adds_badge() {
+        let mut s = State::default();
+        assert!(s.compact_tools);
+        s.compact_tools = false;
+        s.toolbar.retain(|id| *id != 31);
+        let path = std::env::temp_dir().join(format!("Rack-toolbar-{}-{}.json", std::process::id(), now()));
+        s.save(&path).unwrap();
+        let restored = State::read(&path, false).unwrap();
+        assert!(restored.toolbar.contains(&31) && !restored.compact_tools);
+        s.toolbar_customized = true;
+        s.save(&path).unwrap();
+        assert!(!State::read(&path, false).unwrap().toolbar.contains(&31));
+        std::fs::remove_file(path).unwrap()
     }
     #[test]
     fn preferences_compatibility_and_toolbar_bounds() {
@@ -1271,6 +1394,27 @@ mod tests {
         assert_eq!(&before, s.rack());
         assert_eq!(s.images.len(), CAPACITY + 1);
         assert!(!s.text_feedback && s.image_feedback);
+    }
+    #[test]
+    fn labels_do_not_modify_paths_or_expose_link_credentials() {
+        let mut s = State::default();
+        let url = Item::Link("https://name:sample@www.demo.invalid:8080/space?a=1".into());
+        assert_eq!(url.label(&s), "demo.invalid:8080");
+        s.labels.insert(url.path().to_owned(), "开发文档".into());
+        s.rack_mut().place(url.clone(), 0, 0);
+        s.prune_labels();
+        assert_eq!(url.label(&s), "开发文档");
+        assert_eq!(url.name(&s), url.path());
+        let file = Item::File(r"D:\示例\工具.lnk".into());
+        assert_eq!(file.label(&s), "工具");
+        s.labels.insert(file.path().into(), "软件".into());
+        s.rack_mut().place(file.clone(), 0, 1);
+        let renamed = Item::File(r"D:\示例\新版.lnk".into());
+        assert!(s.relink(&file, renamed.clone()));
+        assert_eq!(renamed.label(&s), "软件");
+        s.rack_mut().remove(&url);
+        s.prune_labels();
+        assert_eq!(s.labels.len(), 1);
     }
     #[test]
     fn failed_move_preserves_order() {

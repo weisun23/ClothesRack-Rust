@@ -509,19 +509,47 @@ pub fn paste_to(target: (HWND, HWND)) -> bool {
             && SendMessageTimeoutW(target.1, WM_PASTE, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 300, null_mut()) != 0
     }
 }
-pub fn popup(owner: HWND, items: &[(u32, &str, bool)]) -> u32 {
-    unsafe {
-        let menu = CreatePopupMenu();
-        for &(id, title, sel) in items {
-            let flags = if id == 0 {
-                MF_SEPARATOR
-            } else if sel {
-                MF_CHECKED
-            } else {
-                MF_STRING
-            };
+/// 普通菜单和托盘子菜单共用命令编码、分隔线和 Windows 的 & 转义。
+pub fn append_commands(menu: HMENU, items: &[(u32, &str, bool)]) {
+    for &(id, title, sel) in items {
+        let flags = if id == 0 {
+            MF_SEPARATOR
+        } else if sel {
+            MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        unsafe {
             AppendMenuW(menu, flags, id as usize, wide(&title.replace('&', "&&")).as_ptr());
         }
+    }
+}
+/// 成功时子菜单由父菜单统一释放，构建失败时立即清理整棵菜单。
+pub fn append_group(root: HMENU, title: &str, rows: &[(u32, &str, bool)]) -> io::Result<()> {
+    let child = unsafe { CreatePopupMenu() };
+    if child.is_null()
+        || unsafe { AppendMenuW(root, MF_POPUP, child as usize, wide(&title.replace('&', "&&")).as_ptr()) } == 0
+    {
+        let err = io::Error::last_os_error();
+        unsafe {
+            if !child.is_null() {
+                DestroyMenu(child);
+            }
+            DestroyMenu(root);
+        }
+        return Err(err);
+    }
+    append_commands(child, rows);
+    Ok(())
+}
+pub fn popup(owner: HWND, items: &[(u32, &str, bool)]) -> u32 {
+    let menu = unsafe { CreatePopupMenu() };
+    append_commands(menu, items);
+    show_menu(owner, menu)
+}
+/// 子菜单挂接后由顶层菜单一并释放。
+pub fn show_menu(owner: HWND, menu: HMENU) -> u32 {
+    unsafe {
         SetForegroundWindow(owner);
         let (x, y) = cursor();
         let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, owner, null());
@@ -599,6 +627,7 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
         let mut buf = vec![0u16; 32768];
         let filter = wide(match ext {
             "json" => "配置文件\0*.json\0",
+            "txt" => "文本文件\0*.txt\0",
             "png" => "PNG 图片（保留透明）\0*.png\0JPEG 图片（白底）\0*.jpg;*.jpeg\0BMP 图片（白底）\0*.bmp\0",
             _ => "所有文件\0*.*\0",
         });
@@ -724,7 +753,7 @@ pub fn week_start() -> String {
     }
     date(crate::model::now().saturating_sub(u64::from((local.wDayOfWeek + 6) % 7) * 86400000))
 }
-pub fn date(ms: u64) -> String {
+fn local_time(ms: u64) -> SYSTEMTIME {
     unsafe {
         let t = ms.saturating_mul(10000).saturating_add(116444736000000000);
         let src = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
@@ -732,8 +761,16 @@ pub fn date(ms: u64) -> String {
         let mut date: SYSTEMTIME = zeroed();
         FileTimeToLocalFileTime(&src, &mut local);
         FileTimeToSystemTime(&local, &mut date);
-        format!("{:04}-{:02}-{:02}", date.wYear, date.wMonth, date.wDay)
+        date
     }
+}
+pub fn date(ms: u64) -> String {
+    let v = local_time(ms);
+    format!("{:04}-{:02}-{:02}", v.wYear, v.wMonth, v.wDay)
+}
+pub fn local_stamp(ms: u64) -> String {
+    let v = local_time(ms);
+    format!("{:02}-{:02} {:02}:{:02}", v.wMonth, v.wDay, v.wHour, v.wMinute)
 }
 /// 分层窗口不承载原生子编辑框，搜索时把无标题编辑框定位在搜索栏内以保留输入法和选区。
 pub fn search_edit(owner: HWND, r: Area, value: &str, dpi: f32) -> io::Result<(HWND, HFONT)> {
@@ -764,20 +801,100 @@ pub fn search_edit(owner: HWND, r: Area, value: &str, dpi: f32) -> io::Result<(H
         Ok((h, font))
     }
 }
+/// 只改变 JSON 的空白，不重排键、合并重名字段或把长整数转成浮点。
+fn tidy_json(source: &str) -> Result<String, &'static str> {
+    serde_json::from_str::<serde::de::IgnoredAny>(source).map_err(|_| "不是有效的 JSON，原文已保留")?;
+    let mut out = String::with_capacity(source.len());
+    let (mut quoted, mut escaped, mut depth) = (false, false, 0usize);
+    let mut last = ' ';
+    for ch in source.chars() {
+        if out.len() > 4_000_000 || depth > 128 {
+            return Err("整理后内容太长或嵌套过深，原文已保留");
+        }
+        if quoted {
+            out.push(ch);
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == '"' {
+                quoted = false
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        let closed = matches!(ch, ']' | '}');
+        let opened = matches!(last, '[' | '{');
+        if closed {
+            depth = depth.saturating_sub(1)
+        }
+        if last == ',' || closed != opened {
+            out.push_str("\r\n");
+            for _ in 0..depth {
+                out.push_str("  ")
+            }
+        }
+        out.push(ch);
+        match ch {
+            '[' | '{' => depth += 1,
+            ':' => out.push(' '),
+            '"' => quoted = true,
+            _ => {}
+        }
+        last = ch;
+    }
+    Ok(out)
+}
+/// 整理后的文字留在原生编辑框，使用可撤销替换，只有用户确认后才交给保存流程。
+fn tidy_note(source: &str, choice: u32) -> Result<String, &'static str> {
+    let value = match choice {
+        1 => source.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\r\n"),
+        2 => {
+            let mut seen = std::collections::HashSet::new();
+            source.lines().filter(|line| seen.insert(*line)).collect::<Vec<_>>().join("\r\n")
+        }
+        3 => source.lines().map(str::trim).collect::<Vec<_>>().join("\r\n"),
+        4 => source.to_uppercase(),
+        5 => source.to_lowercase(),
+        6 => tidy_json(source)?,
+        _ => return Err("未知文字操作"),
+    };
+    if value.len() > 4_000_000 || value.trim().is_empty() {
+        return Err("整理后为空或超过 400 万字节，原文已保留");
+    }
+    Ok(value)
+}
 /// 原生多行编辑框保留输入法、选区、粘贴和系统撤销行为。Esc 取消，Ctrl+Enter 确认。
 pub fn input(title: &str, value: &str, multi: bool) -> Option<String> {
     input_dialog(title, value, multi, false)
 }
 /// 快捷键在编辑框有焦点时录入，仍然允许手工输入。只有确认后才修改全局注册。
 pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) -> Option<String> {
-    edit_dialog(title, value, multi, record_keys, false).map(|(text, _)| text)
+    edit_dialog(title, value, multi, record_keys, false, false).map(|(text, _)| text)
+}
+/// 识别结果只交给原生只读文本框，关闭时不回传正文，也不改动剪贴板。
+pub fn show_qr(results: &[String]) -> io::Result<()> {
+    let title = format!("二维码 · {} 条结果    只读，选中后可按 Ctrl+C 复制", results.len());
+    let value = results.join("\n\n────────────\n\n");
+    edit_dialog(&title, &value, true, false, false, true)
+        .map(|_| ())
+        .ok_or_else(|| io::Error::other("无法显示二维码结果"))
 }
 /// 便签才显示两个保存动作，避免普通输入框误写剪贴板。
-pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, note: bool) -> Option<(String, bool)> {
+pub fn edit_dialog(
+    title: &str,
+    value: &str,
+    multi: bool,
+    record_keys: bool,
+    note: bool,
+    read_only: bool,
+) -> Option<(String, bool)> {
     unsafe {
         let (area, ratio) = monitor(true);
-        let w = ((if note { 536. } else { 430. }) * ratio) as i32;
-        let h = ((if note {
+        let w = ((if note || read_only { 536. } else { 430. }) * ratio) as i32;
+        let h = ((if note || read_only {
             344.
         } else if multi {
             268.
@@ -805,7 +922,7 @@ pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, not
         let mut r = zeroed();
         GetClientRect(frame, &mut r);
         let normalized;
-        let value = if note {
+        let value = if multi {
             normalized = value.replace("\r\n", "\n").replace('\n', "\r\n");
             &normalized
         } else {
@@ -818,6 +935,7 @@ pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, not
             WS_CHILD
                 | WS_VISIBLE
                 | WS_TABSTOP
+                | if read_only { ES_READONLY as u32 } else { 0 }
                 | if multi {
                     WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
                 } else {
@@ -838,7 +956,13 @@ pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, not
         let button = CreateWindowExW(
             0,
             w!("BUTTON"),
-            if note { w!("保存并复制") } else { w!("确定") },
+            if read_only {
+                w!("关闭")
+            } else if note {
+                w!("保存并复制")
+            } else {
+                w!("确定")
+            },
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             r.right - 7 * pad,
             r.bottom - 3 * pad,
@@ -849,20 +973,24 @@ pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, not
             null_mut(),
             null(),
         );
-        let cancel = CreateWindowExW(
-            0,
-            w!("BUTTON"),
-            w!("取消"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            r.right - if note { 21 } else { 14 } * pad,
-            r.bottom - 3 * pad,
-            6 * pad,
-            2 * pad,
-            frame,
-            2 as HMENU,
-            null_mut(),
-            null(),
-        );
+        let cancel = if read_only {
+            null_mut()
+        } else {
+            CreateWindowExW(
+                0,
+                w!("BUTTON"),
+                w!("取消"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                r.right - if note { 21 } else { 14 } * pad,
+                r.bottom - 3 * pad,
+                6 * pad,
+                2 * pad,
+                frame,
+                2 as HMENU,
+                null_mut(),
+                null(),
+            )
+        };
         let save = if note {
             CreateWindowExW(
                 0,
@@ -881,14 +1009,43 @@ pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, not
         } else {
             null_mut()
         };
+        let tidy = if note {
+            CreateWindowExW(
+                0,
+                w!("BUTTON"),
+                w!("整理文字…"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                pad,
+                r.bottom - 3 * pad,
+                7 * pad,
+                2 * pad,
+                frame,
+                4 as HMENU,
+                null_mut(),
+                null(),
+            )
+        } else {
+            null_mut()
+        };
+        let body = || {
+            let mut buf = vec![0u16; (GetWindowTextLengthW(edit) + 1) as usize];
+            GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+            utf(&buf)
+        };
+        if edit.is_null() || button.is_null() {
+            DestroyWindow(frame);
+            return None;
+        }
         let font = CreateFontW(-pad, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Microsoft YaHei UI"));
-        for h in [edit, button, cancel, save].into_iter().filter(|h| !h.is_null()) {
+        for h in [edit, button, cancel, save, tidy].into_iter().filter(|h| !h.is_null()) {
             SendMessageW(h, WM_SETFONT, font as usize, 1);
         }
         ShowWindow(frame, SW_SHOW);
         SetForegroundWindow(frame);
         SetFocus(edit);
-        SendMessageW(edit, 0x00B1, 0, -1);
+        if !read_only {
+            SendMessageW(edit, 0x00B1, 0, -1);
+        }
         let mut m: MSG = zeroed();
         let mut accept = false;
         let mut copy = false;
@@ -900,15 +1057,52 @@ pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, not
                 }
                 break;
             }
-            if m.message == WM_KEYDOWN && m.wParam == 27 || m.message == WM_LBUTTONUP && m.hwnd == cancel {
+            if m.message == WM_KEYDOWN && m.wParam == 27 || !read_only && m.message == WM_LBUTTONUP && m.hwnd == cancel
+            {
                 break;
+            }
+            if m.message == WM_KEYDOWN && m.wParam == 65 && !record_keys && GetKeyState(17) < 0 && GetFocus() == edit {
+                SendMessageW(edit, 0x00B1, 0, -1);
+                continue;
+            }
+            if note && m.message == WM_LBUTTONUP && m.hwnd == tidy {
+                // 先释放按钮的系统捕获，菜单关闭后继续保留当前输入和撤销历史。
+                DispatchMessageW(&m);
+                let choice = popup(
+                    frame,
+                    &[
+                        (1, "去掉空白行", false),
+                        (2, "去掉重复行", false),
+                        (3, "去掉每行首尾空格", false),
+                        (0, "", false),
+                        (4, "转为大写", false),
+                        (5, "转为小写", false),
+                        (0, "", false),
+                        (6, "格式化 JSON", false),
+                    ],
+                );
+                if choice != 0 {
+                    let source = body();
+                    match tidy_note(&source, choice) {
+                        Ok(v) if v != source => {
+                            SendMessageW(edit, 0x00b1, 0, -1);
+                            SendMessageW(edit, 0x00c2, 1, wide(&v).as_ptr() as isize);
+                            SendMessageW(edit, 0x00b1, 0, 0);
+                            SendMessageW(edit, 0x00b7, 0, 0);
+                        }
+                        Err(msg) => error(msg),
+                        _ => {}
+                    }
+                }
+                SetFocus(edit);
+                continue;
             }
             if note && m.message == WM_LBUTTONUP && m.hwnd == save {
                 accept = true;
                 break;
             }
             if m.message == WM_LBUTTONUP && m.hwnd == button
-                || m.message == WM_KEYDOWN && m.wParam == 13 && (!multi || GetKeyState(17) < 0)
+                || m.message == WM_KEYDOWN && m.wParam == 13 && (read_only || !multi || GetKeyState(17) < 0)
             {
                 accept = true;
                 copy = note;
@@ -943,11 +1137,17 @@ pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, not
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        let mut buf = vec![0u16; (GetWindowTextLengthW(edit) + 1) as usize];
-        GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+        if read_only {
+            if IsWindow(frame) != 0 {
+                DestroyWindow(frame);
+            }
+            DeleteObject(font);
+            return Some((String::new(), false));
+        }
+        let result = accept.then(|| (body(), copy));
         DestroyWindow(frame);
         DeleteObject(font);
-        accept.then(|| (utf(&buf), copy))
+        result
     }
 }
 
@@ -1438,6 +1638,22 @@ fn read_clip_filtered(auto: bool, pictures: bool, text: bool, excluded: &[String
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+    #[test]
+    fn tidy_preview_keeps_order_and_json_literals() {
+        let lines = " A \r\n\r\nB\r\n A ";
+        assert_eq!(tidy_note(lines, 1).unwrap(), " A \r\nB\r\n A ");
+        assert_eq!(tidy_note(lines, 2).unwrap(), " A \r\n\r\nB");
+        assert_eq!(tidy_note(lines, 3).unwrap(), "A\r\n\r\nB\r\nA");
+        assert_eq!(tidy_note("大小Abc", 4).unwrap(), "大小ABC");
+        assert_eq!(tidy_note("ABC", 5).unwrap(), "abc");
+        let json = r#"{"z":12345678901234567890123456,"a":[" x, \"y:",{},[],null],"z":1.00}"#;
+        let pretty = tidy_note(json, 6).unwrap();
+        assert!(pretty.starts_with("{\r\n  \"z\": 12345678901234567890123456,"));
+        assert!(pretty.contains(r#"" x, \"y:""#));
+        assert!(pretty.ends_with("\"z\": 1.00\r\n}"));
+        assert_eq!(tidy_note(&pretty, 6).unwrap(), pretty);
+        assert!(tidy_note("[}", 6).is_err() && tidy_note("   ", 1).is_err());
+    }
     #[test]
     fn single_web_picture() {
         let html = b"Version:1.0\n<!--StartFragment--><a><IMG src='https://example.org/a.png'></a><!--EndFragment-->";

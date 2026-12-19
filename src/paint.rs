@@ -207,6 +207,45 @@ impl Area {
         rect(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
     }
 }
+/// 两种极性下边缘留白都应保持白色，避免紧贴选区的定位块与黑色外框粘连。
+const QR_MARGIN: usize = 12;
+/// 在内存中尝试普通和反色二维码。只保留独立文本，绝不把解码内容交给系统执行。
+pub fn read_qr((width, mut pixels): (usize, Vec<u8>)) -> Vec<String> {
+    let mut found = Vec::new();
+    if width < 21 + 2 * QR_MARGIN || pixels.len() / width < 21 + 2 * QR_MARGIN || !pixels.len().is_multiple_of(width) {
+        return found;
+    }
+    let mut scanner = quircs::Quirc::default();
+    for inverted in [false, true] {
+        if inverted {
+            let last = (pixels.len() / width - QR_MARGIN) * width;
+            for row in pixels[width * QR_MARGIN..last].chunks_exact_mut(width) {
+                for gray in &mut row[QR_MARGIN..width - QR_MARGIN] {
+                    *gray = 255 - *gray
+                }
+            }
+        }
+        for code in scanner.identify(width, pixels.len() / width, &pixels).flatten() {
+            let Ok(data) = code.decode() else { continue };
+            let value = match std::str::from_utf8(&data.payload) {
+                Ok(v) if !v.contains('\0') => v
+                    .chars()
+                    .map(|c| match c {
+                        '\n' | '\r' | '\t' => c,
+                        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '�',
+                        c if c.is_control() => '�',
+                        c => c,
+                    })
+                    .collect::<String>(),
+                _ => format!("非 UTF-8 文本或二进制数据（{} 字节）", data.payload.len()),
+            };
+            if !value.trim().is_empty() && !found.contains(&value) {
+                found.push(value)
+            }
+        }
+    }
+    found
+}
 /// 每个画布拥有独立 DIB，像素内存由 Windows 释放，位图和绘图上下文必须先释放。
 pub struct Canvas {
     // 仅界面层切换颜色，源图像、标注、像素读取和文件输出不参与变色。
@@ -266,12 +305,18 @@ impl Canvas {
             return col;
         }
         match col {
-            WHITE | 0xfff2f6fb => 0xff192532,
+            WHITE => 0xff1a2532,
+            0xfff2f6fb => 0xff141e2b,
+            0xffe2eaf2 => 0xff304052,
             INK => 0xffeaf1fa,
             MUTED => 0xffaebfd1,
             HAIR | 0xffc9d5e2 => 0xff3c5066,
             PALE | 0xffdbeafe | 0xffdcecff | 0xffd7e9ff => 0xff294561,
-            0xfff0f4f8 | 0xfff3f7fb | 0xfff6f9fc | 0xfff7f9fc | 0xffecf1f7 | 0xfff6f8fb => 0xff243545,
+            0xfff0f4f8 | 0xfff3f7fb | 0xfff6f9fc | 0xfff7f9fc | 0xffecf1f7 | 0xfff6f8fb | 0xfff4f7fb | 0xfff5f8fc
+            | 0xfff0f5fa | 0xffe9eff6 => 0xff243545,
+            0xffedf5ff => 0xff1c364e,
+            0xfffff3cf => 0xff483b22,
+            0xff956219 => 0xffffd584,
             0xffd1f0ea => 0xff17463f,
             0xffffefec | 0xffffdad5 | 0xffffebe9 => 0xff502930,
             0xff175ba0 => 0xff81baff,
@@ -283,6 +328,12 @@ impl Canvas {
         unsafe {
             GdipResetWorldTransform(self.g);
             GdipScaleWorldTransform(self.g, ratio, ratio, MatrixOrderAppend);
+        }
+    }
+    /// 侧栏收起时先平移逻辑坐标，再应用当前显示器的缩放。
+    pub fn shift_x(&mut self, x: i32) {
+        unsafe {
+            GdipTranslateWorldTransform(self.g, x as f32, 0., MatrixOrderPrepend);
         }
     }
     pub fn new(w: i32, h: i32) -> io::Result<Self> {
@@ -338,6 +389,23 @@ impl Canvas {
             GdipFlush(self.g, FlushIntentionSync);
             std::slice::from_raw_parts_mut(self.raw, (self.w * self.h) as usize)
         }
+    }
+    /// 仅传递灰度副本给工作线程。透明像素按白底合成，长边限制在 2560，边缘留出定位空白。
+    pub fn qr_pixels(&self) -> (usize, Vec<u8>) {
+        let src = self.pixels();
+        let fit = rect(0, 0, self.w.min(2560), self.h.min(2560)).fit(self.w, self.h);
+        let (w, h) = (fit.w as usize, fit.h as usize);
+        let stride = w + 2 * QR_MARGIN;
+        let mut gray = vec![255u8; stride * (h + 2 * QR_MARGIN)];
+        for y in 0..h {
+            let start = ((2 * y + 1) * self.h as usize / (2 * h)) * self.w as usize;
+            for x in 0..w {
+                let p = src[start + (2 * x + 1) * self.w as usize / (2 * w)];
+                let luma = (77 * ((p >> 16) & 255) + 150 * ((p >> 8) & 255) + 29 * (p & 255) + 128) >> 8;
+                gray[(y + QR_MARGIN) * stride + QR_MARGIN + x] = (luma + 255 - (p >> 24)).min(255) as u8;
+            }
+        }
+        (stride, gray)
     }
     pub fn area(&self) -> Area {
         rect(0, 0, self.w, self.h)
@@ -876,6 +944,7 @@ impl Canvas {
                     RED => 0xffff938a,
                     0xff078469 => 0xff65d4bb,
                     0xff966318 | 0xffb25627 => 0xffffbc75,
+                    0xff8b9bad => 0xff99acbf,
                     _ => self.ui_color(color),
                 }
             } else {
@@ -901,7 +970,11 @@ impl Canvas {
                 let left = if before.is_empty() { 0 } else { width(&before) + 4 };
                 self.text(&before, rect(r.x, r.y, left, r.h), 14, INK, false, false);
                 let w = (width(kw) + 10).min((r.w - left).max(1));
-                self.rounded(rect(r.x + left, r.y + 10, w, 27), 6, if self.dark { 0xff654920 } else { 0xffffedab });
+                self.rounded(
+                    rect(r.x + left, r.y + 2, w, (r.h - 4).max(1)),
+                    6,
+                    if self.dark { 0xff654920 } else { 0xffffedab },
+                );
                 self.text(kw, rect(r.x + left, r.y, w, r.h), 14, INK, true, true);
                 self.text(
                     &line[i + word.len()..],

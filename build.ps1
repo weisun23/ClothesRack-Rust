@@ -21,8 +21,17 @@ foreach ($package in $metadata.packages) {
     $folder = Split-Path -Parent $package.manifest_path
     $licenses += "$($package.name) $($package.version)   $($package.license)"
     if ($package.license -notmatch '\bMIT\b') { throw "需要复核第三方许可 $($package.name) $($package.license)" }
-    $files = Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match '^license-(mit|unicode)$' }
-    if ($files.Name -notcontains 'LICENSE-MIT') { throw "缺少 $($package.name) 的 MIT 许可文件" }
+    if ($package.name -eq 'quircs') {
+        # 此包的元数据标注 MIT，实际 LICENSE 保留了 quirc 的 ISC 许可声明，随包完整分发。
+        $files = @(Get-Item -LiteralPath (Join-Path $folder 'LICENSE'))
+        $notice = [IO.File]::ReadAllText($files[0].FullName)
+        if ($notice -notmatch 'Daniel Beer' -or $notice -notmatch 'Friedel Ziegelmayer' -or $notice -notmatch 'Permission to use, copy, modify') {
+            throw 'quircs 许可声明发生变化，需要复核'
+        }
+    } else {
+        $files = Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match '^license-(mit|unicode)$' }
+        if ($files.Name -notcontains 'LICENSE-MIT') { throw "缺少 $($package.name) 的 MIT 许可文件" }
+    }
     if ($package.license -match 'Unicode-3.0' -and $files.Name -notcontains 'LICENSE-UNICODE') { throw "缺少 $($package.name) 的 Unicode 许可文件" }
     foreach ($f in $files) { $licenses += [IO.File]::ReadAllText($f.FullName) }
 }

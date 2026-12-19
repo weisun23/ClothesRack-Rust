@@ -21,6 +21,10 @@ struct Mark {
 impl Mark {
     fn bounds(&self) -> Area {
         let (x, y) = self.points[0];
+        if self.kind == 15 {
+            let d = 2 * self.size;
+            return rect(x - self.size, y - self.size, d, d);
+        }
         if self.kind == 7 {
             let size = 16 + self.size * 2;
             let (w, h) = (
@@ -70,6 +74,16 @@ impl Mark {
         let r = Area::between(a, b);
         let thick = self.size as f32;
         match self.kind {
+            15 => {
+                let circle = self.bounds();
+                let radius = self.size;
+                let rgb = self.ink;
+                let light = ((rgb >> 16) & 255) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114 > 152000;
+                c.rounded(circle.inset(-1), radius + 1, if light { INK } else { WHITE });
+                c.rounded(circle, radius, rgb);
+                let font = (radius * 2 / (self.label.len() as i32).max(2)).max(6);
+                c.text(&self.label, circle, font, if light { INK } else { WHITE }, true, true);
+            }
             1 | 2 => c.outline(r, self.kind == 2, thick, self.ink),
             3 | 4 => {
                 c.pen_stroke(&[a, b], thick, self.ink, self.stroke);
@@ -187,7 +201,7 @@ struct Preview {
     result: Canvas,
 }
 const EFFECTS: [&str; 9] = ["亮度", "对比度", "饱和度", "黑白", "反相", "高对比", "复古", "暖色", "模糊"];
-pub const BAR_NAMES: [&str; 31] = [
+pub const BAR_NAMES: [&str; 32] = [
     "选区",
     "矩形",
     "椭圆",
@@ -219,6 +233,7 @@ pub const BAR_NAMES: [&str; 31] = [
     "恢复原图",
     "滤镜",
     "吸管取色",
+    "自动序号",
 ];
 /// 原有工具编号保持不变，绘制和折叠菜单统一按此映射，防止排序后点错工具。
 pub fn bar_action(id: usize, editing: bool) -> Act {
@@ -254,6 +269,7 @@ pub fn bar_action(id: usize, editing: bool) -> Act {
         28 => Act::Reset,
         29 => Act::Tool(2),
         30 => Act::Eyedropper,
+        31 => Act::Mark(15),
         _ => Act::None,
     }
 }
@@ -303,6 +319,8 @@ pub struct Editor {
     pub bar_order: Vec<usize>,
     pub bar_position: Option<(i32, i32)>,
     pub bar_drag: Option<(i32, i32)>,
+    /// 拖动中的工具编号和候选落点，松手前不改工具顺序。
+    pub tool_drag: Option<(usize, Option<usize>)>,
     pub crosshair: bool,
     pub magnify: bool,
     pub dark: bool,
@@ -316,6 +334,7 @@ pub struct Editor {
     stroke: usize,
     // 各类工具分别保留本次编辑的宽度，调大文字不影响下一次画线。
     widths: [i32; 14],
+    badge_size: i32,
     pub white: bool,
     pub editing: bool,
     pub guide: bool,
@@ -372,6 +391,7 @@ impl Editor {
             bar_order: crate::model::default_toolbar(),
             bar_position: None,
             bar_drag: None,
+            tool_drag: None,
             crosshair: true,
             magnify: true,
             dark: false,
@@ -390,6 +410,7 @@ impl Editor {
             bold: true,
             stroke: 0,
             widths: [3; 14],
+            badge_size: 16,
             editing,
             white: false,
             guide: true,
@@ -460,13 +481,16 @@ impl Editor {
         self.custom = state.pen_custom;
         self.recent = state.recent_colors.clone();
         self.widths = state.pen_widths;
-        self.size = self.widths[self.tool];
+        self.badge_size = state.badge_size;
+        self.size = self.widths.get(self.tool).copied().unwrap_or(self.badge_size);
         self.bold = state.text_bold;
         self.stroke = state.stroke_style;
         self.color = state.pen_color.min(COLORS.len() - 1);
     }
     pub fn save_style(&self, state: &mut crate::model::State) -> bool {
-        if state.pen_widths == self.widths
+        if state.toolbar == self.bar_order
+            && state.pen_widths == self.widths
+            && state.badge_size == self.badge_size
             && state.pen_color == self.color
             && state.text_bold == self.bold
             && state.stroke_style == self.stroke
@@ -475,7 +499,12 @@ impl Editor {
         {
             return false;
         }
+        if state.toolbar != self.bar_order {
+            state.toolbar.clone_from(&self.bar_order);
+            state.toolbar_customized = state.toolbar != crate::model::default_toolbar();
+        }
         state.pen_widths = self.widths;
+        state.badge_size = self.badge_size;
         state.pen_color = self.color;
         state.text_bold = self.bold;
         state.stroke_style = self.stroke;
@@ -794,6 +823,9 @@ impl Editor {
             self.selected = None
         }
         self.tool = tool;
+        if tool == 15 {
+            self.size = self.badge_size;
+        }
         if let Some(width) = self.widths.get(tool) {
             self.size = *width;
         }
@@ -890,6 +922,9 @@ impl Editor {
     pub fn duplicate(&mut self) {
         let Some(i) = self.selected else { return };
         let mut copy = self.marks[i].clone();
+        if copy.kind == 15 {
+            copy.label = self.next_step().to_string()
+        }
         let b = copy.bounds();
         let a = self.area;
         let dx = (a.x + a.w - b.x - b.w).clamp(0, 16);
@@ -914,16 +949,20 @@ impl Editor {
     /// 按当前选中的标注调整，否则只改变接下来新建的笔画。
     pub fn width(&mut self, delta: i32) {
         let kind = self.selected.map_or(self.tool, |i| self.marks[i].kind);
-        if !matches!(kind, 1..=9 | 11 | 13) {
+        if !matches!(kind, 1..=9 | 11 | 13 | 15) {
             return;
         }
         let current = self.selected.map_or(self.size, |i| self.marks[i].size);
-        let size = (current + delta).clamp(1, 48);
+        let size = (current + delta).clamp(if kind == 15 { 9 } else { 1 }, 48);
         if let Some(i) = self.selected.filter(|_| size != current) {
             self.remember();
             self.marks[i].size = size;
         }
-        self.widths[kind] = size;
+        if kind == 15 {
+            self.badge_size = size
+        } else {
+            self.widths[kind] = size
+        }
         if self.tool == kind {
             self.size = size
         }
@@ -979,6 +1018,7 @@ impl Editor {
         rect(x, y, right - x, bottom - y)
     }
     pub fn cancel_drag(&mut self) {
+        self.tool_drag = None;
         if let Some((r, _, _)) = self.region_drag.take() {
             self.area = r
         }
@@ -989,6 +1029,10 @@ impl Editor {
         self.start = None;
         self.pending = None;
         self.guide = true;
+    }
+    /// 编号取当前画布最大值的下一位，撤销重做和复制标注无需另存计数器。
+    fn next_step(&self) -> usize {
+        self.marks.iter().filter(|m| m.kind == 15).filter_map(|m| m.label.parse::<usize>().ok()).max().unwrap_or(0) + 1
     }
     pub fn begin(&mut self, pos: (i32, i32), label: String) {
         self.flash.clear();
@@ -1068,6 +1112,7 @@ impl Editor {
             self.guide = false;
             return;
         }
+        let label = if self.tool == 15 { self.next_step().to_string() } else { label };
         self.pending = Some(Mark {
             kind: self.tool,
             ink: self.ink(),
@@ -1079,7 +1124,7 @@ impl Editor {
             turn: 0,
             image: None,
         });
-        if self.tool == 7 {
+        if matches!(self.tool, 7 | 15) {
             self.end(pos)
         }
     }
@@ -1678,18 +1723,27 @@ impl Editor {
             )
         }
     }
+    // 加入序号后旧的固定步长会把最后一个扩展工具挤走。宽度紧张时先收掉 1px 间距。
+    fn tool_step(&self, width: i32) -> i32 {
+        if width < (self.bar_order.len() as i32 + 2) * 35 + 100 {
+            34
+        } else {
+            35
+        }
+    }
     /// 先收起靠后的扩展工具，保留基本标注、更多和输出入口的原始顺序。
     pub fn visible_tools(&self, width: i32, dpi: f32) -> Vec<usize> {
-        let cap = (((width as f32 / dpi).round() as i32 - 104) / 35 - 2).max(14) as usize;
+        let available = (width as f32 / dpi).round() as i32;
+        let cap = ((available - 100) / self.tool_step(available) - 2).max(14) as usize;
         let mut order = self.bar_order.clone();
         if self.compact {
-            order.retain(|&v| v <= 12 || v == 30);
+            order.retain(|&v| v <= 12 || v == 30 || v == 31);
         }
         if self.editing && order.contains(&21) {
             order.retain(|&id| id != 29)
         }
         while order.len() > cap {
-            if let Some(i) = order.iter().rposition(|&id| (13..30).contains(&id)) {
+            if let Some(i) = order.iter().rposition(|&id| (13..30).contains(&id) || id == 31) {
                 order.remove(i);
             } else {
                 break;
@@ -1710,7 +1764,13 @@ impl Editor {
             || !self.flash.is_empty()
             || !self.history_label.is_empty();
         let visible = self.visible_tools(c.w, k);
-        let bw = if self.previewing() { 1012.min(w - 14) } else { (visible.len() as i32 + 2) * 35 + 86 };
+        let pitch = self.tool_step(w);
+        let bw = if self.previewing() {
+            1012.min(w - 14)
+        } else {
+            let separators = visible.iter().skip(1).filter(|&&id| matches!(id, 30 | 20 | 8 | 10)).count() as i32 + 1;
+            (visible.len() as i32 + 2) * pitch + 30 + separators * 11
+        };
         let bh = if self.previewing() { 94 } else { 48 };
         let mut x = (unit(self.area.x + self.area.w) - bw).clamp(7, (w - 7 - bw).max(7));
         let bottom = unit(self.area.y + self.area.h);
@@ -1788,10 +1848,13 @@ impl Editor {
                 c.rounded(rect(x + dx, y + dy, 3, 3), 1, MUTED)
             }
         }
-        for id in visible.iter().copied().chain([31, 32]) {
+        // 末尾取消和完成不计入可排序工具编号。
+        const CANCEL: usize = BAR_NAMES.len();
+        const OUTPUT: usize = CANCEL + 1;
+        for id in visible.iter().copied().chain([CANCEL, OUTPUT]) {
             let a = match id {
-                31 => Act::Close,
-                32 => output,
+                CANCEL => Act::Close,
+                OUTPUT => output,
                 _ => bar_action(id, self.editing),
             };
             let label = match id {
@@ -1822,12 +1885,13 @@ impl Editor {
                 26 => "快速保存  Ctrl+Shift+S",
                 27 => "打印  Ctrl+P",
                 30 => "吸管取色   C / Shift+C",
-                31 if self.long_mode => "返回  Esc",
-                31 => "取消  Esc",
-                32 => title,
+                31 => "自动序号  N",
+                CANCEL if self.long_mode => "返回  Esc",
+                CANCEL => "取消  Esc",
+                OUTPUT => title,
                 _ => BAR_NAMES[id],
             };
-            if matches!(id, 30 | 20 | 8 | 10 | 31) && left > x + 22 {
+            if (matches!(id, 30 | 20 | 8 | 10) || a == Act::Close) && left > x + 22 {
                 c.fill(rect(left + 4, y + 13, 1, 22), HAIR);
                 left += 11;
             }
@@ -1842,16 +1906,26 @@ impl Editor {
                 _ => true,
             };
             icon_button(c, hits, r, a, hot, active, enabled);
-            if hot == a && enabled {
+            if let Some((source, target)) = self.tool_drag {
+                if source == id {
+                    c.rounded(r.inset(1), 7, 0x442069cf)
+                }
+                if target == Some(id) && source != id {
+                    let from = visible.iter().position(|v| *v == source);
+                    let to = visible.iter().position(|v| *v == id);
+                    let dx = if from < to { r.w - 1 } else { -1 };
+                    c.rounded(rect(r.x + dx, r.y + 2, 3, r.h - 4), 1, BLUE)
+                }
+            } else if hot == a && enabled {
                 hint = Some((r, if a == Act::Scroll && self.drawn() { "撤销标注后可截长图" } else { label }));
             }
-            left += 35;
+            left += pitch;
         }
         let bar_y = if below { y + bh + 6 } else { y - 46 };
         let x = x.min(w - 611).max(7);
         let bw = bw.max(535).min(w - x - 7);
         let kind = selected.map_or(self.tool, |v| v.kind);
-        let colors = matches!(kind, 1..=7 | 11 | 13);
+        let colors = matches!(kind, 1..=7 | 11 | 13 | 15);
         let adjustable = colors || matches!(kind, 8 | 9);
         let line = matches!(kind, 3..=5 | 11 | 13);
         if selected.is_some() || adjustable {
@@ -1913,6 +1987,7 @@ impl Editor {
                     7 => format!("字号 {}", 16 + amount * 2),
                     8 | 9 => format!("强度 {amount}"),
                     6 => format!("{} px", amount * 5),
+                    15 => format!("直径 {}", amount * 2),
                     _ => format!("{} px", amount),
                 };
                 c.fill(rect(bx, bar_y + 8, 1, 24), HAIR);
@@ -2010,7 +2085,7 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
             } else if danger {
                 0xffffebe9
             } else if active {
-                0xffdbeaff
+                0xffdbeafe
             } else {
                 PALE
             };
@@ -2023,6 +2098,11 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
         c.stroke(&points, 1.85, color);
     };
     match a {
+        Act::Mark(15) => {
+            c.outline(rect(x + 1, y + 1, 18, 18), true, 1.6, color);
+            line(c, &[(8, 8), (11, 6), (11, 15)]);
+            line(c, &[(8, 15), (14, 15)])
+        }
         Act::Mark(0) => {
             line(c, &[(2, 3), (8, 18), (10, 11), (18, 9), (2, 3)]);
             line(c, &[(11, 11), (17, 18)])
@@ -2488,7 +2568,7 @@ mod tests {
         assert_eq!(ed.recent[0], 0xff123406);
         assert_eq!(ed.ink(), 0xff123406);
         ed.compact = true;
-        assert_eq!(ed.visible_tools(1920, 1.).len(), 14);
+        assert_eq!(ed.visible_tools(1920, 1.).len(), 15);
     }
     #[test]
     fn faint_grid_cell_row_column_and_table() {
@@ -2606,6 +2686,32 @@ mod tests {
         assert_eq!(s.stroke_style, 2);
         ed.undo();
         assert_eq!(ed.export().unwrap().pixels(), dashed.pixels());
+    }
+    #[test]
+    fn sequential_badges_undo_redo_and_export() {
+        let _rt = Runtime::start().unwrap();
+        let mut ed = Editor::new(Canvas::new(900, 500).unwrap(), true);
+        let original = ed.export().unwrap();
+        ed.choose(15);
+        for x in [100, 180, 260] {
+            ed.begin((x, 140), String::new());
+        }
+        assert_eq!(ed.marks.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        ed.undo();
+        assert_eq!(ed.next_step(), 3);
+        ed.redo();
+        assert_eq!(ed.next_step(), 4);
+        ed.duplicate();
+        assert_eq!(ed.marks.last().unwrap().label, "4");
+        ed.width(4);
+        ed.undo();
+        assert_eq!(ed.marks.last().unwrap().size, 16);
+        let stamped = ed.export().unwrap();
+        assert_eq!(original.area(), stamped.area());
+        assert_ne!(original.pixels(), stamped.pixels());
+        let mut s = crate::model::State::default();
+        ed.save_style(&mut s);
+        assert_eq!(s.badge_size, 20);
     }
     #[test]
     fn widths_are_independent_and_editable() {

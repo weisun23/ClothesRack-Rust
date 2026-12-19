@@ -6,6 +6,19 @@ use crate::{
 };
 use std::{fs, io, path::Path};
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drag_snaps_to_nearest_overlapping_edge() {
+        let work = rect(-1920, -100, 1920, 1080);
+        let adjacent = rect(-1100, 10, 220, 130);
+        assert_eq!(snap_position(work, rect(-1915, -93, 120, 90), std::iter::empty(), 8), (-1920, -100));
+        assert_eq!(snap_position(work, rect(-876, 4, 170, 190), std::iter::once(adjacent), 8), (-880, 10));
+        assert_eq!(snap_position(work, rect(-877, 600, 170, 190), std::iter::once(adjacent), 8), (-877, 600));
+        assert_eq!(snap_position(work, rect(-165, 894, 170, 90), std::iter::empty(), 8), (-170, 890));
+    }
+}
 pub struct Pin {
     pub hwnd: HWND,
     pub img: Canvas,
@@ -15,6 +28,8 @@ pub struct Pin {
     pub scale: f32,
     pub alpha: u8,
     pub through: bool,
+    /// 锁定只限制窗口移动和拉伸，仍可平移放大的内容。
+    pub position_locked: bool,
     pub preview: bool,
     pub item: Option<crate::model::Item>,
     pub drag: Option<(i32, i32)>,
@@ -59,6 +74,7 @@ impl Pin {
             scale,
             alpha: 255,
             through: false,
+            position_locked: false,
             preview,
             item: None,
             drag: None,
@@ -135,7 +151,7 @@ impl Pin {
         self.sample = None;
         self.pan = (0, 0);
         if replace {
-            self.fit()
+            self.fit(false)
         } else {
             self.draw(false)
         }
@@ -184,13 +200,14 @@ impl Pin {
         self.scale = ((w - 28) as f32 / self.img.w as f32).min((h - 28 - bar) as f32 / self.img.h as f32).min(1.);
         self.draw(false)
     }
-    pub fn fit(&mut self) -> io::Result<()> {
+    /// 双击小图时允许放大，手动点“适应”仍以原始像素为上限。
+    pub fn fit(&mut self, enlarge: bool) -> io::Result<()> {
         let a = pos(self.hwnd);
         let (work, k) = screen(a.x + a.w / 2, a.y + a.h / 2, true);
         let frac = if self.reader { self.percent as f32 / 100. } else { 0.90 };
         self.scale = ((work.w - 20) as f32 * frac / self.img.w as f32)
             .min((work.h as f32 - 60. * k) * frac / self.img.h as f32)
-            .min(1.);
+            .min(if enlarge { 2.5 } else { 1. });
         self.pan = (0, 0);
         self.mini = false;
         self.draw(false)
@@ -272,7 +289,9 @@ impl Pin {
                 )
             }
         }
-        let (x, y) = if center {
+        let (x, y) = if self.position_locked {
+            (old.x, old.y)
+        } else if center {
             (work.x + (work.w - w) / 2, work.y + (work.h - h) / 2)
         } else {
             (old.x + (old.w - w) / 2, old.y + (old.h - h) / 2)
@@ -397,15 +416,17 @@ impl Pin {
                     } else {
                         0
                     };
-                    if !self.mini && (side != 0 || top != 0) {
+                    if !self.position_locked && !self.mini && (side != 0 || top != 0) {
                         let p = cursor();
                         self.resize = Some((p.0, p.1, self.scale, side, top))
                     } else if self.viewport.hit(x, y)
                         && (self.image_bounds.w > self.viewport.w || self.image_bounds.h > self.viewport.h)
                     {
                         self.panning = Some((x, y, self.pan.0, self.pan.1))
-                    } else {
+                    } else if !self.position_locked {
                         self.drag = Some((x, y))
+                    } else {
+                        return Act::None;
                     }
                     SetCapture(self.hwnd);
                 }
@@ -445,11 +466,7 @@ impl Pin {
                         );
                     }
                 }
-                WM_MOUSEMOVE if self.drag.is_some() => {
-                    let a = self.drag.unwrap();
-                    let p = cursor();
-                    move_to(self.hwnd, p.0 - a.0, p.1 - a.1);
-                }
+
                 WM_MOUSEMOVE => {
                     let r = self.image_bounds;
                     self.sample = self.viewport.hit(x, y).then(|| {
@@ -458,7 +475,7 @@ impl Pin {
                         self.img.pixels()[(sy * self.img.w + sx) as usize]
                     });
                     let b = pos(self.hwnd);
-                    if !self.mini && (x < 12 || y < 12 || x >= b.w - 12 || y >= b.h - 12) {
+                    if !self.position_locked && !self.mini && (x < 12 || y < 12 || x >= b.w - 12 || y >= b.h - 12) {
                         SetCursor(LoadCursorW(
                             std::ptr::null_mut(),
                             if x < 12 || x >= b.w - 12 { IDC_SIZEWE } else { IDC_SIZENS },
@@ -486,7 +503,23 @@ impl Pin {
                 WM_LBUTTONDBLCLK => {
                     self.drag = None;
                     ReleaseCapture();
-                    return if shift || self.mini { Act::Lock } else { Act::Hide };
+                    if shift || self.mini {
+                        return Act::Lock;
+                    }
+                    if self.viewport.hit(x, y) {
+                        if (self.scale - 1.).abs() < 0.001 {
+                            if let Err(e) = self.fit(true) {
+                                error(&e.to_string())
+                            }
+                            return Act::None;
+                        }
+                        self.scale = 1.;
+                        self.pan = (0, 0);
+                        if let Err(e) = self.draw(false) {
+                            error(&e.to_string())
+                        }
+                    }
+                    return Act::None;
                 }
                 WM_RBUTTONUP => return Act::PinMenu,
                 WM_MOUSEWHEEL => {
@@ -525,7 +558,9 @@ impl Pin {
                         48 | 96 => Act::Reset,
                         107 | 187 => Act::Tool(if ctrl { 8 } else { 6 }),
                         109 | 189 => Act::Tool(if ctrl { 7 } else { 5 }),
-                        37..=40 => {
+                        76 if !ctrl => Act::LockPosition,
+                        81 if !ctrl => Act::Qr,
+                        37..=40 if !self.position_locked => {
                             let a = pos(self.hwnd);
                             move_to(
                                 self.hwnd,
@@ -543,6 +578,33 @@ impl Pin {
             Act::None
         }
     }
+}
+/// 以光标原始位置计算吸附，分别选择水平和垂直方向的最近边，避免移动时累计偏差。
+pub fn snap_position(work: Area, drag: Area, others: impl Iterator<Item = Area>, distance: i32) -> (i32, i32) {
+    let mut dx = distance + 1;
+    let mut dy = distance + 1;
+    let nearest = |best: &mut i32, delta: i32| {
+        if delta.abs() < best.abs() {
+            *best = delta
+        }
+    };
+    nearest(&mut dx, work.x - drag.x);
+    nearest(&mut dx, work.x + work.w - drag.x - drag.w);
+    nearest(&mut dy, work.y - drag.y);
+    nearest(&mut dy, work.y + work.h - drag.y - drag.h);
+    for b in others {
+        if b.y <= drag.y + drag.h + distance && b.y + b.h >= drag.y - distance {
+            for delta in [b.x - drag.x, b.x + b.w - drag.x - drag.w, b.x + b.w - drag.x, b.x - drag.x - drag.w] {
+                nearest(&mut dx, delta)
+            }
+        }
+        if b.x <= drag.x + drag.w + distance && b.x + b.w >= drag.x - distance {
+            for delta in [b.y - drag.y, b.y + b.h - drag.y - drag.h, b.y + b.h - drag.y, b.y - drag.y - drag.h] {
+                nearest(&mut dy, delta)
+            }
+        }
+    }
+    (drag.x + if dx.abs() <= distance { dx } else { 0 }, drag.y + if dy.abs() <= distance { dy } else { 0 })
 }
 pub fn release_mouse() {
     unsafe {
@@ -563,6 +625,8 @@ pub struct SavedPin {
     scale: f32,
     alpha: u8,
     mini: bool,
+    #[serde(default)]
+    position_locked: bool,
     visible: bool,
     #[serde(default)]
     reader: bool,
@@ -695,6 +759,7 @@ pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin
             scale: p.scale,
             alpha: p.alpha,
             mini: p.mini,
+            position_locked: p.position_locked,
             visible: unsafe { IsWindowVisible(p.hwnd) != 0 },
             reader: p.reader,
             smooth: Some(p.smooth),
@@ -797,6 +862,7 @@ pub fn restore(
         p.scale = row.scale.clamp(0.001, max);
         p.alpha = row.alpha.clamp(40, 255);
         p.mini = row.mini;
+        p.position_locked = row.position_locked;
         p.draw(false)?;
         let area = screen(row.x, row.y, true).0;
         let bounds = pos(p.hwnd);
