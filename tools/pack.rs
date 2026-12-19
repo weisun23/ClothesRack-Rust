@@ -113,6 +113,12 @@ fn pack(name: &str, setup: bool) -> io::Result<()> {
 }
 fn main() -> io::Result<()> {
     fs::create_dir_all("releases")?;
-    pack("ClothesRack.exe", false)?;
+    // 构建脚本在两次封装之间签署主程序，安装器内嵌的字节必须与独立下载相同。
+    match std::env::args().nth(1).as_deref() {
+        Some("--program") => return pack("ClothesRack.exe", false),
+        Some("--setup") => return pack("ClothesRackSetup.exe", true),
+        Some(_) => return Err(io::Error::other("未知封装参数")),
+        None => pack("ClothesRack.exe", false)?,
+    }
     pack("ClothesRackSetup.exe", true)
 }

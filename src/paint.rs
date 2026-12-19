@@ -791,10 +791,25 @@ impl Canvas {
             GdipDeleteBrush(b.cast());
         }
     }
+    /// 材质各层使用亚像素坐标，避免先取整再缩放造成彩虹边缘和金属高光跳动。
+    pub fn strand(&mut self, points: &[PointF], width: f32, col: u32) {
+        unsafe {
+            let mut pen = null_mut();
+            if GdipCreatePen1(self.ui_color(col), width, UnitPixel, &mut pen) != 0 {
+                return;
+            }
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipDrawLines(self.g, pen, points.as_ptr(), points.len() as i32);
+            GdipDeletePen(pen);
+        }
+    }
     pub fn stroke(&mut self, points: &[(i32, i32)], width: f32, col: u32) {
         unsafe {
             let mut pen = null_mut();
             GdipCreatePen1(self.ui_color(col), width, UnitPixel, &mut pen);
+            GdipSetPenLineJoin(pen, LineJoinRound);
             GdipSetPenStartCap(pen, LineCapRound);
             GdipSetPenEndCap(pen, LineCapRound);
             if let [a, b] = points {

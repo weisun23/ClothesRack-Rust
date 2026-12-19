@@ -7,6 +7,7 @@ mod native;
 mod paint;
 mod pin;
 mod records;
+mod startup;
 mod stitch;
 mod transfer;
 mod update;
@@ -30,7 +31,6 @@ use windows_sys::{
     Win32::System::{
         DataExchange::*,
         Ole::{OleInitialize, OleUninitialize},
-        Registry::*,
         Threading::*,
     },
 };
@@ -190,35 +190,8 @@ fn run() -> io::Result<()> {
     }
 }
 
-fn startup(change: Option<bool>) -> bool {
-    unsafe {
-        let mut key = null_mut();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            0,
-            if change.is_some() { KEY_QUERY_VALUE | KEY_SET_VALUE } else { KEY_QUERY_VALUE },
-            &mut key,
-        ) != 0
-        {
-            return false;
-        }
-        let name = w!("ClothesRackRust");
-        if let Some(enable) = change {
-            if enable {
-                if let Ok(p) = std::env::current_exe() {
-                    let value = wide(&format!("\"{}\" --background", p.display()));
-                    RegSetValueExW(key, name, 0, REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32);
-                }
-            } else {
-                RegDeleteValueW(key, name);
-            }
-        }
-        let mut len = 0;
-        let yes = RegQueryValueExW(key, name, null(), null_mut(), null_mut(), &mut len) == 0;
-        RegCloseKey(key);
-        yes
-    }
+fn startup(change: Option<bool>) -> io::Result<bool> {
+    startup::startup(&std::env::current_exe()?, change)
 }
 fn signed(b: isize) -> (i32, i32) {
     (b as i16 as i32, (b >> 16) as i16 as i32)
@@ -371,6 +344,8 @@ struct App {
     recycling: Option<Recycling>,
     h: HWND,
     tip: HWND,
+    /// 材质页独立展示真实挂架，不抢焦点，不接收点击和拖放。
+    theme_rack: Option<HWND>,
     ico: HICON,
     root: PathBuf,
     s: State,
@@ -457,6 +432,9 @@ impl Drop for App {
             if !self.frame_clock.is_null() {
                 CloseHandle(self.frame_clock);
             }
+            if let Some(h) = self.theme_rack.take() {
+                DestroyWindow(h);
+            }
             DestroyWindow(self.tip);
             DestroyWindow(self.h);
         }
@@ -487,6 +465,7 @@ impl App {
             recycling: None,
             h,
             tip,
+            theme_rack: None,
             ico,
             root,
             s,
@@ -571,7 +550,10 @@ impl App {
     }
     fn sync(&mut self) {
         unsafe {
-            self.ui.startup = startup(None);
+            self.ui.startup = startup(None).unwrap_or_else(|e| {
+                records::log(&self.root, &format!("读取登录启动失败 {e}"));
+                false
+            });
             // 5 到 7 是长截图期间临时使用的按键。全局入口从 8 起独立注册。
             self.ui.conflicts = 0;
             for i in 0..SHORTCUTS.len() {
@@ -741,6 +723,11 @@ impl App {
         }
     }
     fn close(&mut self) {
+        if let Some(h) = self.theme_rack.take() {
+            unsafe {
+                DestroyWindow(h);
+            }
+        }
         if let Some(batch) = self.recycling.as_mut().filter(|b| b.basket) {
             batch.stopped = true
         }
@@ -859,14 +846,21 @@ impl App {
                 self.slide = Some(Instant::now());
             }
         } else {
-            self.dpi = k.min(screen.w as f32 / 830.).min(screen.h as f32 / 568.);
+            // 外观面板为当前挂件留出可见空间，窄屏和高缩放下同步缩放。
+            let head = if page == Page::Themes { self.theme_height() } else { 0 };
+            self.dpi = k.min(screen.w as f32 / 830.).min(screen.h as f32 / (568 + head) as f32);
             let (w, h) = ((830. * self.dpi).ceil() as i32, (568. * self.dpi).ceil() as i32);
-            self.area = rect(screen.x + (screen.w - w) / 2, screen.y + (screen.h - h) / 2, w, h);
+            let margin = (head as f32 * self.dpi).ceil() as i32;
+            self.area = rect(screen.x + (screen.w - w) / 2, screen.y + ((screen.h - h + margin) / 2).max(margin), w, h);
             if let Some([x, y]) = saved {
                 self.area.x = x.clamp(screen.x, (screen.x + screen.w - w).max(screen.x));
                 self.area.y = y.clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
             }
         }
+    }
+    fn theme_height(&self) -> i32 {
+        let cards = (self.s.max * 2 / 3).clamp(42, 184);
+        (84 + cards).max(136) + (self.s.rack().rods.len() as i32 - 1) * 29
     }
     fn open(&mut self, page: Page) -> io::Result<()> {
         if page == Page::Hidden {
@@ -876,6 +870,9 @@ impl App {
         let animate = page == Page::Rack && self.ui.page != Page::Rack && self.drop_strip.is_none();
         self.close();
         topmost(self.h, page == Page::Rack)?;
+        if page == Page::Themes {
+            self.theme_rack = Some(window("晾衣架 · 材质预览", WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)?);
+        }
         self.ui.page = page;
         self.ui.index = 0;
         self.ui.query.clear();
@@ -997,12 +994,23 @@ impl App {
         if self.frame.as_ref().is_none_or(|c| c.w != a.w || c.h != a.h) {
             self.frame = Some(Canvas::new(a.w, a.h)?)
         }
+        let theme_height = if page == Page::Themes { self.theme_height() } else { 0 };
         let c = self.frame.as_mut().unwrap();
         c.scale(self.dpi);
         c.dark = !matches!(page, Page::Editor | Page::Rack) && dark_mode(self.s.appearance);
         self.ui.scale = self.dpi;
         self.ui.visible_images.clear();
         self.ui.requests.clear();
+        if let Some(h) = self.theme_rack.filter(|_| page == Page::Themes) {
+            // 复用实际挂架绘制与异步缩略图缓存。随后 panel 重建设置页命中区，预览保持只读。
+            let (m, _) = screen(a.x + a.w / 2, a.y + a.h / 2, false);
+            let height = theme_height;
+            let mut preview = Canvas::new(m.w, (height as f32 * self.dpi).ceil() as i32)?;
+            preview.scale(self.dpi);
+            self.ui.rack(&mut preview, &self.s, (m.w as f32 / self.dpi) as i32, height);
+            preview.present(h, m.x, m.y, 255)?;
+            show(h, false);
+        }
         match page {
             Page::Rack => {
                 let w = (a.w as f32 / self.dpi).round() as i32;
@@ -1225,7 +1233,7 @@ impl App {
         self.timer(THUMBNAILS, 0);
         let Some(job) = self.decoding.take() else { return Ok(()) };
         let rows = job.join().map_err(|_| io::Error::other("缩略图解码异常"))?;
-        if !matches!(self.ui.page, Page::Images | Page::Rack) {
+        if !matches!(self.ui.page, Page::Images | Page::Rack | Page::Themes) {
             return Ok(());
         }
         // 上一窗口或同名旧文件的解码结果不能覆盖刚收到的截图，重新按可见区域调度。
@@ -2283,12 +2291,49 @@ impl App {
         self.action(act)
     }
     fn edit_note(&mut self, it: &Item) -> io::Result<()> {
-        if let Some(text) = input("编辑便签", it.name(&self.s), true).filter(|v| !v.trim().is_empty()) {
-            if let Some(n) = self.s.texts.iter_mut().find(|n| n.id == it.path()) {
-                n.content = text;
-                self.invalidate_undo();
-                self.change()?
-            }
+        let Item::Note(id) = it else { return Ok(()) };
+        self.edit_text(Some(id), it.name(&self.s).to_owned())
+    }
+    /// 编辑历史记录保持原编号和日期。编辑系统剪贴板另存为记录，不覆盖同名的旧便签。
+    fn edit_text(&mut self, id: Option<&str>, value: String) -> io::Result<()> {
+        let title = if id.is_some() {
+            "编辑便签 · Ctrl+Enter 保存并复制"
+        } else {
+            "编辑当前剪贴板 · Ctrl+Enter 保存并复制"
+        };
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        let Some((text, copy)) = edit_dialog(title, &value, true, false, true) else { return Ok(()) };
+        // Win32 多行控件以 CRLF 表示换行。仅打开后保存时保留原文，避免产生内容相同的副本。
+        let text = if text.replace("\r\n", "\n") == value.replace("\r\n", "\n") { value } else { text };
+        let copy = copy
+            && (seq == unsafe { GetClipboardSequenceNumber() }
+                || confirm("编辑期间剪贴板已经变化。是否替换为编辑后的文字？选择“否”只保存记录。"));
+        self.save_text(id, text, copy)
+    }
+    fn save_text(&mut self, id: Option<&str>, text: String, copy: bool) -> io::Result<()> {
+        if text.trim().is_empty() || text.len() > 4_000_000 {
+            return Err(io::Error::other("文字不能为空或超过 400 万字节，原记录未修改"));
+        }
+        self.ui.remember_selection();
+        if let Some(id) = id {
+            let note =
+                self.s.texts.iter_mut().find(|n| n.id == id).ok_or_else(|| io::Error::other("原便签已不存在"))?;
+            note.content = text.clone();
+        } else {
+            self.s.add_text(text.clone());
+        }
+        self.invalidate_undo();
+        self.save()?;
+        let copied = copy && copy_text(self.h, &text);
+        if copied {
+            self.notified = unsafe { GetClipboardSequenceNumber() }
+        }
+        records::log(&self.root, &format!("文字编辑 已有记录={} 请求复制={copy} 已复制={copied}", id.is_some()));
+        self.paint()?;
+        if copied {
+            self.notice_copy(true, false)
+        } else if copy {
+            self.flash("文字已保存，剪贴板写入失败")
         }
         Ok(())
     }
@@ -2589,6 +2634,18 @@ impl App {
                 self.ui.hovered = None;
                 self.paint()?
             }
+            Act::EditNote(i) => {
+                if let Some(it @ Item::Note(_)) = self.ui.list.get(i).cloned() {
+                    self.edit_note(&it)?
+                }
+            }
+            Act::ClipboardText => {
+                if let Some(Clip::Text(text)) = read_clip(false, false, true) {
+                    self.edit_text(None, text)?
+                } else {
+                    self.flash("当前剪贴板没有可编辑的文字")
+                }
+            }
             Act::Note | Act::Link => {
                 let row = self.ui.target;
                 if self.s.rack().rods[row].items.len() >= CAPACITY {
@@ -2615,7 +2672,8 @@ impl App {
                     }
                 }
             }
-            Act::Theme(i) => {
+            Act::Theme(i) if i < MATERIALS.len() => {
+                records::log(&self.root, &format!("切换全局材质 {} → {}", self.s.theme, i));
                 self.s.theme = i;
                 self.change()?
             }
@@ -2924,7 +2982,8 @@ impl App {
                 }
             }
             Act::Autostart => {
-                self.ui.startup = startup(Some(!self.ui.startup));
+                self.ui.startup = startup(Some(!self.ui.startup))?;
+                records::log(&self.root, &format!("开机启动 已启用={}", self.ui.startup));
                 self.paint()?
             }
             Act::Key => {
@@ -3023,7 +3082,13 @@ impl App {
                     let r = rect(
                         self.area.x + (212. * k) as i32,
                         self.area.y + (105. * k) as i32,
-                        ((if p == Page::Images { 183. } else { 403. }) * k) as i32,
+                        ((if p == Page::Images {
+                            183.
+                        } else if p == Page::Texts {
+                            247.
+                        } else {
+                            403.
+                        }) * k) as i32,
                         (23. * k) as i32,
                     );
                     self.search_field = Some(search_edit(self.h, r, &self.ui.query, k)?);
@@ -3507,7 +3572,7 @@ impl App {
                 let choice = unsafe {
                     MessageBoxW(
                         self.h,
-                        w!("更新已下载并校验。现在安装吗？\n选择“否”会在本次退出时安装，取消则跳过。"),
+                        w!("更新已校验。现在安装并重启晾衣架吗？\n选择“是”将正常关闭运行中的安装版，更新后回到托盘。\n选择“否”会在本次退出时安装，取消则跳过。"),
                         w!("晾衣架更新"),
                         MB_YESNOCANCEL | MB_ICONINFORMATION | MB_TOPMOST,
                     )
@@ -3526,7 +3591,12 @@ impl App {
                         return Ok(());
                     }
                     update::validate(&path, &release)?;
-                    std::process::Command::new(path).spawn()?;
+                    let mut command = std::process::Command::new(path);
+                    if std::env::current_exe()?.with_file_name(".clothesrack-rust").is_file() {
+                        command.arg("--apply-update");
+                    }
+                    records::log(&self.root, &format!("启动已校验更新 版本={}", release.tag));
+                    command.spawn()?;
                 }
             }
             Err(e) => {
@@ -4224,6 +4294,7 @@ impl App {
                 }
             }
         }
+        self.s.toolbar_customized = order != model::default_toolbar();
         self.s.toolbar = order;
         self.invalidate_undo();
         self.save()?;
@@ -4247,6 +4318,16 @@ impl App {
         }
         if ed.busy() && a != Act::Close {
             return Ok(());
+        }
+        if a == Act::Eyedropper {
+            ed.eyedropper = !ed.eyedropper;
+            if ed.eyedropper {
+                ed.lens = false;
+            }
+            return self.paint();
+        }
+        if a != Act::None {
+            ed.eyedropper = false;
         }
         if !matches!(a, Act::UndoMark | Act::RedoMark | Act::Close | Act::Width(_)) {
             ed.finish_line();
@@ -4330,7 +4411,7 @@ impl App {
                     16 => Act::Tool(10),
                     17 => Act::History(-1),
                     18 => Act::Size,
-                    n @ 40..=69 => editor::bar_action(n as usize - 40, editing),
+                    n @ 40..=70 => editor::bar_action(n as usize - 40, editing),
                     _ => Act::None,
                 });
             }
@@ -4845,6 +4926,10 @@ impl App {
             return self.paint();
         }
         if k == 27 {
+            if let Some(ed) = self.ed.as_mut().filter(|e| e.eyedropper) {
+                ed.eyedropper = false;
+                return self.paint();
+            }
             if self.ed.is_some() {
                 return self.close_editor();
             }
@@ -4874,6 +4959,9 @@ impl App {
                     self.close();
                     self.flash(&format!("已复制到剪贴板   {value}"));
                 } else {
+                    if ok {
+                        ed.eyedropper = false;
+                    }
                     ed.picked = Some((col, value, ok));
                     self.timer(PICKED, 2200);
                     self.paint()?;
@@ -5017,6 +5105,9 @@ impl App {
         if matches!(self.ui.page, Page::Images | Page::Search | Page::Texts) {
             if ctrl && k == 65 {
                 return self.action(Act::SelectAll);
+            }
+            if k == 113 && self.ui.page != Page::Images {
+                return self.action(Act::EditNote(self.ui.focus));
             }
             if ctrl && k == 70 {
                 return self.action(Act::Query);
@@ -5202,8 +5293,11 @@ impl App {
                 if page == Page::Editor && a == Act::None {
                     let e = self.ed.as_mut().unwrap();
                     e.pointer = (x, y);
-                    if e.pick_only {
-                        return self.key(67);
+                    if e.pick_only || e.eyedropper {
+                        if !pressed(17) {
+                            return self.key(67);
+                        }
+                        return Ok(());
                     }
                     let text = if e.tool == 7 && e.area.hit(x, y) {
                         let Some(value) =
@@ -5244,7 +5338,7 @@ impl App {
                         self.animate();
                         return Ok(());
                     }
-                    if e.area.w == 0 || e.area.h == 0 || e.lens {
+                    if e.area.w == 0 || e.area.h == 0 || e.lens || e.eyedropper {
                         if e.elements && e.area.w == 0 {
                             self.timer(SNAP, 65)
                         }
@@ -5296,7 +5390,7 @@ impl App {
                         self.preview_wanted = None;
                         self.timer(HOVER, if self.s.hover && matches!(a, Act::Entry(_)) { 420 } else { 0 });
                     }
-                    if page == Page::Long && a != Act::None {
+                    if matches!(page, Page::Long | Page::Themes) && a != Act::None {
                         let mut track = TRACKMOUSEEVENT {
                             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -5323,7 +5417,7 @@ impl App {
                         self.preview_wanted = None;
                         self.timer(
                             HOVER,
-                            if self.s.hover && matches!(a, Act::Card(..)) {
+                            if self.s.hover && matches!(a, Act::Card(..) | Act::Clip(..)) {
                                 if self.pins.iter().any(|p| p.preview) {
                                     190
                                 } else {
@@ -5446,6 +5540,10 @@ impl App {
             }
             WM_RBUTTONUP => {
                 if let Some(e) = self.ed.as_mut() {
+                    if e.eyedropper {
+                        e.eyedropper = false;
+                        return self.paint();
+                    }
                     if e.select_at((x, y)) {
                         return self.mark_menu(false);
                     }
@@ -5710,7 +5808,7 @@ impl App {
                         }
                     }
                     if self.ui.page == Page::Rack && self.down.is_none() && self.s.hover {
-                        if let Act::Card(r, i) = self.ui.hot {
+                        if let Act::Card(r, i) | Act::Clip(r, i) = self.ui.hot {
                             if let Some(it @ Item::Image(_)) =
                                 self.s.rack().rods.get(r).and_then(|row| row.items.get(i)).cloned()
                             {
@@ -5773,7 +5871,7 @@ impl App {
                 self.paint()?
             }
             windows_sys::Win32::UI::Controls::WM_MOUSELEAVE
-                if self.ui.page == Page::Long && self.ui.hot != Act::None =>
+                if matches!(self.ui.page, Page::Long | Page::Themes) && self.ui.hot != Act::None =>
             {
                 self.ui.hot = Act::None;
                 self.paint()?
@@ -5901,6 +5999,8 @@ impl App {
                         self.save_pins();
                     }
                     if !self.pins_dirty {
+                        // 已有安装器正在接管更新，避免上次安排的退出安装同时启动。
+                        self.pending_update = None;
                         unsafe { PostQuitMessage(0) }
                     }
                 }

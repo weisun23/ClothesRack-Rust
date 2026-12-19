@@ -1,4 +1,4 @@
-param([switch]$Verify)
+param([switch]$Verify, [string]$SigningThumbprint, [string]$TimestampServer)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $local = Join-Path $PSScriptRoot '.toolchain'
@@ -25,8 +25,28 @@ foreach ($package in $metadata.packages) {
     foreach ($f in $files) { $licenses += [IO.File]::ReadAllText($f.FullName) }
 }
 [IO.File]::WriteAllText("$PSScriptRoot/releases/LICENSE.txt", ($licenses -join ([Environment]::NewLine * 2)))
-& ./target/release/pack.exe
-if ($LASTEXITCODE -ne 0) { throw '版本和图标嵌入失败' }
+# 只使用明确指定的证书。签名或时间戳失败时中止，防止发布未签名的替代件。
+if ($SigningThumbprint -or $TimestampServer) {
+    if ($SigningThumbprint -notmatch '^[a-fA-F0-9]{40}$' -or $TimestampServer -notmatch '^https?://') {
+        throw '签名需要证书指纹和证书颁发机构提供的时间戳地址'
+    }
+    $cert=Get-Item -LiteralPath "Cert:/CurrentUser/My/$SigningThumbprint"
+    if (!$cert.HasPrivateKey -or $cert.NotBefore -gt (Get-Date) -or $cert.NotAfter -le (Get-Date)) { throw '签名证书不可用' }
+}
+foreach ($part in @('program','setup')) {
+    & ./target/release/pack.exe "--$part"
+    if ($LASTEXITCODE -ne 0) { throw "版本和图标嵌入失败 $part" }
+    if ($SigningThumbprint) {
+        $name = if ($part -eq 'program') { 'ClothesRack' } else { 'ClothesRackSetup' }
+        $path = Join-Path $PSScriptRoot "releases/$name.exe"
+        $signed = Set-AuthenticodeSignature -LiteralPath $path -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $TimestampServer
+        $check = Get-AuthenticodeSignature -LiteralPath $path
+        if ($signed.Status -ne 'Valid' -or $check.Status -ne 'Valid' -or !$check.TimeStamperCertificate -or $check.SignerCertificate.Thumbprint -ne $SigningThumbprint) {
+            throw "$name 签名或时间戳校验失败"
+        }
+        Write-Output "$name 已完成签名和时间戳验证"
+    }
+}
 $dir = Join-Path $PSScriptRoot ('previews/verify-' + [Guid]::NewGuid().ToString('N'))
 if ($Verify) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 foreach ($name in @('ClothesRack','ClothesRackSetup')) {

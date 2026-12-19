@@ -114,8 +114,12 @@ fn verify_color() -> io::Result<()> {
             return Err(failed("打开测试剪贴板"));
         }
         let empty = CountClipboardFormats() == 0 && GetClipboardOwner().is_null();
+        let own = IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("PicRope.OwnClipboard"))) != 0;
         CloseClipboard();
-        assert_ok(empty, "测试站剪贴板已被占用，跳过写入")?;
+        // 同一非交互站的上一次测试若提前中断，仅识别本程序写入的固定测试样本。
+        let previous = own
+            && matches!(read_clip(false,false,true),Some(Clip::Text(s)) if matches!(s.as_str(),"两行文字\r\n剪贴板编辑"|"#118844"|"#125ABC"|"rgb(17, 136, 68)"|"rgb(18, 90, 188)"));
+        assert_ok(empty || previous, "测试站剪贴板已被占用，跳过写入")?;
         let root = std::env::current_dir()?.join(format!("check-{}", GetCurrentProcessId()));
         fs::create_dir(&root)?;
         let mut report = fs::File::create(root.join("results.txt"))?;
@@ -128,7 +132,7 @@ fn verify_color() -> io::Result<()> {
             0,
             w!("EDIT"),
             null(),
-            WS_POPUP | ES_AUTOHSCROLL as u32,
+            WS_POPUP | (ES_AUTOHSCROLL | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
             0,
             0,
             300,
@@ -203,6 +207,25 @@ fn verify_color() -> io::Result<()> {
         dispatch_c(&mut app, WM_KEYDOWN, false, false)?;
         assert_ok(app.ed.is_none() && paste() == "#118844", "独立取色未退出或无法粘贴")?;
         writeln!(report, "通过 独立取色自动退出并可粘贴")?;
+        // 使用相同的非交互剪贴板验证文字两种保存行为，真实用户桌面的剪贴板保持原状。
+        app.open(Page::Texts)?;
+        let id = app.s.add_text("待编辑的剪贴文字".into()).unwrap();
+        app.s.rack_mut().place(Item::Note(id.clone()), 0, 0);
+        app.save_text(Some(&id), "仅保存样本".into(), false)?;
+        assert_ok(
+            paste() == "#118844" && Item::Note(id.clone()).name(&app.s) == "仅保存样本",
+            "仅保存修改了剪贴板或丢失原记录",
+        )?;
+        app.save_text(Some(&id), "两行文字\r\n剪贴板编辑".into(), true)?;
+        assert_ok(app.s.rack().locate(&Item::Note(id)).is_some(), "编辑后挂架引用丢失")?;
+        assert_ok(paste() == "两行文字\r\n剪贴板编辑", "保存并复制后多行文本不匹配")?;
+        PostThreadMessageW(GetCurrentThreadId(), WM_KEYDOWN, 27, 0);
+        app.action(Act::ClipboardText)?;
+        assert_ok(paste() == "两行文字\r\n剪贴板编辑" && app.s.texts.len() == 1, "取消编辑改变剪贴板或历史")?;
+        app.save_text(None, "新记录".into(), false)?;
+        assert_ok(records::load(&app.root)?.texts.len() == 2, "编辑当前剪贴板未写入文字历史")?;
+        app.close();
+        writeln!(report, "通过 仅保存、保存并复制、当前剪贴板编辑取消、挂载引用和多行文本粘贴")?;
         let mut photo = Canvas::new(800, 600)?;
         photo.clear(0xff125abc);
         let mut ed = Editor::new(photo, false);
@@ -211,6 +234,14 @@ fn verify_color() -> io::Result<()> {
         app.s.auto_hang = false;
         app.s.image_feedback = false;
         app.show_editor(ed, rect(0, 0, 800, 600), 1.)?;
+        app.edit_action(Act::Eyedropper)?;
+        app.mouse(&MSG { hwnd: app.h, message: WM_LBUTTONDOWN, ..zeroed() }, 140, 120)?;
+        let ed = app.ed.as_ref().unwrap();
+        assert_ok(
+            !ed.eyedropper && ed.area == rect(80, 60, 240, 105) && paste() == "#125ABC",
+            "吸管取色破坏选区或剪贴板写入失败",
+        )?;
+        writeln!(report, "通过 点击吸管复制色值并保留选区")?;
         dispatch_c(&mut app, WM_KEYDOWN, false, true)?;
         let bitmap = windows_sys::Win32::System::Ole::CF_BITMAP as u32;
         let unicode = windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32;
@@ -404,6 +435,40 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.open(page)?;
         pump(&mut app, 210)?;
         settle_thumbs(&mut app)?;
+        if page == Page::Themes {
+            let h = app.theme_rack.ok_or_else(|| io::Error::other("材质预览窗未建立"))?;
+            let before = app.s.theme;
+            let bounds = pos(h);
+            assert_ok(
+                unsafe { IsWindowVisible(h) != 0 && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 }
+                    && bounds.y + bounds.h <= app.area.y + 1,
+                "挂架预览应常开、穿透且在面板上方",
+            )?;
+            let card = app.ui.hits.iter().find(|(_, a)| *a == Act::Theme(5)).unwrap().0;
+            app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, card.x + 30, card.y + 20)?;
+            assert_ok(
+                app.ui.hot == Act::Theme(5) && app.s.theme == before && records::load(&root)?.theme == before,
+                "悬停材质不应写盘",
+            )?;
+            app.action(Act::Theme(5))?;
+            assert_ok(
+                records::load(&root)?.theme == 5 && unsafe { IsWindowVisible(h) != 0 },
+                "切换材质后预览消失或未保存",
+            )?;
+            app.ui.hot = Act::None;
+            app.action(Act::Theme(before))?;
+            writeln!(report, "通过 外观页真实挂架常驻、悬停试用和点击持久化")?;
+        } else {
+            assert_ok(app.theme_rack.is_none(), "离开外观后仍有预览窗口")?;
+        }
+        if page == Page::Texts {
+            assert_ok(
+                [Act::ClipboardText, Act::EditNote(0)].iter().all(|&act| {
+                    app.ui.hits.iter().any(|(r, a)| *a == act && hit(&app.ui.hits, r.x + r.w / 2, r.y + r.h / 2) == act)
+                }),
+                "文字编辑入口未命中",
+            )?;
+        }
         if page == Page::Home {
             assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Key), "首页缺少快捷键入口")?;
             assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Scroll), "首页缺少长截图入口")?;
@@ -690,6 +755,29 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     app.slide = None;
     let first = app.s.rack().rods[0].items[0].clone();
     let second = app.s.rack().rods[0].items[1].clone();
+    // 先走真实窗口的悬停定时器，再检查快速切换时过期解码的丢弃。
+    app.paint()?;
+    let card = app.ui.hits.iter().find(|(r, a)| *a == Act::Card(0, 0) && r.h > 0).unwrap().0;
+    let old = app.s.hover;
+    app.s.hover = State::default().hover;
+    app.mouse(
+        &MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } },
+        card.x + card.w / 2,
+        card.y + card.h / 2,
+    )?;
+    let until = Instant::now() + Duration::from_secs(6);
+    while app.pins.is_empty() && Instant::now() < until {
+        pump(app, 40)?;
+    }
+    assert_ok(
+        app.pins
+            .iter()
+            .any(|p| p.preview && p.item.as_ref() == Some(&first) && unsafe { IsWindowVisible(p.hwnd) != 0 }),
+        "新装默认的挂架悬停大图未显示",
+    )?;
+    app.pins.clear();
+    app.s.hover = old;
+    writeln!(report, "通过 新装默认悬停显示中心大图和缩略图命中")?;
     app.preview_image(first.clone())?;
     app.preview_image(second.clone())?;
     let until = Instant::now() + Duration::from_secs(8);
@@ -1710,6 +1798,7 @@ fn verify_snip(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<
         Act::Mark(5),
         Act::Mark(7),
         Act::Mark(8),
+        Act::Eyedropper,
         Act::More,
         Act::Scroll,
         Act::Pin,

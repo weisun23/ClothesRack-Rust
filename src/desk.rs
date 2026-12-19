@@ -5,6 +5,7 @@ use std::{
     io,
     path::Path,
 };
+use windows_sys::Win32::Graphics::GdiPlus::PointF;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum Page {
@@ -30,6 +31,9 @@ pub enum Act {
     Close,
     Add,
     Note,
+    EditNote(usize),
+    ClipboardText,
+    Eyedropper,
     Link,
     File,
     Folder,
@@ -190,7 +194,7 @@ pub struct Ui {
 const COLORS: [u32; 8] =
     [0xff8f9eab, 0xffbf9055, 0xffc6bfb1, 0xff859baf, 0xff424e5e, 0xffaa652d, 0xff8fa1b2, 0xff6482b2];
 const CLIPS: [u32; 6] = [0xffd9938f, 0xffedc76f, 0xff9ab997, 0xff8aaaca, 0xffc0a4ce, 0xffdea677];
-const RAIN: [u32; 7] = [0xffe96e76, 0xfff3a65c, 0xffffd760, 0xff8ac584, 0xff67bed2, 0xff7b94d8, 0xffb794d1];
+const RAIN: [u32; 7] = [0xfffc637a, 0xffff965a, 0xffffd458, 0xff65cf9b, 0xff4bbdee, 0xff687aec, 0xffb38aee];
 /// 首页、快捷键设置使用同一套按键名称。
 pub fn key_label(k: u32, m: u32) -> String {
     if k == 0 {
@@ -257,72 +261,145 @@ fn glyph(c: &mut Canvas, i: usize, x: i32, y: i32) {
 fn tint(color: u32, alpha: u32) -> u32 {
     color & 0xffffff | alpha << 24
 }
+/// 样卡与实际挂架沿用同一条中心线，碰撞、夹子和拖动回弹都以它为准。
 fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f32, active: bool) {
-    let k = if r.w < 420 { 0.35 } else { 1. };
-    let y = |x: f32| r.y + (height(id, row, x, anchor, pull) * k).round() as i32;
-    let opacity = if active { 255 } else { 155 };
-    if id == 5 || id == 6 {
-        let steel = id == 6;
-        let shades = if steel {
-            [0xff8396a7, 0xffcedce6, 0xfffcffff, 0xffc3d0db, 0xff8095a4, 0xff59707f, 0xffa2b9c5]
-        } else {
-            [0xff9b552a, 0xffd1975b, 0xfff2c585, 0xffdca76c, 0xffca8a4c, 0xff915029, 0xff713d23]
-        };
-        for (i, color) in shades.iter().enumerate() {
-            let dy = ((i as f32 - 3.) * 2. * k).round() as i32;
-            c.stroke(&[(r.x, y(0.) + dy), (r.x + r.w, y(1.) + dy)], 2. * k + 0.5, tint(*color, opacity))
-        }
-        if !steel && k == 1. {
-            for x in (12..r.w).step_by(97) {
-                let yy = y(x as f32 / r.w as f32);
-                c.stroke(&[(x, yy - 1), (x + 37, yy + 1), (x + 83, yy)], 0.7, 0x63744821);
-            }
-        }
-        return;
-    }
-    let n = if k == 1. { 72 } else { 24 };
+    let miniature = r.w < 420;
+    let k = if miniature { 0.35 } else { 1. };
+    let y = |f: f32| r.y + (height(id, row, f, anchor, pull) * k).round() as i32;
+    let alpha = if active { 255 } else { 177 };
+    let rigid = matches!(id, 5 | 6);
+    let n = if rigid {
+        1
+    } else if miniature {
+        30
+    } else {
+        84
+    };
     let path: Vec<_> = (0..=n)
         .map(|i| {
             let f = i as f32 / n as f32;
-            (r.x + (f * r.w as f32).round() as i32, y(f))
+            (r.x as f32 + r.w as f32 * f, r.y as f32 + height(id, row, f, anchor, pull) * k)
         })
         .collect();
-    if id == 7 {
-        for (i, col) in RAIN.iter().enumerate() {
-            let dy = ((i as f32 - 3.) * 2.3 * k).round() as i32;
-            let p: Vec<_> = path.iter().map(|&(x, y)| (x, y + dy)).collect();
-            c.stroke(&p, 2.6 * k + 0.25, tint(*col, opacity))
+    let mut band = Vec::with_capacity(path.len());
+    let mut layer = |c: &mut Canvas, dy: f32, thickness: f32, color: u32| {
+        band.clear();
+        band.extend(path.iter().map(|&(x, t)| PointF { X: x, Y: t + dy * k }));
+        c.strand(&band, (thickness * k).max(0.75), color)
+    };
+    if rigid {
+        let steel = id == 6;
+        let shades = if steel {
+            [0xff51677a, 0xff94a8bb, 0xffd8e8f1, 0xfffbfdff, 0xffc2d6e3, 0xff859caf, 0xff607889, 0xff455969, 0xff8ca6ba]
+        } else {
+            [0xff864523, 0xffb26a36, 0xffe2a15c, 0xffffcf87, 0xffedb06c, 0xffcd8241, 0xffb36933, 0xff884725, 0xff66351e]
+        };
+        if !miniature {
+            layer(c, 2.8, 17., 0x33182c40)
         }
+        layer(c, 0., 16., tint(shades[0], alpha));
+        for (i, shade) in shades.iter().enumerate() {
+            layer(c, i as f32 * 1.8 - 7., 2.15, tint(*shade, alpha))
+        }
+        // 木纹沿杆身走向延伸，拉动时跟随两端的高度插值。
+        if !steel && !miniature {
+            for (i, x) in (0..r.w).step_by(105).enumerate() {
+                let line = |dx: i32, dy: i32| {
+                    let u = (x + dx).min(r.w);
+                    (r.x + u, y(u as f32 / r.w as f32) + dy)
+                };
+                let base = (i % 4) as i32 - 2;
+                c.stroke(
+                    &[line(2, base), line(35, base - 1), line(52, base + 1), line(82, base), line(103, base)],
+                    0.85,
+                    0x604d2c14,
+                );
+                c.stroke(&[line(11, base + 3), line(39, base + 2), line(67, base + 3)], 0.8, 0x79ffd196);
+                if i % 3 == 1 {
+                    let (u, v) = line(50, base - 1);
+                    c.outline(rect(u - 7, v - 1, 14, 3), true, 0.8, 0x725f341b)
+                }
+            }
+        }
+        for x in [r.w / 6, r.w - r.w / 6] {
+            let mid = y(x as f32 / r.w as f32);
+            let x = r.x + x;
+            if miniature {
+                c.rounded(rect(x - 2, r.y - 5, 4, mid - r.y + 5), 2, shades[6]);
+                c.rounded(rect(x - 5, r.y - 6, 10, 3), 1, shades[5]);
+                c.rounded(rect(x - 3, mid - 4, 6, 8), 2, shades[5]);
+            } else {
+                c.rounded(rect(x - 10, mid - 11, 20, 22), 5, tint(shades[0], alpha));
+                c.rounded(rect(x - 9, mid - 10, 18, 19), 4, tint(shades[5], alpha));
+                c.rounded(rect(x - 7, mid - 9, 14, 5), 2, tint(shades[3], alpha));
+                c.rounded(rect(x - 3, mid - 3, 6, 6), 3, tint(shades[7], alpha));
+                c.rounded(rect(x - 2, mid - 2, 4, 4), 2, tint(shades[2], alpha));
+            }
+        }
+    } else if id == 7 {
+        layer(c, 2., 18., 0x27443561);
+        layer(c, 0., 17.5, tint(0xfffcf4ff, alpha));
+        for (i, col) in RAIN.iter().enumerate() {
+            layer(c, (i as f32 - 3.) * 2.15, 2.55, tint(*col, alpha))
+        }
+        layer(c, -5.5, 0.85, 0x90fff5da);
     } else {
-        let width = if id == 1 || id == 2 { 4.8 } else { 2.6 };
-        c.stroke(&path, (width + if active { 1.4 } else { 0. }) * k, tint(COLORS[id], opacity));
-        if k == 1. {
-            let p: Vec<_> = path.iter().map(|&(x, y)| (x, y - 1)).collect();
-            c.stroke(&p, 1., 0x9affffff);
-            if id == 1 || id == 2 {
-                for x in (0..r.w).step_by(6) {
-                    let yy = y(x as f32 / r.w as f32);
-                    c.stroke(&[(x, yy - 2), (x + 3, yy + 2)], 0.9, 0x69704221);
+        let (edge, base, light, size) = match id {
+            1 => (0xff7f512a, 0xffd49852, 0xffffdf9a, 7.5),
+            2 => (0xffa69882, 0xffe5d9c4, 0xfffffdf4, 6.5),
+            3 => (0xff677b96, 0xff92aed0, 0xffdffbff, 5.5),
+            4 => (0xff172535, 0xff435366, 0xff9baebf, 5.5),
+            _ => (0xff4f657a, 0xffa9bccb, 0xfff5fbff, 4.8),
+        };
+        if !miniature {
+            layer(c, 1.8, size + 1., 0x361b2632)
+        }
+        layer(c, 0., size + 0.7, tint(edge, alpha));
+        layer(c, -0.2, size - 1., tint(base, alpha));
+        layer(c, -1.1, 1.35, tint(light, alpha));
+        if matches!(id, 1..=3) && (!miniature || id == 3) {
+            let stride = if miniature {
+                10
+            } else if id == 3 {
+                19
+            } else {
+                8
+            };
+            for (i, x) in (0..r.w - 4).step_by(stride).enumerate() {
+                let t = y(x as f32 / r.w as f32);
+                let end = y((x + 4) as f32 / r.w as f32);
+                if id == 3 {
+                    let span = if miniature { 5 } else { 10 };
+                    let last = y((x + span) as f32 / r.w as f32);
+                    c.stroke(&[(r.x + x, t), (r.x + x + span, last)], 4. * k, tint(CLIPS[i % 6], alpha))
+                } else {
+                    c.stroke(&[(r.x + x, t - 2), (r.x + x + 4, end + 2)], 1.1, tint(edge, alpha / 2));
+                    c.stroke(&[(r.x + x + 2, t - 2), (r.x + x + 5, end + 1)], 1.05, tint(light, alpha * 2 / 3))
                 }
             }
         }
     }
 }
 fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
-    let col = match id {
-        1 | 5 => 0xffdfb37c,
-        2 => 0xfff2ecda,
-        3 | 7 => CLIPS[index % 6],
-        4 => 0xff788592,
-        _ => 0xffb9ccdb,
+    let (edge, body, glint) = match id {
+        1 | 5 => (0xff8d5124, 0xffe6a65c, 0xffffdf9c),
+        2 => (0xffad9c85, 0xfff0e6cc, WHITE),
+        3 | 7 => (0xff7b7382, CLIPS[index % 6], WHITE),
+        4 => (0xff233448, 0xff53677b, 0xffb9c7d0),
+        _ => (0xff475f72, 0xffaec7d9, 0xfff0fcff),
     };
-    let (w, h) = if small { (9, 20) } else { (13, 29) };
-    let r = rect(x - w / 2, y - 7, w, h);
-    c.rounded(r.shifted(1, 2), 4, 0x53333c4a);
-    c.rounded(r, 4, 0x9644362b);
-    c.rounded(r.inset(1), 3, col);
-    c.stroke(&[(r.x + 3, r.y + 3), (r.x + 3, r.y + h - 4)], 1., 0x99ffffff);
-    c.fill(rect(r.x + 1, r.y + 8, w - 2, 2), 0x60553928);
+    let (w, h) = if small { (10, 23) } else { (14, 31) };
+    let r = rect(x - w / 2, y - if id >= 5 { 10 } else { 7 }, w, h);
+    c.rounded(r.shifted(1, 2), 4, 0x42303a43);
+    c.rounded(r, 4, edge);
+    c.rounded(r.inset(1), 3, body);
+    c.rounded(rect(r.x + 2, r.y + 2, 2, h - 5), 1, tint(glint, 195));
+    c.rounded(rect(r.x + w - 3, r.y + 3, 2, h - 5), 1, tint(edge, 92));
+    c.stroke(&[(r.x + 2, r.y + 2), (r.x + w - 3, r.y + 2)], 1., tint(glint, 170));
+    let pin = r.y + if small { 8 } else { 11 };
+    c.rounded(rect(r.x - 1, pin, w + 2, 4), 2, 0xff546675);
+    c.fill(rect(r.x, pin + 1, w, 1), 0xffe7eff7);
+    c.rounded(rect(x - 2, pin, 4, 4), 2, 0xff8298a7);
 }
 impl Ui {
     pub fn reset_sprites(&mut self) {
@@ -569,7 +646,11 @@ impl Ui {
         }
     }
     pub fn rack(&mut self, c: &mut Canvas, s: &State, w: i32, h: i32) {
-        let id = s.theme;
+        // 材质页的悬停值只用于本帧绘制，不修改持久化的材质。
+        let id = match (self.page, self.hot) {
+            (Page::Themes, Act::Theme(i)) => i,
+            _ => s.theme,
+        };
         let rack = s.rack();
         let active = self.row.min(rack.rods.len() - 1);
         self.hits.clear();
@@ -584,11 +665,25 @@ impl Ui {
             c.data()[first..].fill(0);
         }
         if matches!(id, 5 | 6) {
+            let colors = if id == 5 {
+                [0xff854422, 0xffc7854c, 0xffffc986, 0xff985329]
+            } else {
+                [0xff516576, 0xff9fb5c9, 0xfff6fcff, 0xff6d869a]
+            };
+            let bottom = 35
+                + (rack.rods.len() as i32 - 1) * 29
+                + if active == rack.rods.len() - 1 { self.pull.max(0.) as i32 } else { 0 };
             for x in [w / 6, w - w / 6] {
-                let base = if id == 5 { 0xffb27840 } else { 0xff859cad };
-                c.rounded(rect(x - 7, -8, 14, 52 + (rack.rods.len() as i32 - 1) * 29), 5, base);
-                c.fill(rect(x - 4, 0, 4, 42 + (rack.rods.len() as i32 - 1) * 29), 0x90ffffff);
-                c.rounded(rect(x - 16, -2, 32, 9), 4, base);
+                c.rounded(rect(x - 6, -3, 12, bottom + 4), 4, colors[0]);
+                c.rounded(rect(x - 5, -3, 10, bottom + 2), 3, colors[1]);
+                c.fill(rect(x - 4, 0, 3, bottom), colors[2]);
+                c.fill(rect(x + 3, 0, 2, bottom), colors[3]);
+                c.rounded(rect(x - 19, -3, 38, 12), 5, colors[0]);
+                c.rounded(rect(x - 17, -2, 34, 9), 4, colors[1]);
+                c.fill(rect(x - 14, 1, 28, 2), colors[2]);
+                for dx in [-12, 12] {
+                    c.rounded(rect(x + dx - 1, 3, 3, 3), 2, colors[3])
+                }
             }
         }
         let order = (0..rack.rods.len()).filter(|&i| i != active).chain([active]);
@@ -1023,21 +1118,39 @@ impl Ui {
                 self.hits.push((r, Act::Key));
             }
             Page::Themes => {
-                c.text("整套挂架共用同一种材质，切换后即刻保存。", rect(204, 95, 584, 30), 14, MUTED, false, false);
+                c.text("顶部实时预览整套挂架。悬停试用，点击保存。", rect(204, 95, 584, 30), 14, MUTED, false, false);
                 for (i, (_, name)) in MATERIALS.iter().enumerate() {
                     let r = rect(205 + (i % 2) as i32 * 301, 140 + (i / 2) as i32 * 101, 289, 88);
                     let a = Act::Theme(i);
                     c.rounded(r, 12, if i == s.theme { BLUE } else { HAIR });
                     c.rounded(r.inset(2), 10, if i == s.theme || hot == a { PALE } else { WHITE });
                     material(c, rect(r.x + 15, r.y + 15, 259, 20), i, 0, 0.5, 0., true);
-                    for (k, x) in [58, 144, 228].into_iter().enumerate() {
-                        let y = r.y + 15 + (height(i, 0, (x - 15) as f32 / 259., 0., 0.) * 0.35) as i32;
-                        c.rounded(rect(r.x + x - 15, y + 3, 30, 17), 4, [0xffaccee7, 0xffedc7ae, 0xff93cbbf][k]);
-                        c.rounded(rect(r.x + x - 2, y - 3, 5, 10), 2, COLORS[i]);
+                    for (k, x) in [88, 144, 200].into_iter().enumerate() {
+                        let y = r.y + 15 + (height(i, 0, (x - 15) as f32 / 259., 0., 0.) * 0.35).round() as i32;
+                        let card = rect(r.x + x - 14, y + 4, 28, 17);
+                        c.rounded(card.shifted(0, 1), 3, 0x31446487);
+                        c.rounded(card, 3, WHITE);
+                        c.rounded(card.inset(2), 2, [0xff8db9d8, 0xffe6b182, 0xff7bc7b7][k]);
+                        if k == 1 {
+                            for dy in [7, 10] {
+                                c.fill(rect(card.x + 6, card.y + dy, 16, 1), 0xcfffffff);
+                            }
+                        } else {
+                            c.stroke(
+                                &[(card.x + 4, card.y + 13), (card.x + 11, card.y + 7), (card.x + 18, card.y + 13)],
+                                1.2,
+                                WHITE,
+                            );
+                            c.rounded(rect(card.x + 18, card.y + 5, 3, 3), 2, WHITE);
+                        }
+                        let peg = if matches!(i, 3 | 7) { CLIPS[k] } else { COLORS[i] };
+                        c.rounded(rect(r.x + x - 2, y - 3, 5, 10), 2, peg);
                     }
-                    c.text(name, rect(r.x + 12, r.y + 52, 200, 27), 14, INK, true, false);
+                    c.text(name, rect(r.x + 12, r.y + 53, 200, 27), 14, INK, true, false);
                     if i == s.theme {
-                        c.text("已选", rect(r.x + 224, r.y + 52, 55, 27), 12, BLUE, true, true)
+                        c.text("已选", rect(r.x + 224, r.y + 53, 55, 27), 12, BLUE, true, true)
+                    } else if hot == a {
+                        c.text("预览中", rect(r.x + 207, r.y + 53, 72, 27), 12, BLUE, true, true)
                     }
                     self.hits.push((r, a))
                 }
@@ -1249,7 +1362,27 @@ impl Ui {
                 } else {
                     &self.query
                 };
-                btn(c, Act::Query, rect(205, 99, if img { 198 } else { 420 }, 34), label, false);
+                btn(
+                    c,
+                    Act::Query,
+                    rect(
+                        205,
+                        99,
+                        if img {
+                            198
+                        } else if text {
+                            265
+                        } else {
+                            420
+                        },
+                        34,
+                    ),
+                    label,
+                    false,
+                );
+                if text {
+                    btn(c, Act::ClipboardText, rect(480, 99, 154, 34), "编辑当前剪贴板", false);
+                }
                 btn(
                     c,
                     Act::Group,
@@ -1384,8 +1517,27 @@ impl Ui {
                             .find(|l| !word.is_empty() && l.to_lowercase().contains(&word.to_lowercase()))
                             .or_else(|| name.lines().next())
                             .unwrap_or("");
-                        c.highlight(line, word, rect(r.x + 37, r.y, 401, 47));
-                        c.text(&src, rect(r.x + 441, r.y, 106, 47), 12, MUTED, false, true)
+                        let editable = matches!(item, Item::Note(_));
+                        c.highlight(line, word, rect(r.x + 37, r.y, if editable { 343 } else { 401 }, 47));
+                        c.text(
+                            &src,
+                            rect(r.x + if editable { 385 } else { 441 }, r.y, 106, 47),
+                            12,
+                            MUTED,
+                            false,
+                            true,
+                        );
+                        if editable {
+                            button(
+                                c,
+                                &mut self.hits,
+                                Act::EditNote(i),
+                                rect(r.x + 494, r.y + 8, 52, 31),
+                                "编辑",
+                                false,
+                                hot,
+                            );
+                        }
                     }
                     let star = if img {
                         rect(r.x + r.w - 26, r.y + r.h - 26, 25, 25)

@@ -324,14 +324,17 @@ pub fn icon() -> HICON {
     unsafe {
         let data = include_bytes!("../assets/ClothesRack.ico");
         let n = u16::from_le_bytes([data[4], data[5]]) as usize;
+        // 托盘实际使用 16～32 像素小图。优先按当前系统小图尺寸选取简化轮廓。
+        let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 32);
+        let wanted = [16u8, 20, 24, 32].into_iter().find(|&v| v as i32 >= size).unwrap_or(32);
         for i in 0..n {
             let entry = &data[6 + i * 16..][..16];
-            if entry[0] != 32 && i + 1 < n {
+            if entry[0] != wanted && i + 1 < n {
                 continue;
             }
             let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
             let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap());
-            let h = CreateIconFromResourceEx(data[offset as usize..].as_ptr(), len, 1, 0x30000, 32, 32, 0);
+            let h = CreateIconFromResourceEx(data[offset as usize..].as_ptr(), len, 1, 0x30000, size, size, 0);
             if !h.is_null() {
                 return h;
             }
@@ -711,13 +714,23 @@ pub fn input(title: &str, value: &str, multi: bool) -> Option<String> {
 }
 /// 快捷键在编辑框有焦点时录入，仍然允许手工输入。只有确认后才修改全局注册。
 pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) -> Option<String> {
+    edit_dialog(title, value, multi, record_keys, false).map(|(text, _)| text)
+}
+/// 便签才显示两个保存动作，避免普通输入框误写剪贴板。
+pub fn edit_dialog(title: &str, value: &str, multi: bool, record_keys: bool, note: bool) -> Option<(String, bool)> {
     unsafe {
         let (area, ratio) = monitor(true);
-        let w = (430. * ratio) as i32;
-        let h = (if multi { 268. } else { 130. } * ratio) as i32;
+        let w = ((if note { 536. } else { 430. }) * ratio) as i32;
+        let h = ((if note {
+            344.
+        } else if multi {
+            268.
+        } else {
+            130.
+        }) * ratio) as i32;
         let pad = (14. * ratio) as i32;
         let frame = CreateWindowExW(
-            WS_EX_TOOLWINDOW | if record_keys { 0 } else { WS_EX_TOPMOST },
+            WS_EX_TOOLWINDOW | if record_keys || note { 0 } else { WS_EX_TOPMOST },
             w!("STATIC"),
             wide(title).as_ptr(),
             WS_CAPTION | WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
@@ -735,6 +748,13 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
         }
         let mut r = zeroed();
         GetClientRect(frame, &mut r);
+        let normalized;
+        let value = if note {
+            normalized = value.replace("\r\n", "\n").replace('\n', "\r\n");
+            &normalized
+        } else {
+            value
+        };
         let edit = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
@@ -756,10 +776,13 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
             null_mut(),
             null(),
         );
+        if note {
+            SendMessageW(edit, 0x00c5, 4_000_000, 0);
+        }
         let button = CreateWindowExW(
             0,
             w!("BUTTON"),
-            w!("确定"),
+            if note { w!("保存并复制") } else { w!("确定") },
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             r.right - 7 * pad,
             r.bottom - 3 * pad,
@@ -775,7 +798,7 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
             w!("BUTTON"),
             w!("取消"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            r.right - 14 * pad,
+            r.right - if note { 21 } else { 14 } * pad,
             r.bottom - 3 * pad,
             6 * pad,
             2 * pad,
@@ -784,8 +807,26 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
             null_mut(),
             null(),
         );
+        let save = if note {
+            CreateWindowExW(
+                0,
+                w!("BUTTON"),
+                w!("仅保存"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                r.right - 14 * pad,
+                r.bottom - 3 * pad,
+                6 * pad,
+                2 * pad,
+                frame,
+                3 as HMENU,
+                null_mut(),
+                null(),
+            )
+        } else {
+            null_mut()
+        };
         let font = CreateFontW(-pad, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Microsoft YaHei UI"));
-        for h in [edit, button, cancel] {
+        for h in [edit, button, cancel, save].into_iter().filter(|h| !h.is_null()) {
             SendMessageW(h, WM_SETFONT, font as usize, 1);
         }
         ShowWindow(frame, SW_SHOW);
@@ -794,6 +835,7 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
         SendMessageW(edit, 0x00B1, 0, -1);
         let mut m: MSG = zeroed();
         let mut accept = false;
+        let mut copy = false;
         while IsWindow(frame) != 0 {
             let res = GetMessageW(&mut m, null_mut(), 0, 0);
             if res <= 0 {
@@ -805,10 +847,15 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
             if m.message == WM_KEYDOWN && m.wParam == 27 || m.message == WM_LBUTTONUP && m.hwnd == cancel {
                 break;
             }
+            if note && m.message == WM_LBUTTONUP && m.hwnd == save {
+                accept = true;
+                break;
+            }
             if m.message == WM_LBUTTONUP && m.hwnd == button
                 || m.message == WM_KEYDOWN && m.wParam == 13 && (!multi || GetKeyState(17) < 0)
             {
                 accept = true;
+                copy = note;
                 break;
             }
             if record_keys && GetFocus() == edit && matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_HOTKEY) {
@@ -844,7 +891,7 @@ pub fn input_dialog(title: &str, value: &str, multi: bool, record_keys: bool) ->
         GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
         DestroyWindow(frame);
         DeleteObject(font);
-        accept.then(|| utf(&buf))
+        accept.then(|| (utf(&buf), copy))
     }
 }
 

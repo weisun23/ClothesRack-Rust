@@ -186,7 +186,7 @@ struct Preview {
     result: Canvas,
 }
 const EFFECTS: [&str; 9] = ["亮度", "对比度", "饱和度", "黑白", "反相", "高对比", "复古", "暖色", "模糊"];
-pub const BAR_NAMES: [&str; 30] = [
+pub const BAR_NAMES: [&str; 31] = [
     "选区",
     "矩形",
     "椭圆",
@@ -217,6 +217,7 @@ pub const BAR_NAMES: [&str; 30] = [
     "打印",
     "恢复原图",
     "滤镜",
+    "吸管取色",
 ];
 /// 原有工具编号保持不变，绘制和折叠菜单统一按此映射，防止排序后点错工具。
 pub fn bar_action(id: usize, editing: bool) -> Act {
@@ -251,6 +252,7 @@ pub fn bar_action(id: usize, editing: bool) -> Act {
         27 => Act::Print,
         28 => Act::Reset,
         29 => Act::Tool(2),
+        30 => Act::Eyedropper,
         _ => Act::None,
     }
 }
@@ -284,6 +286,8 @@ pub struct Editor {
     moving: Option<(usize, Mark)>,
     pub lens: bool,
     pub pick_only: bool,
+    /// 吸管在现有选区内取色一次，保留选区和当前标注工具。
+    pub eyedropper: bool,
     /// 取色反馈单独绘制，不受文字提醒开关影响，也不进入导出图。
     pub picked: Option<(u32, String, bool)>,
     /// 从长截图入口开始时，首次有效框选后直接切换到滚动采集。
@@ -348,6 +352,7 @@ impl Editor {
             moving: None,
             lens: false,
             pick_only: false,
+            eyedropper: false,
             picked: None,
             scroll_pick: false,
             elements: false,
@@ -695,7 +700,7 @@ impl Editor {
                 c.stroke(&[a, b], 1., 0xcf1674d4);
             }
         }
-        if self.magnify || self.lens || self.pick_only {
+        if self.magnify || self.lens || self.pick_only || self.eyedropper {
             draw_lens(c, &self.source, self.pointer, dpi, avoid)
         }
     }
@@ -1415,21 +1420,22 @@ impl Editor {
         let (w, h) = (c.w, c.h);
         let r = self.area;
         // 从画好的内容取样，选框、放大镜、工具栏均不进入预览或导出图。
-        let preview = if !self.editing && self.guide && !self.busy() && r.w > 0 && r.h > 0 && !self.lens {
-            let k = dpi.min(2.);
-            let (pw, ph) = ((180. * k) as i32, (142. * k) as i32);
-            let x = if r.x + r.w + pw + 28 <= w { r.x + r.w + 14 } else { r.x - pw - 14 };
-            let y = r.y.clamp(8, (h - ph - 8).max(8));
-            // 右侧的缩略卡与工具条分居选区两侧；左侧时给向左展开的工具条留出高度。
-            if x >= 8 && y + ph + 6 <= h && (x > r.x || y + ph <= r.y + r.h) && !self.previewing() {
-                let slot = rect(x + 9, y + 9, pw - 18, ph - 9 - (31. * k) as i32);
-                Canvas::thumbnail(c.pixels(), w as usize, r, slot).ok().map(|pic| (pic, slot, rect(x, y, pw, ph)))
+        let preview =
+            if !self.editing && self.guide && !self.busy() && r.w > 0 && r.h > 0 && !self.lens && !self.eyedropper {
+                let k = dpi.min(2.);
+                let (pw, ph) = ((180. * k) as i32, (142. * k) as i32);
+                let x = if r.x + r.w + pw + 28 <= w { r.x + r.w + 14 } else { r.x - pw - 14 };
+                let y = r.y.clamp(8, (h - ph - 8).max(8));
+                // 右侧的缩略卡与工具条分居选区两侧；左侧时给向左展开的工具条留出高度。
+                if x >= 8 && y + ph + 6 <= h && (x > r.x || y + ph <= r.y + r.h) && !self.previewing() {
+                    let slot = rect(x + 9, y + 9, pw - 18, ph - 9 - (31. * k) as i32);
+                    Canvas::thumbnail(c.pixels(), w as usize, r, slot).ok().map(|pic| (pic, slot, rect(x, y, pw, ph)))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         if let Some(i) = self.selected.filter(|_| self.guide && !self.busy() && !self.previewing()) {
             let m = &self.marks[i];
             c.outline(m.bounds().inset(-3), false, 1., BLUE);
@@ -1515,7 +1521,10 @@ impl Editor {
         let (rw, rh) = self.current_size();
         c.rounded(badge, 7, INK);
         c.text(&format!("{rw} × {rh}"), badge, 14, WHITE, true, true);
-        if self.lens || !self.editing && self.start.is_some() && self.tool == 0 && self.moving.is_none() {
+        if self.eyedropper
+            || self.lens
+            || !self.editing && self.start.is_some() && self.tool == 0 && self.moving.is_none()
+        {
             self.guides(c, dpi, r);
         }
         if !self.guide || self.start.is_some() {
@@ -1539,13 +1548,13 @@ impl Editor {
     }
     /// 先收起靠后的扩展工具，保留基本标注、更多和输出入口的原始顺序。
     pub fn visible_tools(&self, width: i32, dpi: f32) -> Vec<usize> {
-        let cap = (((width as f32 / dpi).round() as i32 - 85) / 35 - 2).max(13) as usize;
+        let cap = (((width as f32 / dpi).round() as i32 - 104) / 35 - 2).max(14) as usize;
         let mut order = self.bar_order.clone();
         if self.editing && order.contains(&21) {
             order.retain(|&id| id != 29)
         }
         while order.len() > cap {
-            if let Some(i) = order.iter().rposition(|&id| id >= 13) {
+            if let Some(i) = order.iter().rposition(|&id| (13..30).contains(&id)) {
                 order.remove(i);
             } else {
                 break;
@@ -1554,7 +1563,7 @@ impl Editor {
         order
     }
     pub fn toolbar_scale(&self, w: i32, h: i32, dpi: f32) -> f32 {
-        let min_w = if self.previewing() { 842. } else { 612. };
+        let min_w = if self.previewing() { 842. } else { 664. };
         dpi.min(w as f32 / min_w).min(h as f32 / 210.).max(0.1)
     }
     fn toolbar(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, k: f32) {
@@ -1566,7 +1575,7 @@ impl Editor {
             || !self.flash.is_empty()
             || !self.history_label.is_empty();
         let visible = self.visible_tools(c.w, k);
-        let bw = if self.previewing() { 1012.min(w - 14) } else { (visible.len() as i32 + 2) * 35 + 62 };
+        let bw = if self.previewing() { 1012.min(w - 14) } else { (visible.len() as i32 + 2) * 35 + 86 };
         let bh = if self.previewing() { 94 } else { 48 };
         let mut x = (unit(self.area.x + self.area.w) - bw).clamp(7, (w - 7 - bw).max(7));
         let bottom = unit(self.area.y + self.area.h);
@@ -1644,10 +1653,10 @@ impl Editor {
                 c.rounded(rect(x + dx, y + dy, 3, 3), 1, MUTED)
             }
         }
-        for id in visible.iter().copied().chain([30, 31]) {
+        for id in visible.iter().copied().chain([31, 32]) {
             let a = match id {
-                30 => Act::Close,
-                31 => output,
+                31 => Act::Close,
+                32 => output,
                 _ => bar_action(id, self.editing),
             };
             let label = match id {
@@ -1677,17 +1686,19 @@ impl Editor {
                 24 => "水平翻转",
                 26 => "快速保存  Ctrl+Shift+S",
                 27 => "打印  Ctrl+P",
-                30 if self.long_mode => "返回  Esc",
-                30 => "取消  Esc",
-                31 => title,
+                30 => "吸管取色   C / Shift+C",
+                31 if self.long_mode => "返回  Esc",
+                31 => "取消  Esc",
+                32 => title,
                 _ => BAR_NAMES[id],
             };
-            if matches!(id, 8 | 10 | 30) {
+            if matches!(id, 30 | 20 | 8 | 10 | 31) && left > x + 22 {
                 c.fill(rect(left + 4, y + 13, 1, 22), HAIR);
                 left += 11;
             }
             let r = rect(left, y + 7, 34, 34);
-            let active = a == Act::Mark(self.tool)
+            let active = a == Act::Eyedropper && self.eyedropper
+                || a == Act::Mark(self.tool) && !self.eyedropper
                 || a == Act::Mark(10) && self.white
                 || a == Act::More && !visible.iter().any(|&j| bar_action(j, self.editing) == Act::Mark(self.tool));
             let enabled = match a {
@@ -1898,9 +1909,16 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
             line(c, &[(1, 6), (14, 6), (14, 19)]);
             line(c, &[(6, 1), (6, 14), (19, 14)]);
         }
+        Act::Eyedropper => {
+            line(c, &[(4, 13), (12, 5), (15, 8), (7, 16), (3, 17), (4, 13)]);
+            line(c, &[(9, 4), (16, 11)]);
+            line(c, &[(12, 6), (16, 2), (18, 4), (14, 8)]);
+            c.rounded(rect(x + 13, y + 14, 5, 5), 2, BLUE);
+        }
         Act::Tool(2) => {
-            for (u, v) in [(5, 1), (1, 9), (9, 9)] {
-                c.outline(rect(x + u, y + v, 10, 10), true, 1.45, color)
+            // 三色滤镜的交叠轮廓在深色与浅色背景下都能直接区分。
+            for (u, v, ink) in [(5, 1, 0xffe27580), (1, 8, 0xff1aaf90), (9, 8, 0xff498be5)] {
+                c.outline(rect(x + u, y + v, 10, 10), true, 1.85, if enabled { ink } else { color })
             }
         }
         Act::Tool(3) => {
@@ -1913,18 +1931,26 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
             line(c, &[(2, 15), (7, 9), (11, 13), (14, 10), (18, 15)]);
             c.rounded(rect(x + 12, y + 5, 3, 3), 2, color)
         }
-        Act::Tool(5) | Act::Reset => {
-            line(c, &[(4, 6), (7, 3), (12, 2), (16, 5), (18, 10), (16, 15), (11, 18), (6, 17), (3, 14)]);
-            if a == Act::Reset {
-                line(c, &[(3, 1), (3, 7), (9, 7)])
-            } else {
-                line(c, &[(18, 3), (18, 10), (12, 9)])
-            }
+        Act::Tool(5) => {
+            // 旋转使用方框和直角转向箭头，和逆向的恢复原图分开。
+            c.outline(rect(x + 2, y + 9, 9, 9), false, 1.8, color);
+            line(c, &[(4, 5), (6, 3), (10, 2), (14, 3), (17, 6), (18, 10)]);
+            line(c, &[(14, 8), (18, 12), (20, 7)]);
+        }
+        Act::Reset => {
+            line(
+                c,
+                &[(2, 8), (4, 5), (7, 3), (11, 2), (15, 4), (18, 8), (18, 12), (16, 16), (12, 18), (8, 18), (4, 16)],
+            );
+            line(c, &[(2, 2), (2, 8), (8, 8)]);
+            line(c, &[(10, 7), (10, 11), (13, 13)]);
         }
         Act::Tool(7) => {
-            line(c, &[(2, 16), (7, 4), (7, 16), (2, 16)]);
-            line(c, &[(18, 16), (13, 4), (13, 16), (18, 16)]);
-            line(c, &[(10, 1), (10, 19)])
+            line(c, &[(2, 16), (7, 5), (7, 16), (2, 16)]);
+            line(c, &[(18, 16), (13, 5), (13, 16), (18, 16)]);
+            for v in [1, 7, 13] {
+                line(c, &[(10, v), (10, v + 4)])
+            }
         }
         Act::Quick => {
             line(c, &[(2, 2), (15, 2), (18, 5), (18, 18), (2, 18), (2, 2)]);

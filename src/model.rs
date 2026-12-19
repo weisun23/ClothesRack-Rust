@@ -169,6 +169,8 @@ pub struct State {
     // 外观仅影响界面绘制，旧配置沿用浅色。工具编号按原版按钮顺序保存。
     pub appearance: usize,
     pub toolbar: Vec<usize>,
+    /// 区分 2.2 的默认排列与用户在新版手动隐藏吸管后的同一排列。
+    pub toolbar_customized: bool,
     pub crosshair: bool,
     pub lens: bool,
     pub shot_preview: bool,
@@ -226,7 +228,10 @@ pub struct State {
 }
 /// 优先排列绘图和输出工具。保留原编号，旧版自定义顺序不受升级影响。
 pub fn default_toolbar() -> Vec<usize> {
-    vec![0, 1, 2, 13, 3, 5, 4, 14, 6, 15, 18, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 8, 9, 10, 11, 12]
+    vec![
+        0, 1, 2, 13, 3, 5, 4, 14, 6, 15, 18, 16, 17, 30, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 8, 9, 10, 11,
+        12,
+    ]
 }
 impl Default for State {
     fn default() -> Self {
@@ -237,6 +242,7 @@ impl Default for State {
             theme: 0,
             appearance: 0,
             toolbar: default_toolbar(),
+            toolbar_customized: false,
             crosshair: true,
             lens: true,
             shot_preview: true,
@@ -266,7 +272,7 @@ impl Default for State {
             auto_hang: true,
             image_feedback: true,
             text_feedback: false,
-            hover: false,
+            hover: true,
             zoom: 10,
             preview: 80,
             outside: true,
@@ -608,8 +614,12 @@ impl State {
             // 仅对旧版原始工具栏补齐新图标。新版手动精简为同样顺序时也应保留。
             let legacy = json.get("extra_keys").is_none();
             let mut restored: Self = serde_json::from_value(json)?;
-            if legacy && restored.toolbar.iter().copied().eq(0..13) {
-                restored.toolbar = default_toolbar();
+            let original = default_toolbar();
+            if !restored.toolbar_customized
+                && (legacy && restored.toolbar.iter().copied().eq(0..13)
+                    || restored.toolbar.iter().copied().eq(original.iter().copied().filter(|&i| i != 30)))
+            {
+                restored.toolbar = original;
             }
             restored
         };
@@ -948,6 +958,24 @@ mod tests {
         for i in 0..SHORTCUTS.len() {
             assert_eq!(restored.hotkey(i), (65 + i as u32, 6))
         }
+        std::fs::remove_file(file).unwrap();
+    }
+    #[test]
+    fn new_hover_and_toolbar_preserve_explicit_settings() {
+        assert!(State::default().hover);
+        let mut old = State { hover: false, ..State::default() };
+        old.toolbar.retain(|&i| i != 30);
+        let file = std::env::temp_dir().join(format!("Rack-hover-{}-{}.json", std::process::id(), now()));
+        let mut fixture = serde_json::to_value(&old).unwrap();
+        fixture.as_object_mut().unwrap().remove("toolbar_customized");
+        std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let upgraded = State::read(&file, false).unwrap();
+        assert!(!upgraded.hover && upgraded.toolbar.contains(&30));
+        old.toolbar_customized = true;
+        old.save(&file).unwrap();
+        let restored = State::read(&file, false).unwrap();
+        assert_eq!(old.toolbar, restored.toolbar);
+        assert!(!restored.hover);
         std::fs::remove_file(file).unwrap();
     }
     #[test]
