@@ -34,14 +34,14 @@ enum Zone {
     Off,
     Edge,
     Panel,
-    Rack(i32, f32, usize, usize),
+    Rack(i32, f32, usize, usize, i32),
 }
-pub fn target(page: crate::desk::Page, width: i32, dpi: f32, theme: usize, count: usize, edge: bool) {
+pub fn target(page: crate::desk::Page, width: i32, dpi: f32, theme: usize, count: usize, gap: i32, edge: bool) {
     use crate::desk::Page;
     ZONE.with(|z| {
         *z.borrow_mut() = match page {
             Page::Hidden if edge => Zone::Edge,
-            Page::Rack => Zone::Rack(width, dpi, theme, count),
+            Page::Rack => Zone::Rack(width, dpi, theme, count, gap),
             Page::Home | Page::Images => Zone::Panel,
             _ => Zone::Off,
         }
@@ -59,7 +59,7 @@ fn available(pt: POINT, release: bool) -> bool {
         Zone::Off => false,
         Zone::Panel => true,
         Zone::Edge => !release,
-        Zone::Rack(w, dpi, theme, count) => crate::desk::drop_row(w, dpi, theme, count, pt.x, pt.y).is_some(),
+        Zone::Rack(w, dpi, theme, count, gap) => crate::desk::drop_row(w, dpi, theme, count, pt.x, pt.y, gap).is_some(),
     })
 }
 pub fn take() -> Option<(POINT, Content)> {

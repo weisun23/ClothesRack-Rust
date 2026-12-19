@@ -26,6 +26,8 @@ pub enum ResultItem {
 }
 pub struct Job {
     pub manual: bool,
+    // 匿名通道按已读字节计数，私有通道只读 GitHub CLI 写入中的安装包大小。
+    pub progress: Option<(PathBuf, u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     pub task: thread::JoinHandle<io::Result<ResultItem>>,
 }
 fn invalid(s: &str) -> io::Error {
@@ -86,7 +88,12 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
     Ok(found)
 }
 /// 使用系统证书和代理，不携带本机凭证。下载上限由发布元数据和安装包大小共同限制。
-fn public_get(host: &str, path: &str, limit: usize) -> io::Result<Vec<u8>> {
+fn public_get(
+    host: &str,
+    path: &str,
+    limit: usize,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+) -> io::Result<Vec<u8>> {
     use windows_sys::Win32::Networking::WinHttp::*;
     unsafe {
         let agent = wide(concat!("ClothesRack/", env!("CARGO_PKG_VERSION")));
@@ -151,6 +158,9 @@ fn public_get(host: &str, path: &str, limit: usize) -> io::Result<Vec<u8>> {
                     return Err(invalid("更新数据超出预期大小"));
                 }
                 data.extend_from_slice(&buf[..len as usize]);
+                if let Some(p) = progress {
+                    p.store(data.len() as u64, std::sync::atomic::Ordering::Relaxed)
+                }
             }
             Ok(data)
         })();
@@ -247,9 +257,10 @@ pub fn validate(path: &Path, release: &Release) -> io::Result<()> {
 pub fn check(manual: bool, installed: &'static str) -> Job {
     Job {
         manual,
+        progress: None,
         task: thread::spawn(move || {
             let route = format!("repos/{REPO}/releases?per_page=30");
-            let (out, public) = match public_get("api.github.com", &format!("/{route}"), 4 * 1024 * 1024) {
+            let (out, public) = match public_get("api.github.com", &format!("/{route}"), 4 * 1024 * 1024, None) {
                 Ok(data) => (data, true),
                 Err(http) => {
                     (gh(&["api", &route]).map_err(|cli| invalid(&format!("无法读取发布列表。{http}。{cli}")))?, false)
@@ -265,17 +276,57 @@ pub fn check(manual: bool, installed: &'static str) -> Job {
         }),
     }
 }
+/// 自动清理只处理生成的过期版本目录和安装包，不越过重解析点，也不递归处理个人文件。
+pub fn cleanup(root: &Path) -> io::Result<usize> {
+    use std::os::windows::fs::MetadataExt;
+    let base = root.join("Updates");
+    if !base.try_exists()? {
+        return Ok(0);
+    }
+    if fs::symlink_metadata(&base)?.file_attributes() & 0x400 != 0 {
+        return Err(invalid("更新缓存目录为链接"));
+    }
+    let mut removed = 0;
+    for entry in fs::read_dir(&base)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((tag, stamp)) = name.to_str().and_then(|n| n.rsplit_once('-')) else { continue };
+        let Some(time) = stamp.parse::<u64>().ok() else { continue };
+        if !tag.starts_with('v')
+            || version(tag).is_none()
+            || stamp.len() != 13
+            || now().saturating_sub(time) < 7 * 86400000
+        {
+            continue;
+        }
+        let dir = entry.path();
+        if !entry.file_type()?.is_dir() || fs::symlink_metadata(&dir)?.file_attributes() & 0x400 != 0 {
+            continue;
+        }
+        let exe = dir.join(NAME);
+        if exe.try_exists()? && fs::symlink_metadata(&exe)?.file_attributes() & 0x400 == 0 && exe.is_file() {
+            fs::remove_file(exe)?;
+            removed += 1;
+        }
+        if fs::read_dir(&dir)?.next().is_none() {
+            fs::remove_dir(dir)?
+        }
+    }
+    Ok(removed)
+}
 pub fn download(root: PathBuf, release: Release) -> Job {
+    let dir = root.join("Updates").join(format!("{}-{}", release.tag, now()));
+    let out = dir.join(NAME);
+    let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     Job {
+        progress: Some((out.clone(), release.size, bytes.clone())),
         manual: true,
         task: thread::spawn(move || {
-            let dir = root.join("Updates").join(format!("{}-{}", release.tag, now()));
             fs::create_dir_all(&dir)?;
-            let out = dir.join(NAME);
             if release.public {
                 // 不接受返回 JSON 中的任意下载地址，始终限定本项目的正式资产。
                 let route = format!("/{REPO}/releases/download/{}/{NAME}", release.tag);
-                let bytes = public_get("github.com", &route, release.size as usize)?;
+                let bytes = public_get("github.com", &route, release.size as usize, Some(&bytes))?;
                 if bytes.len() as u64 != release.size || digest(&bytes)? != release.digest {
                     return Err(invalid("公开安装包摘要不符"));
                 }
@@ -324,6 +375,22 @@ pub fn verify_package(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expires_only_old_installers() {
+        let root = std::env::temp_dir().join(format!("Rack-updates-{}-{}", std::process::id(), now()));
+        let base = root.join("Updates");
+        let old = base.join("v2.2.0-1600000000000");
+        let keep = base.join(format!("v2.4.0-{}", now()));
+        let other = base.join("other-1600000000000");
+        for d in [&old, &keep, &other] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join(NAME), b"test").unwrap();
+        }
+        fs::write(old.join("保留.txt"), b"keep").unwrap();
+        assert_eq!(cleanup(&root).unwrap(), 1);
+        assert!(old.join("保留.txt").exists() && keep.join(NAME).exists() && other.join(NAME).exists());
+        assert!(!old.join(NAME).exists());
+    }
     #[test]
     fn order_and_integrity() {
         assert!(version("v2.0.0-alpha.11") > version("2.0.0-alpha.2"));

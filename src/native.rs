@@ -472,6 +472,41 @@ pub fn tray(h: HWND, icon: HICON, add: bool) -> bool {
         Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &n) != 0
     }
 }
+/// 快捷粘贴只面向用户呼出菜单前已聚焦的原生输入框，焦点变化或密码框一律只复制。
+pub fn paste_target() -> Option<(HWND, HWND)> {
+    unsafe {
+        // 非交互窗口站没有全局前台窗口，退回当前线程自己的活动窗口。
+        let mut window = GetForegroundWindow();
+        if window.is_null() {
+            window = GetActiveWindow()
+        }
+        if window.is_null() {
+            return None;
+        }
+        let mut info: GUITHREADINFO = zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(GetWindowThreadProcessId(window, null_mut()), &mut info) == 0 || info.hwndFocus.is_null() {
+            return None;
+        }
+        let field = info.hwndFocus;
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(field, class.as_mut_ptr(), 64) as usize;
+        let class = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
+        if (class == "edit" || class.starts_with("richedit"))
+            && GetWindowLongW(field, GWL_STYLE) & (ES_PASSWORD | ES_READONLY) == 0
+        {
+            Some((window, field))
+        } else {
+            None
+        }
+    }
+}
+pub fn paste_to(target: (HWND, HWND)) -> bool {
+    unsafe {
+        paste_target() == Some(target)
+            && SendMessageTimeoutW(target.1, WM_PASTE, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 300, null_mut()) != 0
+    }
+}
 pub fn popup(owner: HWND, items: &[(u32, &str, bool)]) -> u32 {
     unsafe {
         let menu = CreatePopupMenu();

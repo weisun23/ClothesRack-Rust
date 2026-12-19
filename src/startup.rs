@@ -9,8 +9,28 @@ use windows_sys::{
     Win32::{Foundation::*, System::Registry::*},
 };
 
+/// 仅查询 Windows 对本应用的禁用标志，不绕过系统设置。未知格式维持注册表原有状态。
+pub fn disabled() -> bool {
+    unsafe {
+        let mut data = [0u8; 64];
+        let mut len = data.len() as u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"),
+            w!("ClothesRackRust"),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut len,
+        );
+        status == ERROR_SUCCESS && len >= 4 && matches!(u32::from_le_bytes([data[0], data[1], data[2], data[3]]), 3 | 7)
+    }
+}
 pub fn startup(exe: &Path, change: Option<bool>) -> io::Result<bool> {
     let name = w!("ClothesRackRust");
+    if change == Some(true) && disabled() {
+        return Err(io::Error::other("Windows 已禁用此启动项，请在系统设置的启动应用中启用"));
+    }
     let command = format!("\"{}\" --background", exe.display());
     let value: Vec<u16> = command.encode_utf16().chain([0]).collect();
     if change == Some(true) && value.len() > 260 {

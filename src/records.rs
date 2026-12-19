@@ -174,7 +174,7 @@ pub fn load(root: &Path) -> io::Result<State> {
     let path = root.join("state.json");
     let backup = root.join("state.backup");
     let pending = root.join("state.json.tmp");
-    if !path.try_exists()? && !backup.try_exists()? && !pending.try_exists()? {
+    if !path.try_exists()? && !backup.try_exists()? && !pending.try_exists()? && snapshots(root)?.is_empty() {
         return Ok(State::default());
     }
     match State::read(&path, false) {
@@ -184,6 +184,8 @@ pub fn load(root: &Path) -> io::Result<State> {
                 (s, "备份")
             } else if let Ok(s) = State::read(&pending, false) {
                 (s, "完整临时文件")
+            } else if let Some(s) = snapshots(root)?.into_iter().find_map(|p| State::read(&p, false).ok()) {
+                (s, "每日快照")
             } else {
                 return Err(io::Error::other(format!("读取配置失败，原文件已保留。{e}")));
             };
@@ -198,6 +200,138 @@ pub fn load(root: &Path) -> io::Result<State> {
             Ok(s)
         }
     }
+}
+/// 仅识别本程序创建的日期文件，遇到目录联接或符号链接拒绝写入及清理。
+pub fn snapshots(root: &Path) -> io::Result<Vec<PathBuf>> {
+    use std::os::windows::fs::MetadataExt;
+    let dir = root.join("Backups");
+    if !dir.try_exists()? {
+        return Ok(vec![]);
+    }
+    if fs::symlink_metadata(&dir)?.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other("备份目录不能是链接"));
+    }
+    let mut files = vec![];
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(date) = name.to_str().and_then(|s| s.strip_prefix("daily-")).and_then(|s| s.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if crate::valid_date(date) && entry.file_type()?.is_file() {
+            files.push(legacy_file(&dir, &name.to_string_lossy())?)
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(files)
+}
+/// 每个本地自然日只生成一份 JSON，保留最近 7 天有实际运行的快照。
+pub fn daily(root: &Path, day: &str) -> io::Result<()> {
+    if !crate::valid_date(day) {
+        return Err(io::Error::other("备份日期无效"));
+    }
+    let dir = root.join("Backups");
+    fs::create_dir_all(&dir)?;
+    let mut list = snapshots(root)?;
+    let dest = dir.join(format!("daily-{day}.json"));
+    if dest.try_exists()? {
+        return Ok(());
+    }
+    let current = legacy_file(root, "state.json")?;
+    let state = State::read(&current, false)?;
+    if !state.daily_backup {
+        return Ok(());
+    }
+    let pending = dir.join(format!("daily-{day}-{}.partial", now()));
+    let mut tmp = fs::OpenOptions::new().create_new(true).write(true).open(&pending)?;
+    tmp.write_all(&serde_json::to_vec(&state)?)?;
+    tmp.sync_all()?;
+    drop(tmp);
+    fs::rename(pending, &dest)?;
+    list.insert(0, dest);
+    for p in list.into_iter().skip(7) {
+        fs::remove_file(p)?;
+    }
+    log(root, &format!("每日记录备份完成 日期={day}"));
+    Ok(())
+}
+/// 仅合并遗漏记录和仍存在的图片，保留当前编辑、偏好及场景，不从旧文件继承删除权限。
+pub fn restore_records(current: &mut State, old: State) -> (usize, usize, usize) {
+    use std::collections::HashSet;
+    let mut ids: HashSet<_> = current.texts.iter().map(|n| n.id.clone()).collect();
+    let mut images: HashSet<_> = current.images.iter().cloned().collect();
+    let (mut notes, mut pics, mut lost) = (0, 0, 0);
+    for n in old.texts {
+        if ids.insert(n.id.clone()) {
+            let item = Item::Note(n.id.clone());
+            if old.favorites.contains(&item) {
+                current.favorites.insert(item);
+            }
+            current.texts.push(n);
+            notes += 1;
+        }
+    }
+    for path in old.images {
+        if !images.insert(path.clone()) {
+            continue;
+        }
+        if !Path::new(&path).is_file() {
+            lost += 1;
+            continue;
+        }
+        let item = Item::Image(path.clone());
+        if old.favorites.contains(&item) {
+            current.favorites.insert(item);
+        }
+        if old.screenshots.contains(&path) {
+            current.screenshots.insert(path.clone());
+        }
+        current.images.push(path);
+        pics += 1;
+    }
+    (notes, pics, lost)
+}
+/// 仅对自动采集过滤。显式编辑、手动粘贴和复制保留用户意图。
+pub fn sensitive(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let digits = lower.bytes().filter(u8::is_ascii_digit).count();
+    if (4..=8).contains(&digits) && lower.len() == digits {
+        return true;
+    }
+    if digits >= 4
+        && [
+            "验证码",
+            "动态码",
+            "校验码",
+            "一次性密码",
+            "verification code",
+            "one-time",
+            " otp",
+            "otp:",
+            "security code",
+        ]
+        .iter()
+        .any(|v| lower.contains(v))
+    {
+        return true;
+    }
+    [
+        "password=",
+        "password:",
+        "密码：",
+        "密码:",
+        "bearer ",
+        "-----begin private key",
+        "-----begin rsa private key",
+        "-----begin openssh private key",
+        "ghp_",
+        "github_pat_",
+        "api_key=",
+        "access_token=",
+    ]
+    .iter()
+    .any(|v| lower.contains(v))
 }
 pub fn save(root: &Path, s: &State) -> io::Result<()> {
     let path = root.join("state.json");
@@ -306,6 +440,56 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_disabled_daily_retention_restore_and_recover() {
+        let root = std::env::temp_dir().join(format!("Rack-snap-{}-{}", std::process::id(), now()));
+        fs::create_dir_all(&root).unwrap();
+        let mut state = State::default();
+        assert!(!state.daily_backup);
+        state.add_text("原文".into());
+        let file = root.join("example.png");
+        fs::write(&file, b"sample").unwrap();
+        state.collect(file.to_string_lossy().into_owned(), true, false);
+        state.collect(root.join("missing.png").to_string_lossy().into_owned(), true, false);
+        save(&root, &state).unwrap();
+        daily(&root, "2026-12-01").unwrap();
+        assert!(snapshots(&root).unwrap().is_empty());
+        state.daily_backup = true;
+        save(&root, &state).unwrap();
+        fs::write(root.join("Backups/个人文件.json"), b"private").unwrap();
+        for n in 1..=9 {
+            daily(&root, &format!("2026-12-{n:02}")).unwrap()
+        }
+        let list = snapshots(&root).unwrap();
+        assert_eq!(list.len(), 7);
+        assert!(list[0].ends_with("daily-2026-12-09.json"));
+        assert!(root.join("Backups/个人文件.json").is_file());
+        let mut live = State::default();
+        assert_eq!(restore_records(&mut live, state.clone()), (1, 1, 1));
+        assert!(live.owned.is_empty());
+        live.texts[0].content = "后来编辑".into();
+        assert_eq!(restore_records(&mut live, state.clone()), (0, 0, 1));
+        assert_eq!(live.texts[0].content, "后来编辑");
+        for p in ["state.json", "state.backup", "Backups/daily-2026-12-09.json"] {
+            fs::write(root.join(p), b"{").unwrap();
+        }
+        assert_eq!(load(&root).unwrap(), state);
+    }
+    #[test]
+    fn clipboard_duplicate_and_filter() {
+        let mut state = State::default();
+        let id = state.add_text("第一条".into()).unwrap();
+        state.add_text("第二条".into());
+        assert_eq!(state.add_text("第一条".into()), Some(id.clone()));
+        assert_eq!(state.texts[0].id, id);
+        assert_eq!(state.texts.len(), 2);
+        for input in ["123456", "验证码为 135790", "password=example", "Bearer example", "一次性密码 4567"] {
+            assert!(sensitive(input))
+        }
+        for input in ["记得填写验证码", "周末去超市", "版本 2.4.0"] {
+            assert!(!sensitive(input))
+        }
+    }
     #[test]
     fn original_protection() {
         let root = std::env::temp_dir().join(format!("Rack-fixtures-{}-{}", std::process::id(), now()));

@@ -459,10 +459,10 @@ impl Canvas {
         }
     }
     pub fn load(path: &str, limit: i32) -> io::Result<Self> {
-        Self::load_size(path, limit).map(|v| v.0)
+        Self::load_size(path, limit, 80_000_000).map(|v| v.0)
     }
     /// 同一次解码读取原始尺寸，避免鼠标悬停时重新打开原件。
-    pub fn load_size(path: &str, limit: i32) -> io::Result<(Self, u32, u32)> {
+    pub fn load_size(path: &str, limit: i32, max_pixels: u64) -> io::Result<(Self, u32, u32)> {
         unsafe {
             let mut b = null_mut();
             if GdipCreateBitmapFromFile(wide(path).as_ptr(), &mut b) != 0 {
@@ -471,7 +471,12 @@ impl Canvas {
             let (mut w, mut h) = (0, 0);
             GdipGetImageWidth(b.cast(), &mut w);
             GdipGetImageHeight(b.cast(), &mut h);
-            let v = Self::decoded(b, limit).map(|img| (img, w, h));
+            // 钉图和固定预览会复用同一份原图，必须在分配位图前限制峰值，不以低清副本覆盖原图。
+            let v = if u64::from(w) * u64::from(h) > max_pixels {
+                Err(io::Error::other("图片超过贴图上限，请打开原图"))
+            } else {
+                Self::decoded(b, limit).map(|img| (img, w, h))
+            };
             GdipDisposeImage(b.cast());
             v
         }

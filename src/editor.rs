@@ -406,6 +406,19 @@ impl Editor {
         self.crosshair = state.crosshair;
         self.magnify = state.lens;
         self.bar_order = state.toolbar.clone();
+        self.widths = state.pen_widths;
+        self.size = self.widths[self.tool];
+        self.bold = state.text_bold;
+        self.color = state.pen_color.min(COLORS.len() - 1);
+    }
+    pub fn save_style(&self, state: &mut crate::model::State) -> bool {
+        if state.pen_widths == self.widths && state.pen_color == self.color && state.text_bold == self.bold {
+            return false;
+        }
+        state.pen_widths = self.widths;
+        state.pen_color = self.color;
+        state.text_bold = self.bold;
+        true
     }
     pub fn bounds(&self) -> Area {
         self.original.as_ref().map_or_else(|| self.source.area(), |(_, v)| *v)
@@ -449,8 +462,16 @@ impl Editor {
             return Ok((false, false));
         };
         self.cell = bordered_region(&self.source, parent, point);
+        // 对有分隔线但无竖框的网页表格，补充行与整表候选，保留控件和整窗。
+        for region in table_ranges(&self.source, parent, point, self.cell) {
+            if !self.regions.contains(&region) {
+                self.regions.push(region)
+            }
+        }
         if let Some(r) = self.cell {
-            self.regions.push(r);
+            if !self.regions.contains(&r) {
+                self.regions.push(r);
+            }
         }
         if let Some(&h) = self.parents.get(i) {
             let child = native::child_bounds(h, self.screen, point, parent, false);
@@ -692,7 +713,7 @@ impl Editor {
         }
         false
     }
-    fn guides(&self, c: &mut Canvas, dpi: f32, avoid: Area) {
+    fn guides(&self, c: &mut Canvas, dpi: f32, avoid: Area, sample: &[u32; 187]) {
         let (x, y) = self.pointer;
         if self.crosshair && !self.editing && (self.area.w == 0 || self.start.is_some()) {
             for (a, b, dx, dy) in [((0, y), (c.w - 1, y), 0, 1), ((x, 0), (x, c.h - 1), 1, 0)] {
@@ -701,7 +722,7 @@ impl Editor {
             }
         }
         if self.magnify || self.lens || self.pick_only || self.eyedropper {
-            draw_lens(c, &self.source, self.pointer, dpi, avoid)
+            draw_lens(c, sample, self.pointer, dpi, avoid)
         }
     }
     pub fn choose(&mut self, tool: usize) {
@@ -1375,7 +1396,13 @@ impl Editor {
         if !self.source.area().hit(x, y) {
             return None;
         }
-        let col = self.source.pixels()[(y * self.source.w + x) as usize];
+        let col = if self.drawn() || self.show_pointer {
+            let mut content = self.source.crop(self.source.area()).ok()?;
+            self.apply(&mut content);
+            content.pixels()[(y * self.source.w + x) as usize]
+        } else {
+            self.source.pixels()[(y * self.source.w + x) as usize]
+        };
         let v = if rgb {
             format!("rgb({}, {}, {})", col >> 16 & 255, col >> 8 & 255, col & 255)
         } else {
@@ -1419,6 +1446,19 @@ impl Editor {
         self.apply(c);
         let (w, h) = (c.w, c.h);
         let r = self.area;
+        // 只缓存放大镜附近的 187 个像素，取样先于选框、蒙层及工具栏。
+        let mut sample = [0u32; 187];
+        if self.lens || self.eyedropper || self.pick_only || self.magnify && (r.w == 0 || self.start.is_some()) {
+            let pixels = c.pixels();
+            let (x, y) = self.pointer;
+            for j in -5..=5 {
+                for i in -8..=8 {
+                    if c.area().hit(x + i, y + j) {
+                        sample[((j + 5) * 17 + i + 8) as usize] = pixels[((y + j) * w + x + i) as usize];
+                    }
+                }
+            }
+        }
         // 从画好的内容取样，选框、放大镜、工具栏均不进入预览或导出图。
         let preview =
             if !self.editing && self.guide && !self.busy() && r.w > 0 && r.h > 0 && !self.lens && !self.eyedropper {
@@ -1489,7 +1529,7 @@ impl Editor {
                 "单击窗口    Tab 选控件    拖动框选    C 复制色值    Esc 取消"
             };
             c.text(msg, hint, 16, WHITE, true, true);
-            self.guides(c, dpi, suggested);
+            self.guides(c, dpi, suggested, &sample);
             return;
         }
         for a in [
@@ -1525,7 +1565,7 @@ impl Editor {
             || self.lens
             || !self.editing && self.start.is_some() && self.tool == 0 && self.moving.is_none()
         {
-            self.guides(c, dpi, r);
+            self.guides(c, dpi, r, &sample);
         }
         if !self.guide || self.start.is_some() {
             return;
@@ -2048,7 +2088,78 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
         _ => {}
     }
 }
-/// 在冻结图像中找出包围鼠标的四条连续边。短字形和单根分隔线不算闭合单元格。
+/// 按多条连续横线识别表格行和整表。允许间隔短线穿过竖向边框。
+fn table_ranges(source: &Canvas, parent: Area, (px, py): (i32, i32), cell: Option<Area>) -> Vec<Area> {
+    let mut out = vec![];
+    if !parent.hit(px, py)
+        || parent.x < 0
+        || parent.y < 0
+        || parent.x + parent.w > source.w
+        || parent.y + parent.h > source.h
+    {
+        return out;
+    }
+    let pixels = source.pixels();
+    let edge = |x: i32, y: i32| {
+        let p = (y * source.w + x) as usize;
+        let a = pixels[p];
+        let b = pixels[p - source.w as usize];
+        [0, 8, 16].iter().any(|&s| ((a >> s) & 255u32).abs_diff((b >> s) & 255u32) >= 12)
+    };
+    let mut lines = Vec::new();
+    for y in (py - 900).max(parent.y + 1)..=(py + 900).min(parent.y + parent.h - 1) {
+        if !edge(px, y) {
+            continue;
+        }
+        let mut l = px;
+        let mut r = px;
+        for dir in [-1, 1] {
+            let mut missing = 0;
+            let mut x = px + dir;
+            while x >= parent.x && x < parent.x + parent.w {
+                if edge(x, y) {
+                    if dir < 0 {
+                        l = x
+                    } else {
+                        r = x
+                    }
+                    missing = 0
+                } else {
+                    missing += 1;
+                    if missing > 3 {
+                        break;
+                    }
+                }
+                x += dir;
+            }
+        }
+        if r - l >= 90 && lines.last().is_none_or(|&(_, last, _)| y - last > 2) {
+            lines.push((l, y, r))
+        }
+    }
+    let Some(i) = lines.iter().rposition(|&(_, y, _)| y <= py) else { return out };
+    let Some(&(_, bottom, _)) = lines.get(i + 1) else { return out };
+    let (left, top, right) = lines[i];
+    let similar = |(l, y, r): (i32, i32, i32)| l.abs_diff(left) < 8 && r.abs_diff(right) < 8 && y >= parent.y;
+    if !(12..=175).contains(&(bottom - top)) || !similar(lines[i + 1]) {
+        return out;
+    }
+    let (mut start, mut end) = (i, i + 1);
+    while start > 0 && similar(lines[start - 1]) && (12..=175).contains(&(lines[start].1 - lines[start - 1].1)) {
+        start -= 1
+    }
+    while end + 1 < lines.len() && similar(lines[end + 1]) && (12..=175).contains(&(lines[end + 1].1 - lines[end].1)) {
+        end += 1
+    }
+    if end - start < 2 && cell.is_none() {
+        return out;
+    }
+    out.push(rect(left, top, right - left + 1, bottom - top + 1));
+    if end - start >= 2 {
+        out.push(rect(left, lines[start].1, right - left + 1, lines[end].1 - lines[start].1 + 1))
+    }
+    out
+}
 pub fn bordered_region(source: &Canvas, bounds: Area, (px, py): (i32, i32)) -> Option<Area> {
     if !bounds.hit(px, py)
         || bounds.w < 18
@@ -2063,7 +2174,7 @@ pub fn bordered_region(source: &Canvas, bounds: Area, (px, py): (i32, i32)) -> O
     let pixels = source.pixels();
     let at = |x: i32, y: i32| pixels[(y * source.w + x) as usize];
     let contrast =
-        |a: u32, b: u32| [0, 8, 16].iter().any(|shift| ((a >> *shift) & 255u32).abs_diff((b >> *shift) & 255u32) >= 17);
+        |a: u32, b: u32| [0, 8, 16].iter().any(|shift| ((a >> *shift) & 255u32).abs_diff((b >> *shift) & 255u32) >= 12);
     let mut edges = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (dir, edge) in edges.iter_mut().enumerate() {
         let horizontal = dir >= 2;
@@ -2153,8 +2264,8 @@ fn handles(c: &mut Canvas, r: Area) {
     }
 }
 /// 框选前、拖动中默认显示原始像素。靠近边缘时在光标另一侧显示，导出只读底图。
-fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32, avoid: Area) {
-    if !source.area().hit(x, y) {
+fn draw_lens(c: &mut Canvas, pixels: &[u32; 187], (x, y): (i32, i32), dpi: f32, avoid: Area) {
+    if !c.area().hit(x, y) {
         return;
     }
     let k = dpi.min(c.w as f32 / 214.).min(c.h as f32 / 196.).max(0.1);
@@ -2173,15 +2284,14 @@ fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32, avoi
     let a = rect(left, top, 184, 160);
     c.shadow(a, 11);
     c.rounded(a, 11, 0xff16283c);
-    let pixels = source.pixels();
-    let col = pixels[(y * source.w + x) as usize] & 0xffffff;
+    let col = pixels[93] & 0xffffff;
     let (cx, cy) = (left + 92, top + 63);
     let grid = rect(cx - 85, cy - 55, 170, 110);
     // 采样 17 × 11 邻域，边界外留暗色，不重复边缘像素。
     for j in -5..=5 {
         for i in -8..=8 {
-            if source.area().hit(x + i, y + j) {
-                let sample = pixels[((y + j) * source.w + x + i) as usize];
+            if c.area().hit(x + i, y + j) {
+                let sample = pixels[((j + 5) * 17 + i + 8) as usize];
                 c.fill(rect(cx + i * 10 - 5, cy + j * 10 - 5, 10, 10), sample)
             }
         }
@@ -2203,6 +2313,18 @@ fn draw_lens(c: &mut Canvas, source: &Canvas, (x, y): (i32, i32), dpi: f32, avoi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn table_row_and_full_table_without_vertical_lines() {
+        let _rt = Runtime::start().unwrap();
+        let mut source = Canvas::new(640, 480).unwrap();
+        source.clear(WHITE);
+        for y in [100, 140, 180, 220] {
+            source.data()[y * 640 + 50..y * 640 + 550].fill(0xfff1f1f1);
+        }
+        let ranges = table_ranges(&source, source.area(), (170, 166), None);
+        assert_eq!(ranges, [rect(50, 140, 500, 41), rect(50, 100, 500, 121)]);
+        assert!(table_ranges(&source, source.area(), (100, 470), None).is_empty());
+    }
     #[test]
     fn snap_grid_respects_drag_and_toolbar_capacity() {
         let _rt = Runtime::start().unwrap();

@@ -1,4 +1,4 @@
-晾衣架 · ClothesRack Rust 预览版
+晾衣架 · ClothesRack Rust
 
 本项目是原 Windows 社区移植版 ClothesRack 的 Rust 重写。保留经确认的 Windows 独立图标、材质和界面素材。
 Windows 版本 https://github.com/weisun23/ClothesRack

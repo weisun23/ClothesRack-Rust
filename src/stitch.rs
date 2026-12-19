@@ -15,6 +15,10 @@ pub struct Stitch {
     rows: Vec<[u64; 4]>,
     pixels: Vec<u32>,
     pub frames: usize,
+    /// 仅保留最近未匹配的视口。调整期间冻结，直到用户明确采用或放弃。
+    pending: Option<Canvas>,
+    pub manual: Option<usize>,
+    candidate: usize,
     pub stopped: bool,
     pub unmatched: bool,
     pub status: &'static str,
@@ -63,6 +67,9 @@ impl Stitch {
             rows: lines(img),
             pixels: img.pixels().to_vec(),
             frames: 1,
+            pending: None,
+            manual: None,
+            candidate: 0,
             seams: Vec::new(),
             paused: false,
             stopped: false,
@@ -86,6 +93,7 @@ impl Stitch {
         }
         self.pixels.copy_within(top * self.w..(h - bottom) * self.w, 0);
         self.pixels.truncate((h - top - bottom) * self.w);
+        self.cancel_adjustment();
         self.seams.clear();
         self.pixels.shrink_to_fit();
         self.paused = true;
@@ -99,6 +107,59 @@ impl Stitch {
         c.data().copy_from_slice(&self.pixels);
         Ok(c)
     }
+    pub fn can_adjust(&self) -> bool {
+        self.pending.is_some() && !self.stopped
+    }
+    pub fn remember_mismatch(&mut self, frame: Canvas) {
+        if self.unmatched && !self.stopped && frame.w as usize == self.w && frame.h as usize == self.h && self.h > 2 {
+            self.pending = Some(frame);
+        } else {
+            self.pending = None
+        }
+    }
+    pub fn adjust(&mut self, step: i32) {
+        if !self.can_adjust() {
+            return;
+        }
+        self.paused = true;
+        let initial = if self.candidate == 0 { self.h / 3 } else { self.candidate };
+        let dy = (self.manual.unwrap_or(initial) as i32 + step).clamp(1, self.h as i32 - 1);
+        self.manual = Some(dy as usize);
+        self.status = "检查接缝 · 选择采用或放弃";
+    }
+    pub fn cancel_adjustment(&mut self) {
+        self.manual = None;
+        self.pending = None;
+        self.status = "已暂停 · 可回滚后继续";
+    }
+    /// 选择重叠区中线作为接缝。预览和应用共用相同的像素行，点采用前不动历史。
+    pub fn join_preview(&self, bounds: Area) -> io::Result<Canvas> {
+        let next = self.pending.as_ref().ok_or_else(|| io::Error::other("没有待拼接的画面"))?;
+        let dy = self.manual.ok_or_else(|| io::Error::other("尚未进入接缝调整"))?;
+        let cut = (self.h - dy) / 2;
+        let half = (self.h / 2).min(88);
+        let width = self.w.min(440);
+        let x = (self.w - width) / 2;
+        let mut c = Canvas::new(width as i32, (half * 2) as i32)?;
+        let pixels = c.data();
+        let start = self.height() - self.h + dy + cut - half;
+        let img = next.pixels();
+        for i in 0..half {
+            let old = (start + i) * self.w + x;
+            let new = (cut + i) * self.w + x;
+            pixels[i * width..(i + 1) * width].copy_from_slice(&self.pixels[old..old + width]);
+            pixels[(i + half) * width..(i + half + 1) * width].copy_from_slice(&img[new..new + width]);
+        }
+        Canvas::thumbnail(c.pixels(), width, c.area(), bounds)
+    }
+    pub fn apply_adjustment(&mut self) -> bool {
+        let (Some(dy), Some(img)) = (self.manual.take(), self.pending.take()) else { return false };
+        let ok = self.append(&img, lines(&img), dy, (self.h - dy) / 2);
+        if ok {
+            self.status = "已手动拼接 · 可回退或继续"
+        }
+        ok
+    }
     pub fn can_back(&self) -> bool {
         !self.seams.is_empty()
     }
@@ -111,6 +172,7 @@ impl Stitch {
     }
     pub fn back(&mut self) -> bool {
         let Some(seam) = self.seams.pop() else { return false };
+        self.cancel_adjustment();
         self.pixels.truncate(seam.offset);
         self.pixels.extend_from_slice(&seam.tail);
         self.rows = seam.rows;
@@ -122,6 +184,7 @@ impl Stitch {
         true
     }
     pub fn stop(&mut self, message: &'static str) {
+        self.cancel_adjustment();
         self.stopped = true;
         self.unmatched = true;
         self.status = message;
@@ -131,6 +194,8 @@ impl Stitch {
             return false;
         }
         self.unmatched = true;
+        self.pending = None;
+        self.candidate = 0;
         if img.w as usize != self.w || img.h as usize != self.h {
             self.status = "选区变化，请重新框选";
             return false;
@@ -179,6 +244,9 @@ impl Stitch {
             }
         }
         let dy = (1..=limit).max_by_key(|&n| votes[n]).unwrap();
+        if votes[dy] > 0 {
+            self.candidate = dy;
+        }
         if votes[dy] < 5 {
             return false;
         }
@@ -210,6 +278,9 @@ impl Stitch {
             }
         }
         let Some(cut) = seam else { return false };
+        self.append(img, next, dy, cut)
+    }
+    fn append(&mut self, img: &Canvas, next: Vec<[u64; 4]>, dy: usize, cut: usize) -> bool {
         let new_h = self.height() + dy;
         if new_h > 32000 || new_h * self.w > 24_000_000 {
             self.stop("已到长度上限 · F8 完成");
@@ -268,6 +339,29 @@ mod tests {
             }
         }
         c
+    }
+    #[test]
+    fn manual_join_preview_cancel_and_undo() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let first = view(0, 210, 16, 0, false);
+        let mut s = Stitch::start(&first);
+        let second = view(67, 210, 16, 0, false);
+        assert!(!s.push(&second));
+        s.remember_mismatch(second);
+        s.adjust(-999);
+        s.adjust(66);
+        let preview = s.join_preview(rect(0, 0, 352, 176)).unwrap();
+        assert_eq!(preview.pixels(), view(67 + 71 - 88, 176, 16, 0, false).pixels());
+        assert_eq!(s.pixels, first.pixels());
+        s.cancel_adjustment();
+        assert!(!s.can_adjust());
+        s.remember_mismatch(view(67, 210, 16, 0, false));
+        s.adjust(-999);
+        s.adjust(66);
+        assert!(s.apply_adjustment());
+        assert_eq!(s.pixels, view(0, 277, 16, 0, false).pixels());
+        assert!(s.back());
+        assert_eq!(s.pixels, first.pixels());
     }
     #[test]
     fn rejects_ambiguous_and_reverse() {

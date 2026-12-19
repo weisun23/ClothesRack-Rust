@@ -171,6 +171,15 @@ pub struct State {
     pub toolbar: Vec<usize>,
     /// 区分 2.2 的默认排列与用户在新版手动隐藏吸管后的同一排列。
     pub toolbar_customized: bool,
+    /// 保留每种标注的粗细，共用颜色与文字粗体偏好。
+    pub pen_widths: [i32; 14],
+    pub pen_color: usize,
+    pub text_bold: bool,
+    pub rod_gap: i32,
+    pub rack_opacity: i32,
+    pub filter_sensitive: bool,
+    /// 只有用户打开时才创建每日历史快照，旧安装保持关闭。
+    pub daily_backup: bool,
     pub crosshair: bool,
     pub lens: bool,
     pub shot_preview: bool,
@@ -225,6 +234,8 @@ pub struct State {
     pub capture_mod: u32,
     /// 除挂架和截图外的全局组合，沿用原搜索和贴图键。键值为 0 表示未绑定。
     pub extra_keys: [(u32, u32); 14],
+    /// 单独存储新入口，不改变历史配置的固定长度数组。
+    pub quick_text_key: (u32, u32),
 }
 /// 优先排列绘图和输出工具。保留原编号，旧版自定义顺序不受升级影响。
 pub fn default_toolbar() -> Vec<usize> {
@@ -243,6 +254,13 @@ impl Default for State {
             appearance: 0,
             toolbar: default_toolbar(),
             toolbar_customized: false,
+            pen_widths: [3; 14],
+            pen_color: 0,
+            text_bold: true,
+            rod_gap: 29,
+            rack_opacity: 100,
+            filter_sensitive: true,
+            daily_backup: false,
             crosshair: true,
             lens: true,
             shot_preview: true,
@@ -294,6 +312,7 @@ impl Default for State {
             capture_key: 83,
             shortcut_mod: 3,
             capture_mod: 3,
+            quick_text_key: (0, 0),
             extra_keys: [
                 (32, 3),
                 (86, 3),
@@ -313,7 +332,7 @@ impl Default for State {
         }
     }
 }
-pub const SHORTCUTS: [(&str, usize); 16] = [
+pub const SHORTCUTS: [(&str, usize); 17] = [
     ("展开挂架", 14),
     ("区域截图", 1),
     ("搜索全部", 13),
@@ -330,12 +349,14 @@ pub const SHORTCUTS: [(&str, usize); 16] = [
     ("显示贴图", 7),
     ("隐藏贴图", 8),
     ("解除穿透", 10),
+    ("常用文字", 16),
 ];
 impl State {
     pub fn hotkey(&self, index: usize) -> (u32, u32) {
         match index {
             0 => (self.shortcut_key, self.shortcut_mod),
             1 => (self.capture_key, self.capture_mod),
+            16 => self.quick_text_key,
             _ => self.extra_keys[index - 2],
         }
     }
@@ -343,6 +364,7 @@ impl State {
         match index {
             0 => (self.shortcut_key, self.shortcut_mod) = binding,
             1 => (self.capture_key, self.capture_mod) = binding,
+            16 => self.quick_text_key = binding,
             _ => self.extra_keys[index - 2] = binding,
         }
     }
@@ -370,8 +392,12 @@ impl State {
         if s.trim().is_empty() || s.len() > 4_000_000 {
             return None;
         }
-        if let Some(t) = self.texts.iter().find(|t| t.content == s) {
-            return Some(t.id.clone());
+        if let Some(i) = self.texts.iter().position(|t| t.content == s) {
+            if i > 0 {
+                let note = self.texts.remove(i);
+                self.texts.insert(0, note);
+            }
+            return Some(self.texts[0].id.clone());
         }
         let mut n = now();
         while self.texts.iter().any(|t| t.id == n.to_string()) {
@@ -528,6 +554,12 @@ impl State {
         {
             return Err(io::Error::other("版本、场景或材质编号无效"));
         }
+        for w in &mut self.pen_widths {
+            *w = (*w).clamp(1, 48)
+        }
+        self.pen_color = self.pen_color.min(5);
+        self.rod_gap = self.rod_gap.clamp(26, 64);
+        self.rack_opacity = self.rack_opacity.clamp(35, 100);
         self.appearance = self.appearance.min(2);
         self.scroll_speed = self.scroll_speed.min(2);
         let mut seen = HashSet::new();
@@ -886,9 +918,9 @@ impl State {
 }
 
 /// 杆线与夹子共用物理坐标。刚性杆仅微移，柔性线固定两端。
-pub fn height(theme: usize, row: usize, x: f32, anchor: f32, pull: f32) -> f32 {
+pub fn height(theme: usize, row: usize, x: f32, anchor: f32, pull: f32, gap: i32) -> f32 {
     let x = x.clamp(0., 1.);
-    let y = row as f32 * 29.;
+    let y = row as f32 * gap as f32;
     let base = match theme {
         5 | 6 => y + 35.,
         7 => y + 51. - 142. * x * (1. - x),
@@ -1133,7 +1165,7 @@ mod tests {
             assert!(p > 0.);
             assert_eq!(stretch(i, -20.), 0.);
             if i != 5 && i != 6 {
-                assert_eq!(height(i, 0, 0., 0.3, p), height(i, 0, 0., 0.3, 0.));
+                assert_eq!(height(i, 0, 0., 0.3, p, 29), height(i, 0, 0., 0.3, 0., 29));
             } else {
                 assert!(p <= 12.)
             }

@@ -32,6 +32,12 @@ pub enum Act {
     Add,
     Note,
     EditNote(usize),
+    Backup,
+    RestoreRecords,
+    QuickText,
+    Sensitive,
+    JoinEdit,
+    JoinShift(i32),
     ClipboardText,
     Eyedropper,
     Link,
@@ -183,9 +189,12 @@ pub struct Ui {
     // 下拉清空时立即隐藏排队回收的截图，原记录保留到操作系统确认成功。
     pub clearing: HashSet<String>,
     pub startup: bool,
+    pub startup_disabled: bool,
+    pub pinning: bool,
     pub conflict: bool,
     pub conflicts: u32,
     pub update_status: String,
+    pub update_percent: Option<u32>,
     pub page_size: usize,
     // 拖动期间位置不变的挂件只栅格化一次，切换状态或关闭后丢弃。
     sprites: HashMap<(usize, usize, i32, i32, usize, bool), Canvas>,
@@ -262,10 +271,11 @@ fn tint(color: u32, alpha: u32) -> u32 {
     color & 0xffffff | alpha << 24
 }
 /// 样卡与实际挂架沿用同一条中心线，碰撞、夹子和拖动回弹都以它为准。
-fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f32, active: bool) {
+fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: (f32, f32), active: bool, gap: i32) {
+    let (anchor, pull) = motion;
     let miniature = r.w < 420;
     let k = if miniature { 0.35 } else { 1. };
-    let y = |f: f32| r.y + (height(id, row, f, anchor, pull) * k).round() as i32;
+    let y = |f: f32| r.y + (height(id, row, f, anchor, pull, gap) * k).round() as i32;
     let alpha = if active { 255 } else { 177 };
     let rigid = matches!(id, 5 | 6);
     let n = if rigid {
@@ -278,7 +288,7 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f
     let path: Vec<_> = (0..=n)
         .map(|i| {
             let f = i as f32 / n as f32;
-            (r.x as f32 + r.w as f32 * f, r.y as f32 + height(id, row, f, anchor, pull) * k)
+            (r.x as f32 + r.w as f32 * f, r.y as f32 + height(id, row, f, anchor, pull, gap) * k)
         })
         .collect();
     let mut band = Vec::with_capacity(path.len());
@@ -301,6 +311,20 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f
         for (i, shade) in shades.iter().enumerate() {
             layer(c, i as f32 * 1.8 - 7., 2.15, tint(*shade, alpha))
         }
+        // 圆管的高光随圆截面从亮面过渡到背光面，保留细小的环境反光带。
+        if steel {
+            layer(c, -2.65, 0.85, tint(0xfff9feff, alpha));
+            layer(c, 3.4, 0.8, tint(0xff455569, alpha / 2));
+            layer(c, 6.5, 0.9, tint(0xffebf8ff, alpha * 2 / 3));
+            if !miniature {
+                for f in [0.095, 0.32, 0.69, 0.895] {
+                    let x = r.x + (f * r.w as f32) as i32;
+                    for (dx, width) in [(0, 16.), (17, 4.), (25, 2.)] {
+                        c.stroke(&[(x + dx, y(f) + 4), (x + dx + 8, y(f) - 4)], width * 0.32, 0x39f6ffff);
+                    }
+                }
+            }
+        }
         // 木纹沿杆身走向延伸，拉动时跟随两端的高度插值。
         if !steel && !miniature {
             for (i, x) in (0..r.w).step_by(105).enumerate() {
@@ -308,7 +332,13 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f
                     let u = (x + dx).min(r.w);
                     (r.x + u, y(u as f32 / r.w as f32) + dy)
                 };
-                let base = (i % 4) as i32 - 2;
+                let base = ((i * 17 + row * 11) % 5) as i32 - 2;
+                let bend = if i % 2 == 0 { 1 } else { -1 };
+                c.stroke(
+                    &[line(0, base - 2), line(32, base - 2 + bend), line(81, base - 3), line(104, base - 2)],
+                    0.75,
+                    0x6bfbe2ae,
+                );
                 c.stroke(
                     &[line(2, base), line(35, base - 1), line(52, base + 1), line(82, base), line(103, base)],
                     0.85,
@@ -317,7 +347,12 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f
                 c.stroke(&[line(11, base + 3), line(39, base + 2), line(67, base + 3)], 0.8, 0x79ffd196);
                 if i % 3 == 1 {
                     let (u, v) = line(50, base - 1);
-                    c.outline(rect(u - 7, v - 1, 14, 3), true, 0.8, 0x725f341b)
+                    c.outline(rect(u - 7, v - 1, 14, 3), true, 0.8, 0x725f341b);
+                    c.stroke(
+                        &[line(43, base - 2), line(48, base - 3), line(55, base - 3), line(63, base - 1)],
+                        0.7,
+                        0x75f9daa0,
+                    )
                 }
             }
         }
@@ -334,6 +369,7 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f
                 c.rounded(rect(x - 7, mid - 9, 14, 5), 2, tint(shades[3], alpha));
                 c.rounded(rect(x - 3, mid - 3, 6, 6), 3, tint(shades[7], alpha));
                 c.rounded(rect(x - 2, mid - 2, 4, 4), 2, tint(shades[2], alpha));
+                c.stroke(&[(x - 1, mid + 1), (x + 1, mid - 1)], 0.9, tint(shades[7], alpha));
             }
         }
     } else if id == 7 {
@@ -343,6 +379,8 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, anchor: f32, pull: f
             layer(c, (i as f32 - 3.) * 2.15, 2.55, tint(*col, alpha))
         }
         layer(c, -5.5, 0.85, 0x90fff5da);
+        layer(c, -1.8, 2., 0x35fffef7);
+        layer(c, 6.8, 0.9, 0x554947ad);
     } else {
         let (edge, base, light, size) = match id {
             1 => (0xff7f512a, 0xffd49852, 0xffffdf9a, 7.5),
@@ -411,6 +449,7 @@ impl Ui {
         }
     }
     pub fn refresh(&mut self, state: &State) {
+        let focused = self.list.get(self.focus).filter(|_| self.page == Page::Texts).cloned();
         self.row = self.row.min(state.rack().rods.len() - 1);
         self.target = self.target.min(state.rack().rods.len() - 1);
         self.list.clear();
@@ -514,7 +553,9 @@ impl Ui {
             return;
         }
         self.index = self.index.min(self.list.len().saturating_sub(1) / self.page_size.max(1));
-        self.focus = self.index * self.page_size;
+        self.focus =
+            focused.and_then(|it| self.list.iter().position(|v| v == &it)).unwrap_or(self.index * self.page_size);
+        self.index = self.focus / self.page_size.max(1);
         self.selected.clear();
         if !self.pending_selection.is_empty() {
             for (i, item) in self.list.iter().enumerate() {
@@ -528,6 +569,7 @@ impl Ui {
     /// 按项目记录锚点，列表更新和翻页后 Shift 选择也不会选错位置。
     pub fn select_item(&mut self, i: usize, extend: bool) {
         let Some(it) = self.list.get(i) else { return };
+        self.focus = i;
         if let Some(start) =
             self.anchor_item.as_ref().filter(|_| extend).and_then(|a| self.list.iter().position(|v| v == a))
         {
@@ -542,7 +584,7 @@ impl Ui {
     pub fn row_at(&self, s: &State, x: i32, y: i32, w: i32) -> Option<usize> {
         let f = x as f32 / w.max(1) as f32;
         let near = (0..s.rack().rods.len())
-            .map(|i| (i, (height(s.theme, i, f, 0.5, 0.) - y as f32).abs() as i32))
+            .map(|i| (i, (height(s.theme, i, f, 0.5, 0., s.rod_gap) - y as f32).abs() as i32))
             .min_by_key(|p| p.1);
         if let Some((i, 0..=11)) = near {
             return Some(i);
@@ -659,7 +701,7 @@ impl Ui {
             self.reset_sprites()
         }
         // 非零透明度只在展开时保留拖放命中；收起后销毁像素缓冲。
-        let visible = h.min(190 + rack.rods.len() as i32 * 29);
+        let visible = h.min(190 + rack.rods.len() as i32 * s.rod_gap);
         if visible < h {
             let first = (visible as f32 * c.h as f32 / h as f32) as usize * c.w as usize;
             c.data()[first..].fill(0);
@@ -671,7 +713,7 @@ impl Ui {
                 [0xff516576, 0xff9fb5c9, 0xfff6fcff, 0xff6d869a]
             };
             let bottom = 35
-                + (rack.rods.len() as i32 - 1) * 29
+                + (rack.rods.len() as i32 - 1) * s.rod_gap
                 + if active == rack.rods.len() - 1 { self.pull.max(0.) as i32 } else { 0 };
             for x in [w / 6, w - w / 6] {
                 c.rounded(rect(x - 6, -3, 12, bottom + 4), 4, colors[0]);
@@ -693,9 +735,9 @@ impl Ui {
                 rect(0, 0, w, h),
                 id,
                 row,
-                self.anchor,
-                if row == active { self.pull } else { 0. },
+                (self.anchor, if row == active { self.pull } else { 0. }),
                 row == active,
+                s.rod_gap,
             );
         }
         let left = if w >= 760 { 142 } else { 98 };
@@ -728,7 +770,9 @@ impl Ui {
                     continue;
                 }
                 let x = start + i as i32 * pitch + pitch / 2;
-                let y = height(id, ri, x as f32 / w as f32, self.anchor, if compact { 0. } else { self.pull }) as i32;
+                let y =
+                    height(id, ri, x as f32 / w as f32, self.anchor, if compact { 0. } else { self.pull }, s.rod_gap)
+                        as i32;
                 let mult =
                     if self.hovered == Some((ri, i)) && !compact { 1. + self.lift * s.zoom as f32 / 100. } else { 1. };
                 let cw = if compact { width.min(64) } else { (width as f32 * mult) as i32 };
@@ -795,20 +839,21 @@ impl Ui {
                     }
                 }
             }
-            let ry = ri as i32 * 29 + 5;
+            let ry = ri as i32 * s.rod_gap + 5;
             let label = rect(10, ry, left - 42, 24);
             c.rounded(label, 9, if ri == active { 0xf01a5b96 } else { 0xefffffff });
             c.text(&row.name, label.inset(2), 12, if ri == active { WHITE } else { INK }, ri == active, true);
             self.hits.push((label, Act::Row(ri)));
         }
         if rack.rods.len() < MAX_ROPES {
-            let r = rect(left - 27, 5 + (rack.default as i32) * 29, 24, 24);
+            let r = rect(left - 27, 5 + (rack.default as i32) * s.rod_gap, 24, 24);
             c.rounded(r, 10, WHITE);
             c.text("+", r, 19, BLUE, true, true);
             self.hits.push((r, Act::Add))
         }
         if rack.rods[active].items.is_empty() && self.burst.is_empty() {
-            let r = rect(w / 2 - 82, (height(id, active, 0.5, self.anchor, self.pull) + 15.) as i32, 164, 43);
+            let r =
+                rect(w / 2 - 82, (height(id, active, 0.5, self.anchor, self.pull, s.rod_gap) + 15.) as i32, 164, 43);
             c.card(r);
             c.text("＋  添加挂件", r, 15, BLUE, true, true);
             self.hits.push((r, Act::File));
@@ -828,6 +873,7 @@ impl Ui {
                 x as f32 / w as f32,
                 self.anchor,
                 if rack.default == active { self.pull } else { 0. },
+                s.rod_gap,
             ) as i32;
             let key = format!("asset{n}-{id}");
             if !self.cache.contains_key(&key) {
@@ -873,7 +919,7 @@ impl Ui {
             self.hits.push((r, act));
         }
         if self.limit > 0 {
-            let y = height(id, active, 0.5, self.anchor, self.pull) as i32 + 34;
+            let y = height(id, active, 0.5, self.anchor, self.pull, s.rod_gap) as i32 + 34;
             for (edge, dir, visible) in [(left, -1, self.offset > 0), (w - right, 1, self.offset < self.limit)] {
                 if visible {
                     for i in 0..15 {
@@ -888,12 +934,12 @@ impl Ui {
                     c.stroke(&[(x - dir * 2, y - 4), (x + dir * 2, y), (x - dir * 2, y + 4)], 1.8, WHITE)
                 }
             }
-            let latest = rect(12, rack.rods.len() as i32 * 29 + if s.focused() { 70 } else { 40 }, 108, 26);
+            let latest = rect(12, rack.rods.len() as i32 * s.rod_gap + if s.focused() { 70 } else { 40 }, 108, 26);
             c.rounded(latest, 8, 0xf01a5b96);
             c.text("最新截图  →", latest, 12, WHITE, true, true);
             self.hits.push((latest, Act::Newest));
         }
-        let home = rect(10, rack.rods.len() as i32 * 29 + 10, 124, 25);
+        let home = rect(10, rack.rods.len() as i32 * s.rod_gap + 10, 124, 25);
         c.rounded(home, 8, 0xf0ffffff);
         c.text(&format!("☰  {}", rack.name), home.inset(2), 12, INK, true, true);
         self.hits.push((home, Act::Go(Page::Home)));
@@ -904,7 +950,7 @@ impl Ui {
             self.hits.push((tip, Act::Focus));
         }
         if let Some((row, x)) = self.drop {
-            let y = height(id, row, x as f32 / w as f32, self.anchor, 0.) as i32;
+            let y = height(id, row, x as f32 / w as f32, self.anchor, 0., s.rod_gap) as i32;
             c.rounded(rect(x - 2, y - 9, 5, 95), 3, BLUE)
         }
         if let Some((r, i, x, y)) = self.motion {
@@ -1124,9 +1170,10 @@ impl Ui {
                     let a = Act::Theme(i);
                     c.rounded(r, 12, if i == s.theme { BLUE } else { HAIR });
                     c.rounded(r.inset(2), 10, if i == s.theme || hot == a { PALE } else { WHITE });
-                    material(c, rect(r.x + 15, r.y + 15, 259, 20), i, 0, 0.5, 0., true);
+                    material(c, rect(r.x + 15, r.y + 15, 259, 20), i, 0, (0.5, 0.), true, s.rod_gap);
                     for (k, x) in [88, 144, 200].into_iter().enumerate() {
-                        let y = r.y + 15 + (height(i, 0, (x - 15) as f32 / 259., 0., 0.) * 0.35).round() as i32;
+                        let y =
+                            r.y + 15 + (height(i, 0, (x - 15) as f32 / 259., 0., 0., s.rod_gap) * 0.35).round() as i32;
                         let card = rect(r.x + x - 14, y + 4, 28, 17);
                         c.rounded(card.shifted(0, 1), 3, 0x31446487);
                         c.rounded(card, 3, WHITE);
@@ -1172,7 +1219,7 @@ impl Ui {
                     ("单击图片复制", s.click_copy),
                     ("单击文件打开", s.click_open),
                     ("导入图片时保存副本", s.copy_imports),
-                    ("开机启动", self.startup),
+                    ("开机启动", self.startup && !self.startup_disabled),
                     ("框选十字线", s.crosshair),
                     ("框选放大镜", s.lens),
                     ("截图后快捷预览", s.shot_preview),
@@ -1191,7 +1238,7 @@ impl Ui {
                 };
                 let note = match tab {
                     0 => "剪贴板收集仅保存在本机。专注期间暂停收集。",
-                    1 => "滚轮浏览挂件，移动到边缘可继续滚动。按住空格临时预览。",
+                    1 => "滚轮浏览挂件 · 按住空格临时预览",
                     2 => "拖动工具条左端可移动。按 X 切换辅助线，按 Z 切换放大镜。",
                     3 => "悬停预览时滚轮切换图片，固定后滚轮缩放，按住 Ctrl 调整透明度。",
                     4 => "点击按键直接录入，退格清除。系统占用时保留原组合。",
@@ -1213,11 +1260,18 @@ impl Ui {
                 }
                 let mut action = |a, r, label: &str| button(c, &mut self.hits, a, r, label, false, hot);
                 match tab {
-                    0 => action(
-                        Act::Appearance,
-                        rect(219, 310, 260, 42),
-                        &format!("界面外观    {}", ["浅色", "深色", "跟随系统"][s.appearance]),
-                    ),
+                    0 => {
+                        action(
+                            Act::Appearance,
+                            rect(219, 310, 260, 42),
+                            &format!("界面外观    {}", ["浅色", "深色", "跟随系统"][s.appearance]),
+                        );
+                        action(
+                            Act::Sensitive,
+                            rect(503, 310, 270, 42),
+                            if s.filter_sensitive { "敏感文字过滤    开" } else { "敏感文字过滤    关" },
+                        );
+                    }
                     1 => {}
                     2 => {
                         action(Act::Customize, rect(219, 270, 257, 42), "自定义截图工具栏");
@@ -1248,11 +1302,11 @@ impl Ui {
                         action(Act::ResetKeys, rect(657, 162, 125, 33), "恢复默认");
                         for (i, (name, _)) in SHORTCUTS.iter().enumerate() {
                             let x = 215 + (i % 2) as i32 * 287;
-                            let y = 203 + (i / 2) as i32 * 32;
+                            let y = 200 + (i / 2) as i32 * 29;
                             let (key, mods) = s.hotkey(i);
                             let bad = self.conflicts & (1 << i) != 0;
                             c.text(name, rect(x, y, 102, 28), 13, if bad { RED } else { INK }, false, false);
-                            let r = rect(x + 101, y, 172, 28);
+                            let r = rect(x + 101, y, 172, 26);
                             let a = Act::Binding(i);
                             c.rounded(r, 7, if hot == a { PALE } else { WHITE });
                             let label = key_label(key, mods);
@@ -1307,7 +1361,13 @@ impl Ui {
                     } else {
                         self.update_status.clone()
                     };
-                    c.text(&status, rect(210, 393, 570, 40), 14, MUTED, false, false);
+                    c.text(&status, rect(210, 381, 570, 40), 14, MUTED, false, false);
+                    if let Some(n) = self.update_percent {
+                        c.rounded(rect(218, 422, 555, 6), 3, HAIR);
+                        if n > 0 {
+                            c.rounded(rect(218, 422, (555 * n.min(100) / 100) as i32, 6), 3, BLUE)
+                        }
+                    }
                 }
                 if tab == 1 || tab == 3 {
                     for (i, name) in ["触发距离", "预览占屏", "悬停放大", "最小宽度", "最大宽度"].iter().enumerate()
@@ -1329,8 +1389,56 @@ impl Ui {
                         );
                     }
                 }
+                if tab == 1 {
+                    button(
+                        c,
+                        &mut self.hits,
+                        Act::Number(5),
+                        rect(555, 488, 113, 35),
+                        &format!("杆距 {} px", s.rod_gap),
+                        false,
+                        hot,
+                    );
+                    button(
+                        c,
+                        &mut self.hits,
+                        Act::Number(6),
+                        rect(674, 488, 119, 35),
+                        &format!("不透明度 {}%", s.rack_opacity),
+                        false,
+                        hot,
+                    );
+                } else if tab == 5 {
+                    button(
+                        c,
+                        &mut self.hits,
+                        Act::Backup,
+                        rect(218, 389, 271, 41),
+                        if s.daily_backup { "每日备份    已开启" } else { "每日备份    已关闭" },
+                        false,
+                        hot,
+                    );
+                    button(
+                        c,
+                        &mut self.hits,
+                        Act::RestoreRecords,
+                        rect(502, 389, 271, 41),
+                        "恢复记录与备份",
+                        false,
+                        hot,
+                    );
+                } else if tab == 0 && self.startup_disabled {
+                    c.text(
+                        "Windows 已禁用登录启动，点开机启动查看系统设置。",
+                        rect(210, 433, 570, 31),
+                        13,
+                        RED,
+                        false,
+                        false,
+                    );
+                }
                 c.fill(rect(204, 479, 590, 1), HAIR);
-                c.text(note, rect(205, 490, 591, 40), 13, MUTED, false, false);
+                c.text(note, rect(205, 490, if tab == 1 { 345 } else { 591 }, 40), 13, MUTED, false, false);
             }
             Page::Scenes => {
                 for (i, scene) in s.scenes.iter().enumerate() {
@@ -1391,6 +1499,9 @@ impl Ui {
                     self.group != 0,
                 );
                 btn(c, Act::Favorites, rect(454, 29, 90, 34), "★ 收藏", self.only_favorites);
+                if text {
+                    btn(c, Act::QuickText, rect(550, 29, 98, 34), "常用文字", false);
+                }
                 if !text {
                     let ocr = if let Some((done, total)) = self.ocr_progress {
                         format!("{done}/{total}")
@@ -1463,7 +1574,7 @@ impl Ui {
                         rect(205, 147 + j * 52, 585, 47)
                     };
                     let selected = self.selected.contains(&i);
-                    let focused = p == Page::Search && i == self.focus;
+                    let focused = matches!(p, Page::Search | Page::Texts) && i == self.focus;
                     c.rounded(
                         r,
                         10,
@@ -1596,7 +1707,10 @@ impl Ui {
                     c.rounded(rect(205, 509, 310, 10), 5, HAIR);
                     c.rounded(rect(205, 509, (310 * done / total).max(1) as i32, 10), 5, BLUE);
                     c.text(
-                        &format!("正在回收  {done} / {total}    关闭可停止"),
+                        &format!(
+                            "{}  {done} / {total}    关闭可停止",
+                            if self.pinning { "正在钉图" } else { "正在回收" }
+                        ),
                         rect(528, 497, 270, 34),
                         14,
                         INK,
@@ -1737,14 +1851,14 @@ pub fn text_pin(s: &str) -> io::Result<Canvas> {
     Ok(c)
 }
 /// 外部拖入只看杆线的实际坐标。避开相邻杆之间的空隙，不让前排大图抢走下一杆的落点。
-pub fn drop_row(width: i32, dpi: f32, theme: usize, count: usize, x: i32, y: i32) -> Option<usize> {
+pub fn drop_row(width: i32, dpi: f32, theme: usize, count: usize, x: i32, y: i32, gap: i32) -> Option<usize> {
     if x < 0 || x >= width || y < 0 || dpi <= 0. {
         return None;
     }
     let t = x as f32 / width as f32;
     let dip = y as f32 / dpi;
     (0..count)
-        .map(|r| (r, (height(theme, r, t, 0.5, 0.) - dip).abs()))
+        .map(|r| (r, (height(theme, r, t, 0.5, 0., gap) - dip).abs()))
         .filter(|(_, distance)| *distance <= 12.)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|v| v.0)
@@ -1849,13 +1963,13 @@ mod tests {
         for (x, dpi) in [(640, 1.), (960, 1.5), (1280, 2.)] {
             let w = x * 2;
             for theme in 0..8 {
-                let y = height(theme, 1, 0.5, 0.5, 0.);
+                let y = height(theme, 1, 0.5, 0.5, 0., 29);
                 for offset in [-10., 0., 10.] {
-                    assert_eq!(drop_row(w, dpi, theme, 3, x, ((y + offset) * dpi).round() as i32), Some(1))
+                    assert_eq!(drop_row(w, dpi, theme, 3, x, ((y + offset) * dpi).round() as i32, 29), Some(1))
                 }
-                assert_eq!(drop_row(w, dpi, theme, 3, x, ((y + 14.) * dpi).round() as i32), None);
-                assert_eq!(drop_row(w, dpi, theme, 3, -1, 0), None);
-                assert_eq!(drop_row(w, dpi, theme, 3, w, 0), None)
+                assert_eq!(drop_row(w, dpi, theme, 3, x, ((y + 14.) * dpi).round() as i32, 29), None);
+                assert_eq!(drop_row(w, dpi, theme, 3, -1, 0, 29), None);
+                assert_eq!(drop_row(w, dpi, theme, 3, w, 0, 29), None)
             }
         }
     }

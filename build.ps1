@@ -19,9 +19,11 @@ if ($LASTEXITCODE -ne 0) { throw '依赖元数据读取失败' }
 foreach ($package in $metadata.packages) {
     if (-not $package.source) { continue }
     $folder = Split-Path -Parent $package.manifest_path
-    $licenses += "$($package.name) $($package.version)"
+    $licenses += "$($package.name) $($package.version)   $($package.license)"
+    if ($package.license -notmatch '\bMIT\b') { throw "需要复核第三方许可 $($package.name) $($package.license)" }
     $files = Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match '^license-(mit|unicode)$' }
-    if (-not $files) { throw "没有找到 $($package.name) 的许可文件" }
+    if ($files.Name -notcontains 'LICENSE-MIT') { throw "缺少 $($package.name) 的 MIT 许可文件" }
+    if ($package.license -match 'Unicode-3.0' -and $files.Name -notcontains 'LICENSE-UNICODE') { throw "缺少 $($package.name) 的 Unicode 许可文件" }
     foreach ($f in $files) { $licenses += [IO.File]::ReadAllText($f.FullName) }
 }
 [IO.File]::WriteAllText("$PSScriptRoot/releases/LICENSE.txt", ($licenses -join ([Environment]::NewLine * 2)))

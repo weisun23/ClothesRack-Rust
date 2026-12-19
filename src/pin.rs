@@ -147,7 +147,15 @@ impl Pin {
         }
         self.draw(false)
     }
-    /// 恢复到当前显示器可用区域，清除上次平移，保留读图模式。
+    /// 按屏幕网格缩放，工具栏空间不够时收起，保留原图和纵横比。
+    pub fn tile(&mut self, w: i32, h: i32, dpi: f32) -> io::Result<()> {
+        self.mini = false;
+        self.tools_hidden = w < (335. * dpi) as i32 + 8 || h < (100. * dpi) as i32;
+        self.pan = (0, 0);
+        let bar = if self.tools_hidden { 0 } else { (43. * dpi) as i32 };
+        self.scale = ((w - 28) as f32 / self.img.w as f32).min((h - 28 - bar) as f32 / self.img.h as f32).min(1.);
+        self.draw(false)
+    }
     pub fn fit(&mut self) -> io::Result<()> {
         let a = pos(self.hwnd);
         let (work, k) = screen(a.x + a.w / 2, a.y + a.h / 2, true);
@@ -173,7 +181,7 @@ impl Pin {
         let max = if self.reader { self.percent as f32 / 100. } else { 1. };
         let vw = iw.min(((work.w as f32 * max) as i32 - 20).max(1));
         let vh = ih.min(((work.h as f32 * max) as i32 - 20 - bar).max(1));
-        let w = (vw + 20).max(if self.mini { 64 } else { (335. * dpi) as i32 });
+        let w = (vw + 20).max(if self.mini || self.tools_hidden { 64 } else { (335. * dpi) as i32 });
         let h = vh + 20 + bar;
         let mut c = Canvas::new(w, h)?;
         c.clear(0);
