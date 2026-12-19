@@ -2,6 +2,9 @@
 name = "clothesrack"
 version = "2.6.0"
 edition = "2021"
+description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
+repository = "https://github.com/weisun23/ClothesRack-Rust"
+readme = "README.md"
 license = "MIT"
 publish = false
 

@@ -7,7 +7,16 @@ if (Test-Path -LiteralPath "$local/cargo/bin/rustc.exe") {
     $env:RUSTUP_HOME = Join-Path $local 'rustup'
     $env:Path = "$local/cargo/bin;$env:Path"
 }
-$env:RUSTFLAGS = '-C target-feature=+crt-static'
+# Rust 的异常位置可能包含 Cargo 缓存和本机用户名。使用分隔符传参，兼容带空格的目录。
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+$flags = @('-C', 'target-feature=+crt-static')
+foreach ($entry in @(@($PSScriptRoot, '/source'), @($cargoHome, '/cargo'), @($rustupHome, '/rustup'))) {
+    $prefix = [IO.Path]::GetFullPath($entry[0])
+    $flags += "--remap-path-prefix=$prefix=$($entry[1])"
+    $flags += "--remap-path-prefix=$($prefix.Replace('\','/'))=$($entry[1])"
+}
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
 cargo test --locked --bin ClothesRack
 if ($LASTEXITCODE -ne 0) { throw 'Rust 测试未通过' }
 cargo build --locked --release --bins
