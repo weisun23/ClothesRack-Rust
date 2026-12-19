@@ -18,6 +18,7 @@ pub struct Release {
     pub digest: String,
     pub size: u64,
     pub public: bool,
+    asset_id: u64,
 }
 pub enum ResultItem {
     Current,
@@ -26,7 +27,7 @@ pub enum ResultItem {
 }
 pub struct Job {
     pub manual: bool,
-    // 匿名通道按已读字节计数，私有通道只读 GitHub CLI 写入中的安装包大小。
+    // 两个通道均从已保留的断点继续计数。
     pub progress: Option<(PathBuf, u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     pub task: thread::JoinHandle<io::Result<ResultItem>>,
 }
@@ -80,7 +81,13 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
             continue;
         }
         newest = v;
-        found = Some(Release { tag: tag.into(), digest: digest.to_lowercase(), size, public: false })
+        found = Some(Release {
+            tag: tag.into(),
+            digest: digest.to_lowercase(),
+            size,
+            public: false,
+            asset_id: asset["id"].as_u64().unwrap_or_default(),
+        })
     }
     if missing.is_some_and(|v| v > newest) {
         return Err(invalid("新版本的安装包或 SHA-256 尚未就绪，请稍后重试。"));
@@ -88,12 +95,7 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
     Ok(found)
 }
 /// 使用系统证书和代理，不携带本机凭证。下载上限由发布元数据和安装包大小共同限制。
-fn public_get(
-    host: &str,
-    path: &str,
-    limit: usize,
-    progress: Option<&std::sync::atomic::AtomicU64>,
-) -> io::Result<Vec<u8>> {
+fn public_get(host: &str, path: &str, limit: usize, range: Option<(u64, u64)>) -> io::Result<Vec<u8>> {
     use windows_sys::Win32::Networking::WinHttp::*;
     unsafe {
         let agent = wide(concat!("ClothesRack/", env!("CARGO_PKG_VERSION")));
@@ -121,9 +123,11 @@ fn public_get(
                 WINHTTP_FLAG_SECURE,
             );
             let policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+            let header = range.map(|(a, b)| wide(&format!("Range: bytes={a}-{b}\r\n")));
+            let (headers, len) = header.as_ref().map_or((null(), 0), |s| (s.as_ptr(), u32::MAX));
             if request.is_null()
                 || WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, (&policy as *const u32).cast(), 4) == 0
-                || WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0) == 0
+                || WinHttpSendRequest(request, headers, len, null(), 0, 0, 0) == 0
                 || WinHttpReceiveResponse(request, null_mut()) == 0
             {
                 return Err(io::Error::last_os_error());
@@ -141,7 +145,27 @@ fn public_get(
             {
                 return Err(io::Error::last_os_error());
             }
-            if code != 200 {
+            if code == 206 && range.is_some() {
+                let mut buf = [0u16; 128];
+                let mut n = 256;
+                if WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_CONTENT_RANGE,
+                    null(),
+                    buf.as_mut_ptr().cast(),
+                    &mut n,
+                    null_mut(),
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let (a, b) = range.unwrap_or_default();
+                if String::from_utf16_lossy(&buf[..n as usize / 2]).trim_end_matches('\0')
+                    != format!("bytes {a}-{b}/{limit}")
+                {
+                    return Err(invalid("更新数据范围不匹配"));
+                }
+            } else if code != 200 {
                 return Err(invalid(&format!("GitHub 响应 {code}")));
             }
             let mut data = Vec::new();
@@ -158,9 +182,9 @@ fn public_get(
                     return Err(invalid("更新数据超出预期大小"));
                 }
                 data.extend_from_slice(&buf[..len as usize]);
-                if let Some(p) = progress {
-                    p.store(data.len() as u64, std::sync::atomic::Ordering::Relaxed)
-                }
+            }
+            if let Some((a, b)) = range {
+                check_size(code, data.len(), a, b, limit as u64)?;
             }
             Ok(data)
         })();
@@ -291,6 +315,19 @@ pub fn cleanup(root: &Path) -> io::Result<usize> {
         let entry = entry?;
         let name = entry.file_name();
         let Some((tag, stamp)) = name.to_str().and_then(|n| n.rsplit_once('-')) else { continue };
+        if stamp.strip_suffix(".part").filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).is_some() {
+            let meta = fs::symlink_metadata(entry.path())?;
+            if version(tag).is_some()
+                && tag.starts_with('v')
+                && meta.is_file()
+                && meta.file_attributes() & 0x400 == 0
+                && meta.modified()?.elapsed().is_ok_and(|t| t.as_secs() >= 7 * 86400)
+            {
+                fs::remove_file(entry.path())?;
+                removed += 1;
+            }
+            continue;
+        }
         let Some(time) = stamp.parse::<u64>().ok() else { continue };
         if !tag.starts_with('v')
             || version(tag).is_none()
@@ -314,37 +351,137 @@ pub fn cleanup(root: &Path) -> io::Result<usize> {
     }
     Ok(removed)
 }
+/// 服务器可忽略 Range 并返回整包，此时只能从头替换，不能追加到断点之后。
+fn check_size(status: u32, len: usize, start: u64, end: u64, total: u64) -> io::Result<()> {
+    if (status == 200 && len as u64 == total) || (status == 206 && len as u64 == end - start + 1) {
+        return Ok(());
+    }
+    Err(invalid("下载分段长度或状态异常"))
+}
+fn parse_chunk(raw: &[u8], start: u64, end: u64, total: u64) -> io::Result<&[u8]> {
+    // gh 的状态行可能是 LF，HTTP 头是 CRLF，正文必须始终按原始二进制处理。
+    let mut lines = raw.split_inclusive(|&b| b == b'\n');
+    let line = lines.next().unwrap_or_default();
+    let code = std::str::from_utf8(line)
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut valid = false;
+    let mut offset = line.len();
+    for line in lines {
+        offset += line.len();
+        if line == b"\n" || line == b"\r\n" {
+            if code == 206 && !valid {
+                return Err(invalid("安装包分段位置异常"));
+            }
+            let data = &raw[offset..];
+            check_size(code, data.len(), start, end, total)?;
+            return Ok(data);
+        }
+        if let Some((k, v)) = std::str::from_utf8(line).ok().and_then(|s| s.split_once(':')) {
+            if k.eq_ignore_ascii_case("content-range") {
+                valid = v.trim() == format!("bytes {start}-{end}/{total}")
+            }
+        }
+    }
+    Err(invalid("未收到完整的下载响应"))
+}
+fn chunk(release: &Release, start: u64, end: u64) -> io::Result<Vec<u8>> {
+    if release.public {
+        let route = format!("/{REPO}/releases/download/{}/{NAME}", release.tag);
+        return public_get("github.com", &route, release.size as usize, Some((start, end)));
+    }
+    if release.asset_id == 0 {
+        return Err(invalid("无法识别发布附件"));
+    }
+    let route = format!("repos/{REPO}/releases/assets/{}", release.asset_id);
+    let header = format!("Range: bytes={start}-{end}");
+    let raw = gh(&["api", "-i", &route, "-H", "Accept: application/octet-stream", "-H", &header])?;
+    Ok(parse_chunk(&raw, start, end, release.size)?.to_vec())
+}
+fn partial(root: &Path, release: &Release) -> PathBuf {
+    root.join("Updates").join(format!("{}-{}.part", release.tag, release.digest))
+}
+/// 联网验收用真实发布的首段模拟中断，验证重试时读取的起点。
+pub fn verify_first_chunk(root: &Path, release: &Release) -> io::Result<u64> {
+    let data = chunk(release, 0, 65535.min(release.size - 1))?;
+    fs::create_dir(root.join("Updates"))?;
+    let part = partial(root, release);
+    fs::write(&part, &data)?;
+    Ok(data.len() as u64)
+}
 pub fn download(root: PathBuf, release: Release) -> Job {
-    let dir = root.join("Updates").join(format!("{}-{}", release.tag, now()));
-    let out = dir.join(NAME);
+    let part = partial(&root, &release);
     let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     Job {
-        progress: Some((out.clone(), release.size, bytes.clone())),
+        progress: Some((part.clone(), release.size, bytes.clone())),
         manual: true,
         task: thread::spawn(move || {
-            fs::create_dir_all(&dir)?;
-            if release.public {
-                // 不接受返回 JSON 中的任意下载地址，始终限定本项目的正式资产。
-                let route = format!("/{REPO}/releases/download/{}/{NAME}", release.tag);
-                let bytes = public_get("github.com", &route, release.size as usize, Some(&bytes))?;
-                if bytes.len() as u64 != release.size || digest(&bytes)? != release.digest {
-                    return Err(invalid("公开安装包摘要不符"));
-                }
-                fs::write(&out, bytes)?;
-            } else {
-                gh(&[
-                    "release",
-                    "download",
-                    &release.tag,
-                    "--repo",
-                    REPO,
-                    "--pattern",
-                    NAME,
-                    "--dir",
-                    &dir.to_string_lossy(),
-                ])?;
+            use std::{
+                io::{Read, Write},
+                os::windows::fs::MetadataExt,
+                sync::atomic::Ordering,
+            };
+            let base = root.join("Updates");
+            fs::create_dir_all(&base)?;
+            if fs::symlink_metadata(&base)?.file_attributes() & 0x400 != 0 {
+                return Err(invalid("更新缓存目录为链接"));
             }
-            validate(&out, &release)?;
+            let mut data = Vec::new();
+            if part.try_exists()? {
+                let m = fs::symlink_metadata(&part)?;
+                if !m.is_file() || m.file_attributes() & 0x400 != 0 {
+                    return Err(invalid("更新片段必须是普通文件"));
+                }
+                if m.len() <= release.size {
+                    fs::File::open(&part)?.take(release.size).read_to_end(&mut data)?;
+                }
+            }
+            let mut start = data.len() as u64;
+            if start > 0 {
+                crate::records::log(&root, &format!("继续下载安装器 版本={} 起始字节={start}", release.tag))
+            }
+            bytes.store(start, Ordering::Relaxed);
+            // 在本次独有的文件中写入已读前缀，然后原子替换。不会写入外部硬链接指向的文件。
+            let dir = base.join(format!("{}-{}", release.tag, now()));
+            fs::create_dir(&dir)?;
+            let out = dir.join(NAME);
+            let result = (|| {
+                use std::os::windows::fs::OpenOptionsExt;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                    .open(&out)?;
+                f.write_all(&data)?;
+                drop(data);
+                fs::rename(&out, &part)?;
+                while start < release.size {
+                    let end = (start + 1024 * 1024).min(release.size) - 1;
+                    let next = chunk(&release, start, end)?;
+                    if next.len() as u64 == release.size && start != 0 {
+                        use std::io::Seek;
+                        f.set_len(0)?;
+                        f.rewind()?;
+                        start = 0;
+                    }
+                    f.write_all(&next)?;
+                    start += next.len() as u64;
+                    bytes.store(start, Ordering::Relaxed);
+                }
+                drop(f);
+                fs::rename(&part, &out)?;
+                validate(&out, &release)
+            })();
+            if let Err(e) = result {
+                if out.is_file() {
+                    fs::remove_file(&out)?;
+                }
+                let _ = fs::remove_dir(&dir);
+                crate::records::log(&root, &format!("安装器下载未完成 版本={} 进度={start} 错误={e}", release.tag));
+                return Err(e);
+            }
             Ok(ResultItem::Downloaded(out, release))
         }),
     }
@@ -356,6 +493,7 @@ pub fn verify_package(path: &Path) -> io::Result<()> {
         size: data.len() as u64,
         digest: digest(&data)?,
         public: false,
+        asset_id: 0,
     };
     drop(data);
     validate(path, &r)?;
@@ -390,6 +528,15 @@ mod tests {
         assert_eq!(cleanup(&root).unwrap(), 1);
         assert!(old.join("保留.txt").exists() && keep.join(NAME).exists() && other.join(NAME).exists());
         assert!(!old.join(NAME).exists());
+    }
+    #[test]
+    fn binary_ranges() {
+        let valid = b"HTTP/2.0 206 Partial Content\nContent-range: bytes 5-7/8\r\n\r\n\xff\x00\xda";
+        assert_eq!(parse_chunk(valid, 5, 7, 8).unwrap(), [255, 0, 218]);
+        assert!(parse_chunk(valid, 0, 2, 8).is_err());
+        assert!(parse_chunk(&valid[..valid.len() - 1], 5, 7, 8).is_err());
+        assert!(parse_chunk(b"HTTP/2.0 200 OK\n\nwhole", 3, 4, 5).is_ok());
+        assert!(parse_chunk(b"HTTP/2.0 200 OK\n\nab", 3, 4, 5).is_err());
     }
     #[test]
     fn order_and_integrity() {

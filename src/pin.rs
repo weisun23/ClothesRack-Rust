@@ -35,6 +35,8 @@ pub struct Pin {
     percent: i32,
     resize: Option<(i32, i32, f32, i32, i32)>,
     pub gif: Option<Gif>,
+    // 仅大图悬停保留尺寸与文件时间，固定、标注或导出前必须重新读取同一份原件。
+    pub pending_size: Option<(u32, u32, std::time::SystemTime)>,
 }
 impl Drop for Pin {
     fn drop(&mut self) {
@@ -77,12 +79,38 @@ impl Pin {
             dark: false,
             percent,
             gif: None,
+            pending_size: None,
         };
         pin.draw(true)?;
         if preview {
             show(hwnd, false)
         }
         Ok(pin)
+    }
+    /// 隐藏组不再用定时器轮询可见性，重新显示时从当前 GIF 帧继续。
+    pub fn visible(&self, visible: bool) {
+        unsafe {
+            if visible {
+                show(self.hwnd, false);
+                if let Some(g) = self.gif.as_ref().filter(|g| !g.paused) {
+                    SetTimer(self.hwnd, 19, g.delay(), None);
+                }
+            } else {
+                KillTimer(self.hwnd, 19);
+                KillTimer(self.hwnd, 20);
+                hide(self.hwnd)
+            }
+        }
+    }
+    fn actual_scale(&self) -> f32 {
+        self.pending_size
+            .map_or(self.scale, |(w, h, _)| self.scale * self.img.w.max(self.img.h) as f32 / w.max(h) as f32)
+    }
+    pub fn promote(&mut self, image: Canvas) {
+        self.scale = self.actual_scale();
+        self.pending_size = None;
+        self.img = image;
+        self.sample = None;
     }
     pub fn retained_pixels(&self) -> usize {
         self.original.as_ref().unwrap_or(&self.img).pixels().len()
@@ -226,7 +254,7 @@ impl Pin {
                 b(Act::Tool(6), rect(width - 126, y, 34, 31), "＋", false);
                 b(Act::Reset, rect(width - 88, y, 39, 31), "复原", false);
                 c.text(
-                    &format!("{}%", (self.scale * 100.).round()),
+                    &format!("{}%", (self.actual_scale() * 100.).round()),
                     rect(width - 194, y, 65, 31),
                     12,
                     MUTED,
@@ -235,7 +263,7 @@ impl Pin {
                 );
             } else if width >= 410 {
                 c.text(
-                    &format!("{}%", (self.scale * 100.).round()),
+                    &format!("{}%", (self.actual_scale() * 100.).round()),
                     rect(258, y, width - 308, 31),
                     13,
                     MUTED,
@@ -335,8 +363,8 @@ impl Pin {
                     _ => {}
                 }
                 if let Some(g) = &self.gif {
-                    if !g.paused {
-                        SetTimer(self.hwnd, 19, if IsWindowVisible(self.hwnd) == 0 { 750 } else { g.delay() }, None);
+                    if !g.paused && IsWindowVisible(self.hwnd) != 0 {
+                        SetTimer(self.hwnd, 19, g.delay(), None);
                     }
                 }
                 return Act::None;
@@ -775,11 +803,7 @@ pub fn restore(
         let x = row.x.clamp(area.x, (area.x + area.w - bounds.w).max(area.x));
         let y = row.y.clamp(area.y, (area.y + area.h - bounds.h).max(area.y));
         move_to(p.hwnd, x, y);
-        if !row.visible || p.group != group || p.scene != state.rack().id {
-            hide(p.hwnd)
-        } else {
-            show(p.hwnd, false)
-        }
+        p.visible(row.visible && p.group == group && p.scene == state.rack().id);
         pins.push(p)
     }
     Ok((group, pins))

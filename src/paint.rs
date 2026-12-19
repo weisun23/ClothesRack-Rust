@@ -811,10 +811,17 @@ impl Canvas {
         }
     }
     pub fn stroke(&mut self, points: &[(i32, i32)], width: f32, col: u32) {
+        self.pen_stroke(points, width, col, 0)
+    }
+    /// 标注支持实线、虚线和点线，界面图标仍使用实线。
+    pub fn pen_stroke(&mut self, points: &[(i32, i32)], width: f32, col: u32, style: usize) {
         unsafe {
             let mut pen = null_mut();
             GdipCreatePen1(self.ui_color(col), width, UnitPixel, &mut pen);
             GdipSetPenLineJoin(pen, LineJoinRound);
+            if style != 0 {
+                GdipSetPenDashStyle(pen, if style == 1 { DashStyleDash } else { DashStyleDot });
+            }
             GdipSetPenStartCap(pen, LineCapRound);
             GdipSetPenEndCap(pen, LineCapRound);
             if let [a, b] = points {

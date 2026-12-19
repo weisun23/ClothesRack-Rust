@@ -36,6 +36,24 @@ pub enum Act {
     RestoreRecords,
     QuickText,
     Sensitive,
+    Range(usize),
+    ResetTab,
+    ClearKey(usize),
+    SettingResult(usize),
+    Usage,
+    Releases,
+    License,
+    Format,
+    RecoverDraft,
+    Exclude,
+    Plain,
+    Sequence,
+    Find,
+    Categories,
+    Ink,
+    Stroke,
+    Recent(usize),
+    Seam,
     JoinEdit,
     JoinShift(i32),
     ClipboardText,
@@ -131,6 +149,105 @@ pub enum Act {
     PinColor,
     History(i32),
 }
+/// 一个表同时驱动分类、搜索、悬停说明与单项重置，保留原有开关编号。
+pub const TABS: [&str; 8] = ["常规", "挂架", "截图", "贴图", "快捷键", "存储", "关于与更新", "剪贴板"];
+pub const FLAGS: [(&str, &str, usize); 26] = [
+    ("图片复制提醒", "成功复制图片时在右下角提示。", 7),
+    ("文字复制提醒", "仅控制成功提醒，复制失败始终提示。", 7),
+    ("收集剪贴板图片", "自动将新复制的图片保存到本机。", 7),
+    ("收集剪贴板文字", "自动将文字加入文字信封，重复记录移到前面。", 7),
+    ("自动挂上新图", "将新截图挂到当前场景的默认杆。", 1),
+    ("监听系统截图目录", "从 Windows 截图目录收集新增图片。", 0),
+    ("悬停居中预览", "鼠标停在图片上时显示大图，离开后自动收起。", 1),
+    ("点击外部收起", "单击挂架之外的空白区域时收起。", 1),
+    ("屏幕上沿触发", "关闭后仍可通过托盘或快捷键展开。", 1),
+    ("双击图片打开", "双击挂件时用默认程序打开原图。", 1),
+    ("显示图片篮子", "在挂架右侧显示图片篮子。", 1),
+    ("显示文字信封", "在挂架右侧显示文字信封。", 1),
+    ("单击图片复制", "单击图片挂件时将图片复制到剪贴板。", 1),
+    ("单击文件打开", "单击文件、文件夹或快捷方式时打开目标。", 1),
+    ("导入时保存副本", "添加外部图片时在本机资料目录保留副本。", 5),
+    ("开机启动", "登录 Windows 时自动在托盘启动，遵循系统启动应用设置。", 0),
+    ("框选十字线", "框选时显示横向和纵向参考线。", 2),
+    ("框选放大镜", "查看鼠标周围像素和色值，按 Alt 可临时显示。", 2),
+    ("截图后快捷预览", "截图成功后显示操作卡，可编辑、另存或固定。", 2),
+    ("静止时隐藏工具栏", "鼠标静止时收起贴图工具栏，移入后重新显示。", 3),
+    ("长按图片进入编辑", "长按图片挂件打开编辑器，另存副本后保留原图。", 1),
+    ("允许外部拖出", "允许从挂架拖到资源管理器等应用。", 1),
+    ("上沿横向滑动", "关闭后停靠上沿即可展开；也可将触发距离调到 0。", 1),
+    ("自动检查更新", "启动后检查新版，下载与安装分别征求确认。", 6),
+    ("紧凑工具栏", "只展示基础标注和常用操作，其余放入更多工具。", 2),
+    ("异常退出恢复", "仅临时保存已框选区域。完成或取消后清除，默认为关。", 2),
+];
+pub const NUMBERS: [(&str, &str); 8] = [
+    ("触发距离", "按当前屏幕宽度的百分比计算，0 表示停靠触发。"),
+    ("预览占屏", "居中大图占工作区的最大比例。"),
+    ("悬停放大", "鼠标移到缩略图上时的放大比例。"),
+    ("最小宽度", "挂件多时缩略图允许缩小到的宽度。"),
+    ("最大宽度", "挂件少时缩略图允许放大的宽度。"),
+    ("杆间距", "调整相邻挂杆的垂直间隔，拖放落点同步变化。"),
+    ("不透明度", "只影响挂架和挂件，不影响设置窗口。"),
+    ("上沿高度", "屏幕顶部触发带的高度，按像素设置。"),
+];
+pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
+    (0, Act::Appearance, "界面外观", "浅色、深色或跟随 Windows。"),
+    (0, Act::Display, "显示器与上沿响应", "选择挂架显示器，可逐屏关闭上沿响应。"),
+    (0, Act::Go(Page::Themes), "外观材质", "顶部预览八种材质，点击保存。"),
+    (2, Act::Customize, "自定义截图工具栏", "调整顺序、隐藏工具或恢复默认布局。"),
+    (2, Act::Speed, "自动滚动速度", "长截图自动滚动的间隔，支持慢、中、快。"),
+    (2, Act::Format, "取色格式", "设置 C 和吸管复制的色值格式，Shift+C 始终复制 RGB。"),
+    (2, Act::RecoverDraft, "找回未完成截图", "异常退出后打开上次保存的框选画面。"),
+    (3, Act::PinMenu, "管理贴图组", "排列、收纳或恢复本组贴图。"),
+    (3, Act::Go(Page::Images), "从图片篮子批量钉图", "先选择多张图片，再点钉图。"),
+    (5, Act::Retention, "自动清理", "按日期清理未挂载的历史记录，保留原文件。"),
+    (5, Act::Backup, "每日备份", "默认关闭。开启后保留最近 7 份配置和记录。"),
+    (5, Act::RestoreRecords, "恢复记录与备份", "仅补回缺失记录，图片原件需先从回收站还原。"),
+    (5, Act::Export, "备份配置", "导出 JSON，包含文字及图片路径。"),
+    (5, Act::Import, "导入备份", "从 JSON 恢复资料和偏好，导入前需要确认。"),
+    (5, Act::Migrate, "迁移 1.x 资料", "从本地旧版导入资料，保留原始文件。"),
+    (5, Act::Root, "数据目录", "打开本机资料所在文件夹。"),
+    (5, Act::Usage, "数据占用与统计", "统计本机存储用量，不计外部文件原件。"),
+    (6, Act::Update, "检查更新", "查询正式版，可查看进度并重试。"),
+    (6, Act::Releases, "发布记录", "打开 GitHub 的本项目发布页。"),
+    (6, Act::License, "开源许可", "查看本版本随附的第三方许可。"),
+    (7, Act::Sensitive, "敏感文字过滤", "自动收集跳过常见验证码、密码和密钥标识，仍可能漏判。"),
+    (7, Act::Exclude, "排除应用", "按进程名排除自动收集，多个名字用逗号分开。"),
+    (7, Act::Plain, "转为纯文本", "保留文字，移除剪贴板富文本格式。"),
+    (7, Act::Find, "快速搜索", "用浮窗搜索文字、图片与挂件。"),
+    (7, Act::ClipboardText, "编辑当前剪贴板", "编辑后可仅保存或保存并复制。"),
+    (7, Act::QuickText, "常用文字", "从收藏中快速复制或粘贴。"),
+];
+pub fn switch_action(i: usize) -> Act {
+    if i == 15 {
+        Act::Autostart
+    } else {
+        Act::Switch(i)
+    }
+}
+pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
+    let q = q.trim().to_lowercase();
+    let mut out = Vec::new();
+    let mut add = |tab: usize, act: Act, label: &'static str, hint: &str| {
+        let phrase = format!("{} {label} {hint}", TABS[tab]).to_lowercase();
+        if q.split_whitespace().all(|word| phrase.contains(word)) {
+            out.push((tab, act, label))
+        }
+    };
+    for (i, &(title, hint, tab)) in FLAGS.iter().enumerate() {
+        add(tab, switch_action(i), title, hint)
+    }
+    for (i, &(title, hint)) in NUMBERS.iter().enumerate() {
+        add(1, Act::Number(i), title, hint)
+    }
+    for &(tab, a, title, hint) in OPTIONS {
+        add(tab, a, title, hint)
+    }
+    for (i, &(title, _)) in SHORTCUTS.iter().enumerate() {
+        add(4, Act::Binding(i), title, "快捷键 组合键")
+    }
+    out
+}
+
 pub type Hits = Vec<(Area, Act)>;
 pub fn hit(hits: &Hits, x: i32, y: i32) -> Act {
     hits.iter().rev().find(|(r, _)| r.hit(x, y)).map(|p| p.1).unwrap_or_default()
@@ -148,6 +265,9 @@ pub struct Ui {
     pub offsets: HashMap<(u64, usize), i32>,
     pub limit: i32,
     pub preferences: usize,
+    pub setting_focus: Act,
+    pub category: String,
+    pub quick_find: bool,
     pub only_favorites: bool,
     pub anchor_item: Option<Item>,
     pub image_info: HashMap<String, (u32, u32, u64, String)>,
@@ -527,7 +647,8 @@ impl Ui {
                     .texts
                     .iter()
                     .filter(|t| {
-                        matches(&t.content)
+                        (matches(&t.content) || matches(&t.title) || matches(&t.category))
+                            && (self.category.is_empty() || t.category == self.category)
                             && (self.group == 0 || self.group == bucket(&crate::native::date(t.created)))
                     })
                     .map(|t| Item::Note(t.id.clone())),
@@ -545,6 +666,12 @@ impl Ui {
         }
         if !state.favorites.is_empty() {
             self.list.sort_by_key(|it| !state.favorites.contains(it))
+        }
+        if self.page != Page::Images {
+            let pinned: HashSet<_> = state.texts.iter().filter(|n| n.pinned).map(|n| n.id.as_str()).collect();
+            if !pinned.is_empty() {
+                self.list.sort_by_key(|it| !matches!(it,Item::Note(id) if pinned.contains(id.as_str())))
+            }
         }
         // 日期索引未完成时不接受选择，避免用户按全选时漏掉未返回的结果。
         if self.loading_dates {
@@ -1008,6 +1135,61 @@ impl Ui {
     pub fn panel(&mut self, c: &mut Canvas, s: &State, undo: bool, progress: Option<(usize, usize)>) {
         self.hits.clear();
         c.clear(0);
+        if self.quick_find {
+            c.card(rect(8, 8, 528, 346));
+            button(
+                c,
+                &mut self.hits,
+                Act::Query,
+                rect(18, 16, 470, 36),
+                if self.searching {
+                    ""
+                } else if self.query.is_empty() {
+                    "搜索文字、图片、文件…"
+                } else {
+                    &self.query
+                },
+                false,
+                self.hot,
+            );
+            button(c, &mut self.hits, Act::Close, rect(495, 16, 32, 36), "×", false, self.hot);
+            for i in self.index * 6..((self.index + 1) * 6).min(self.list.len()) {
+                let it = &self.list[i];
+                let r = rect(19, 60 + (i % 6) as i32 * 41, 507, 38);
+                let selected = i == self.focus || self.hot == Act::Entry(i);
+                c.rounded(r, 7, if selected { PALE } else { 0xfff6f9fc });
+                let kind = match it {
+                    Item::Note(_) => "文字",
+                    Item::Image(_) => "图片",
+                    Item::File(_) => "文件",
+                    Item::Link(_) => "链接",
+                };
+                c.text(kind, rect(28, r.y, 51, 38), 13, BLUE, true, true);
+                let label = if let Item::Note(id) = it {
+                    s.texts
+                        .iter()
+                        .find(|n| &n.id == id && !n.title.is_empty())
+                        .map(|n| n.title.as_str())
+                        .unwrap_or(it.name(s))
+                } else {
+                    it.name(s)
+                };
+                c.text(label.lines().next().unwrap_or(""), rect(90, r.y, 422, 38), 14, INK, false, false);
+                self.hits.push((r, Act::Entry(i)));
+            }
+            if self.list.is_empty() {
+                c.text("没有匹配的记录", rect(20, 141, 500, 60), 16, MUTED, false, true)
+            }
+            c.text(
+                &format!("{} 项     ↑ ↓ 选择     Enter 使用     Esc 关闭", self.list.len()),
+                rect(20, 312, 500, 28),
+                12,
+                MUTED,
+                false,
+                true,
+            );
+            return;
+        }
         c.card(rect(9, 9, 812, 549));
         let p = self.page;
         let hot = self.hot;
@@ -1097,12 +1279,18 @@ impl Ui {
         btn(c, Act::Go(Page::Rack), rect(24, 497, 139, 39), "展开挂架", true);
         btn(c, Act::Close, rect(761, 29, 37, 34), "×", false);
         if p == Page::Settings {
-            let key = key_label(s.capture_key, s.capture_mod);
-            let label = if s.shortcuts { format!("截图键  {key}") } else { "截图键  已关闭".into() };
-            btn(c, Act::CaptureKey, rect(331, 29, 166, 34), &label, false);
-            btn(c, Act::Display, rect(505, 29, 72, 34), "显示器", false);
-            btn(c, Act::More, rect(585, 29, 78, 34), "更多设置", false);
-            btn(c, Act::Update, rect(671, 29, 80, 34), "检查更新", false);
+            let query = if self.searching {
+                ""
+            } else if self.query.is_empty() {
+                "搜索设置    Ctrl+F"
+            } else {
+                self.query.as_str()
+            };
+            btn(c, Act::Query, rect(357, 29, 245, 35), query, false);
+            if !self.query.is_empty() {
+                btn(c, Act::Preferences(self.preferences), rect(609, 29, 36, 35), "×", false);
+            }
+            btn(c, Act::CaptureKey, rect(650, 29, 101, 35), "截图键", false);
         } else if undo && matches!(p, Page::Images | Page::Texts | Page::Search) {
             btn(c, Act::Undo, rect(656, 29, 94, 34), "撤销", false);
         } else if p == Page::Home {
@@ -1203,242 +1391,272 @@ impl Ui {
                 }
             }
             Page::Settings => {
-                let flags = [
-                    ("图片复制提醒", s.image_feedback),
-                    ("文字复制提醒", s.text_feedback),
-                    ("收集剪贴板图片", s.collect_image),
-                    ("收集剪贴板文字", s.collect_text),
-                    ("自动挂上新图", s.auto_hang),
-                    ("监听系统截图目录", s.watch),
-                    ("悬停时居中预览", s.hover),
-                    ("点击外部收起", s.outside),
-                    ("滑过屏幕顶端展开", s.trigger),
-                    ("双击图片打开", s.double_open),
-                    ("显示图片篮子", s.basket),
-                    ("显示文字信封", s.envelope),
-                    ("单击图片复制", s.click_copy),
-                    ("单击文件打开", s.click_open),
-                    ("导入图片时保存副本", s.copy_imports),
-                    ("开机启动", self.startup && !self.startup_disabled),
-                    ("框选十字线", s.crosshair),
-                    ("框选放大镜", s.lens),
-                    ("截图后快捷预览", s.shot_preview),
-                    ("静止时隐藏贴图工具栏", s.pin_auto_hide),
-                ];
-                let tab = self.preferences;
-                for (i, name) in ["常规", "挂架", "截图", "贴图", "快捷键", "存储"].iter().enumerate() {
-                    btn(c, Act::Preferences(i), rect(204 + i as i32 * 100, 100, 90, 34), name, i == tab)
-                }
-                let toggles: &[usize] = match tab {
-                    0 => &[15, 0, 1, 2, 3, 5],
-                    1 => &[4, 6, 8, 7, 10, 11, 12, 9, 13, 14],
-                    2 => &[16, 17, 18],
-                    3 => &[19],
-                    _ => &[],
-                };
-                let note = match tab {
-                    0 => "剪贴板收集仅保存在本机。专注期间暂停收集。",
-                    1 => "滚轮浏览挂件 · 按住空格临时预览",
-                    2 => "拖动工具条左端可移动。按 X 切换辅助线，按 Z 切换放大镜。",
-                    3 => "悬停预览时滚轮切换图片，固定后滚轮缩放，按住 Ctrl 调整透明度。",
-                    4 => "点击按键直接录入，退格清除。系统占用时保留原组合。",
-                    _ => "自动清理默认关闭，仅清过期记录，原始图片、收藏和挂件保留。",
-                };
-                c.rounded(rect(204, 154, 590, if tab == 4 { 307 } else { 220 }), 12, 0xfff6f9fc);
-                for (pos, &i) in toggles.iter().enumerate() {
-                    let (label, on) = flags[i];
-                    let r = rect(213 + (pos % 2) as i32 * 287, 166 + (pos / 2) as i32 * 40, 279, 36);
-                    let a = if i == 15 { Act::Autostart } else { Act::Switch(i) };
-                    if hot == a {
-                        c.rounded(r, 7, PALE)
-                    }
-                    c.text(label, r.shifted(4, 0), 14, INK, false, false);
-                    let x = r.x + 228;
-                    c.rounded(rect(x, r.y + 8, 36, 20), 10, if on { BLUE } else { 0xff8598ac });
-                    c.rounded(rect(x + if on { 18 } else { 2 }, r.y + 10, 16, 16), 8, 0xfffefefe);
-                    self.hits.push((r, a))
-                }
-                let mut action = |a, r, label: &str| button(c, &mut self.hits, a, r, label, false, hot);
-                match tab {
-                    0 => {
-                        action(
-                            Act::Appearance,
-                            rect(219, 310, 260, 42),
-                            &format!("界面外观    {}", ["浅色", "深色", "跟随系统"][s.appearance]),
-                        );
-                        action(
-                            Act::Sensitive,
-                            rect(503, 310, 270, 42),
-                            if s.filter_sensitive { "敏感文字过滤    开" } else { "敏感文字过滤    关" },
-                        );
-                    }
-                    1 => {}
-                    2 => {
-                        action(Act::Customize, rect(219, 270, 257, 42), "自定义截图工具栏");
-                        action(
-                            Act::Speed,
-                            rect(503, 270, 270, 42),
-                            &format!("自动滚动速度    {}", ["慢", "中", "快"][s.scroll_speed]),
-                        );
-                    }
-                    3 => {
-                        action(Act::PinMenu, rect(219, 226, 253, 40), "管理贴图组");
-                        action(Act::Go(Page::Images), rect(486, 226, 282, 40), "从图片篮子批量钉图");
-                        c.text(
-                            "截图后按 F3 钉到桌面。每次钉图会保留之前的贴图。",
-                            rect(218, 285, 552, 46),
-                            14,
-                            MUTED,
-                            false,
-                            false,
-                        );
-                    }
-                    4 => {
-                        action(
-                            Act::EnableKeys,
-                            rect(215, 162, 207, 33),
-                            if s.shortcuts { "全局快捷键   已启用" } else { "全局快捷键   已关闭" },
-                        );
-                        action(Act::ResetKeys, rect(657, 162, 125, 33), "恢复默认");
-                        for (i, (name, _)) in SHORTCUTS.iter().enumerate() {
-                            let x = 215 + (i % 2) as i32 * 287;
-                            let y = 200 + (i / 2) as i32 * 29;
-                            let (key, mods) = s.hotkey(i);
-                            let bad = self.conflicts & (1 << i) != 0;
-                            c.text(name, rect(x, y, 102, 28), 13, if bad { RED } else { INK }, false, false);
-                            let r = rect(x + 101, y, 172, 26);
-                            let a = Act::Binding(i);
-                            c.rounded(r, 7, if hot == a { PALE } else { WHITE });
-                            let label = key_label(key, mods);
-                            let title = if bad { format!("{label} · 占用") } else { label };
-                            c.text(
-                                &title,
-                                r,
-                                12,
-                                if bad {
-                                    RED
-                                } else if key == 0 {
-                                    MUTED
-                                } else {
-                                    BLUE
-                                },
-                                key != 0,
-                                true,
-                            );
-                            self.hits.push((r, a));
-                        }
-                    }
-                    _ => {
-                        action(
-                            Act::Retention,
-                            rect(218, 173, 558, 42),
-                            &if s.retention_days == 0 {
-                                "自动清理    关闭".into()
-                            } else {
-                                format!("自动清理    保留 {} 天", s.retention_days)
-                            },
-                        );
-                        for (i, (a, t)) in [
-                            (Act::Export, "备份配置"),
-                            (Act::Import, "导入备份"),
-                            (Act::Migrate, "迁移 1.x 资料"),
-                            (Act::Root, "数据目录"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            action(a, rect(218 + (i % 2) as i32 * 284, 232 + (i / 2) as i32 * 55, 271, 40), t)
-                        }
-                    }
-                }
-                if tab == 0 {
-                    let status = if self.update_status.is_empty() {
-                        format!(
-                            "当前版本 {}   ·   自动检查{}",
-                            env!("CARGO_PKG_VERSION"),
-                            if s.update_notice { "已开" } else { "已关" }
-                        )
-                    } else {
-                        self.update_status.clone()
+                let tab = self.preferences.min(7);
+                let mut x = 204;
+                for i in [0, 1, 2, 3, 7, 4, 5, 6] {
+                    let w = match i {
+                        6 => 105,
+                        7 | 4 => 76,
+                        _ => 61,
                     };
-                    c.text(&status, rect(210, 381, 570, 40), 14, MUTED, false, false);
-                    if let Some(n) = self.update_percent {
-                        c.rounded(rect(218, 422, 555, 6), 3, HAIR);
-                        if n > 0 {
-                            c.rounded(rect(218, 422, (555 * n.min(100) / 100) as i32, 6), 3, BLUE)
-                        }
-                    }
+                    btn(c, Act::Preferences(i), rect(x, 93, w, 34), TABS[i], i == tab);
+                    x += w + 5;
                 }
-                if tab == 1 || tab == 3 {
-                    for (i, name) in ["触发距离", "预览占屏", "悬停放大", "最小宽度", "最大宽度"].iter().enumerate()
-                    {
-                        if tab == 3 && i != 1 && i != 2 {
-                            continue;
+                if !self.query.trim().is_empty() {
+                    let rows = settings_matches(&self.query);
+                    let count = rows.len();
+                    c.text(&format!("找到 {count} 项"), rect(206, 137, 300, 30), 13, MUTED, false, false);
+                    if count == 0 {
+                        c.text("没有匹配项，试试“取色”或“开机”", rect(205, 220, 586, 66), 16, MUTED, false, true);
+                    }
+                    let page = self.index.min(count.saturating_sub(1) / 7);
+                    for (j, &(section, _, label)) in rows.iter().skip(page * 7).take(7).enumerate() {
+                        let r = rect(205, 172 + j as i32 * 44, 588, 40);
+                        let a = Act::SettingResult(page * 7 + j);
+                        c.rounded(r, 8, if hot == a || self.focus == page * 7 + j { PALE } else { 0xfff5f8fc });
+                        c.text(label, rect(220, r.y, 402, 40), 14, INK, true, false);
+                        c.text(&format!("{}   ›", TABS[section]), rect(643, r.y, 140, 40), 13, BLUE, false, true);
+                        self.hits.push((r, a));
+                    }
+                    c.text("Enter 定位设置   ·   Esc 清空搜索", rect(207, 493, 357, 36), 13, MUTED, false, false);
+                    if page > 0 {
+                        button(c, &mut self.hits, Act::Prev, rect(595, 493, 91, 34), "上一页", false, hot)
+                    }
+                    if (page + 1) * 7 < count {
+                        button(c, &mut self.hits, Act::Next, rect(697, 493, 92, 34), "下一页", false, hot)
+                    }
+                    return;
+                }
+                let mut hint = match tab {
+                    0 => "悬停查看说明，右键可恢复单项默认值。",
+                    1 => "拖动滑块预览，点数值精确输入。右键可单项重置。",
+                    2 => "画笔颜色、字号和粗细会自动记忆。",
+                    3 => "滚轮缩放，Ctrl + 滚轮调整透明度。",
+                    4 => "点击录入，× 清除，右键恢复默认。红色表示冲突。",
+                    5 => "配置备份包含文字和路径，不含图片原件。",
+                    6 => "更新通过 GitHub 发布，安装前核对文件摘要。",
+                    _ => "自动收集仅保存在本机，专注期间暂停。",
+                };
+                let is_hot = |a: Act| hot == a || self.setting_focus == a;
+                let flags = [
+                    s.image_feedback,
+                    s.text_feedback,
+                    s.collect_image,
+                    s.collect_text,
+                    s.auto_hang,
+                    s.watch,
+                    s.hover,
+                    s.outside,
+                    s.trigger,
+                    s.double_open,
+                    s.basket,
+                    s.envelope,
+                    s.click_copy,
+                    s.click_open,
+                    s.copy_imports,
+                    self.startup && !self.startup_disabled,
+                    s.crosshair,
+                    s.lens,
+                    s.shot_preview,
+                    s.pin_auto_hide,
+                    s.long_press,
+                    s.drag_out,
+                    s.edge_slide,
+                    s.update_notice,
+                    s.compact_tools,
+                    s.draft_enabled,
+                ];
+                let (mut y, mut count) = (141, 0);
+                let dy = if tab == 1 { 28 } else { 45 };
+                if tab == 6 {
+                    c.rounded(rect(204, 145, 588, 107), 14, 0xffedf5ff);
+                    if let Some(logo) = &self.logo {
+                        c.blit(logo, rect(225, 164, 66, 66))
+                    }
+                    c.text(
+                        concat!("晾衣架   ", env!("CARGO_PKG_VERSION")),
+                        rect(308, 158, 451, 42),
+                        21,
+                        INK,
+                        true,
+                        false,
+                    );
+                    c.text("Windows x64   ·   Rust   ·   MIT", rect(309, 201, 442, 30), 13, MUTED, false, false);
+                    y = 262;
+                }
+                for (i, &(label, info, section)) in FLAGS.iter().enumerate() {
+                    if tab != section {
+                        continue;
+                    }
+                    let a = switch_action(i);
+                    let r = rect(204 + count % 2 * 298, y + count / 2 * dy, 290, dy - 3);
+                    let on = flags[i];
+                    c.rounded(r, 8, if is_hot(a) { PALE } else { 0xfff4f7fb });
+                    c.text(label, r.inset(0).shifted(12, 0), if tab == 1 { 13 } else { 14 }, INK, false, false);
+                    let x = r.x + 239;
+                    let middle = r.y + r.h / 2;
+                    c.rounded(rect(x, middle - 9, 34, 18), 9, if on { BLUE } else { 0xff8999ad });
+                    c.rounded(rect(x + if on { 18 } else { 2 }, middle - 7, 14, 14), 7, WHITE);
+                    if hot == a {
+                        hint = info
+                    }
+                    self.hits.push((r, a));
+                    count += 1
+                }
+                y += ((count + 1) / 2) * dy + if count == 0 { 0 } else { 9 };
+                if tab == 1 {
+                    for (i, &(label, info)) in NUMBERS.iter().enumerate() {
+                        let x = 206 + (i % 2) as i32 * 298;
+                        let top = y + (i / 2) as i32 * 39;
+                        let (val, min, max) = s.number(i);
+                        let a = Act::Number(i);
+                        let track = rect(x + 85, top + 2, 119, 30);
+                        let mid = track.y + 15;
+                        let len = (val - min) * track.w / (max - min).max(1);
+                        c.text(label, rect(x, top, 85, 34), 13, INK, false, false);
+                        c.rounded(rect(track.x, mid - 2, track.w, 4), 2, HAIR);
+                        if len > 0 {
+                            c.rounded(rect(track.x, mid - 2, len, 4), 2, BLUE)
                         }
-                        let x = 204 + i as i32 * 120;
-                        c.text(name, rect(x, 389, 107, 25), 13, MUTED, false, true);
-                        let value = [s.slide, s.preview, s.zoom, s.min, s.max][i];
+                        c.rounded(rect(track.x + len - 6, mid - 6, 12, 12), 6, BLUE);
+                        self.hits.push((track.inset(-4), Act::Range(i)));
+                        let unit = if matches!(i, 0..=2 | 6) { "%" } else { "px" };
                         button(
                             c,
                             &mut self.hits,
-                            Act::Number(i),
-                            rect(x, 418, 107, 33),
-                            &format!("{value} {}", if i < 3 { "%" } else { "px" }),
-                            false,
+                            a,
+                            rect(x + 215, top + 2, 70, 30),
+                            &format!("{val} {unit}"),
+                            is_hot(a),
                             hot,
                         );
+                        if hot == a || hot == Act::Range(i) {
+                            hint = info
+                        }
+                    }
+                } else if tab == 4 {
+                    button(
+                        c,
+                        &mut self.hits,
+                        Act::EnableKeys,
+                        rect(205, 138, 239, 31),
+                        if s.shortcuts { "全局快捷键    已启用" } else { "全局快捷键    已关闭" },
+                        s.shortcuts,
+                        hot,
+                    );
+                    button(c, &mut self.hits, Act::ResetKeys, rect(672, 138, 117, 31), "恢复默认", false, hot);
+                    for (i, &(name, _)) in SHORTCUTS.iter().enumerate() {
+                        let x = 205 + (i % 2) as i32 * 298;
+                        let y = 176 + (i / 2) as i32 * 29;
+                        let (key, mods) = s.hotkey(i);
+                        let a = Act::Binding(i);
+                        let bad = self.conflicts & (1 << i) != 0;
+                        let r = rect(x + 99, y, 161, 26);
+                        c.text(name, rect(x, y, 98, 26), 13, if bad { RED } else { INK }, false, false);
+                        c.rounded(r, 6, if is_hot(a) { PALE } else { 0xfff0f5fa });
+                        let label = key_label(key, mods);
+                        c.text(
+                            &label,
+                            r,
+                            12,
+                            if bad {
+                                RED
+                            } else if key == 0 {
+                                MUTED
+                            } else {
+                                BLUE
+                            },
+                            true,
+                            true,
+                        );
+                        self.hits.push((r, a));
+                        if key != 0 {
+                            let clear = Act::ClearKey(i);
+                            let b = rect(x + 261, y, 26, 26);
+                            c.text("×", b, 16, if hot == clear { RED } else { MUTED }, false, true);
+                            self.hits.push((b, clear));
+                            if hot == clear {
+                                hint = "清除这一组快捷键，不影响其他操作。"
+                            }
+                        }
+                        if hot == a && bad {
+                            hint = "此按键已被占用，点击换一个组合。"
+                        }
+                    }
+                } else {
+                    let mut j = 0;
+                    for &(section, a, label, info) in OPTIONS {
+                        if section != tab {
+                            continue;
+                        }
+                        let r = rect(204 + j % 2 * 298, y + j / 2 * 50, 290, 42);
+                        let title = match a {
+                            Act::Appearance => format!("界面外观    {}", ["浅色", "深色", "跟随系统"][s.appearance]),
+                            Act::Speed => format!("滚动速度    {}", ["慢", "中", "快"][s.scroll_speed]),
+                            Act::Format => format!("取色格式    {}", ["HEX", "RGB", "HSL", "HSV"][s.pick_format]),
+                            Act::Backup => format!("每日备份    {}", if s.daily_backup { "开启" } else { "关闭" }),
+                            Act::Sensitive => {
+                                format!("敏感文字过滤    {}", if s.filter_sensitive { "开启" } else { "关闭" })
+                            }
+                            Act::Exclude => format!("排除应用    {} 个", s.clip_exclusions.len()),
+                            Act::Retention => {
+                                if s.retention_days == 0 {
+                                    "自动清理    关闭".into()
+                                } else {
+                                    format!("自动清理    {} 天", s.retention_days)
+                                }
+                            }
+                            _ => label.to_string(),
+                        };
+                        button(c, &mut self.hits, a, r, &title, is_hot(a) || a == Act::Update, hot);
+                        if hot == a {
+                            hint = info
+                        }
+                        j += 1
+                    }
+                    let explain = match tab {
+                        0 => {
+                            if self.startup_disabled {
+                                "Windows 已禁用登录启动，点击开机启动查看系统设置。"
+                            } else {
+                                "登录后在托盘运行。外观材质可直接在屏幕顶部试用。"
+                            }
+                        }
+                        2 => "紧凑模式下，从「…」访问其他工具。按 C 取色，Shift+C 复制 RGB。",
+                        3 => "按 F3 固定选区。管理贴图中可等比平铺、对齐和收纳。",
+                        7 => "勾选多条文字后可连续粘贴。排除应用只影响自动收集。",
+                        6 => {
+                            if self.update_status.is_empty() {
+                                "点击检查更新获取最新正式版"
+                            } else {
+                                self.update_status.as_str()
+                            }
+                        }
+                        _ => "恢复记录会保留当前编辑。原图缺失时请先从回收站还原。",
+                    };
+                    let top = y + ((j + 1) / 2) * 50 + 12;
+                    c.text(
+                        explain,
+                        rect(211, top, 573, 36),
+                        13,
+                        if tab == 0 && self.startup_disabled { RED } else { MUTED },
+                        false,
+                        false,
+                    );
+                    if tab == 6 {
+                        if let Some(n) = self.update_percent {
+                            c.rounded(rect(211, top + 39, 565, 6), 3, HAIR);
+                            if n > 0 {
+                                c.rounded(rect(211, top + 39, (565 * n.min(100) / 100) as i32, 6), 3, BLUE)
+                            }
+                        }
                     }
                 }
-                if tab == 1 {
-                    button(
-                        c,
-                        &mut self.hits,
-                        Act::Number(5),
-                        rect(555, 488, 113, 35),
-                        &format!("杆距 {} px", s.rod_gap),
-                        false,
-                        hot,
-                    );
-                    button(
-                        c,
-                        &mut self.hits,
-                        Act::Number(6),
-                        rect(674, 488, 119, 35),
-                        &format!("不透明度 {}%", s.rack_opacity),
-                        false,
-                        hot,
-                    );
-                } else if tab == 5 {
-                    button(
-                        c,
-                        &mut self.hits,
-                        Act::Backup,
-                        rect(218, 389, 271, 41),
-                        if s.daily_backup { "每日备份    已开启" } else { "每日备份    已关闭" },
-                        false,
-                        hot,
-                    );
-                    button(
-                        c,
-                        &mut self.hits,
-                        Act::RestoreRecords,
-                        rect(502, 389, 271, 41),
-                        "恢复记录与备份",
-                        false,
-                        hot,
-                    );
-                } else if tab == 0 && self.startup_disabled {
-                    c.text(
-                        "Windows 已禁用登录启动，点开机启动查看系统设置。",
-                        rect(210, 433, 570, 31),
-                        13,
-                        RED,
-                        false,
-                        false,
-                    );
+                c.fill(rect(204, 480, 590, 1), HAIR);
+                c.text(hint, rect(205, 490, if tab == 4 { 586 } else { 463 }, 41), 13, MUTED, false, false);
+                if tab != 4 {
+                    button(c, &mut self.hits, Act::ResetTab, rect(670, 492, 120, 34), "重置本页", false, hot);
                 }
-                c.fill(rect(204, 479, 590, 1), HAIR);
-                c.text(note, rect(205, 490, if tab == 1 { 345 } else { 591 }, 40), 13, MUTED, false, false);
             }
             Page::Scenes => {
                 for (i, scene) in s.scenes.iter().enumerate() {
@@ -1479,7 +1697,7 @@ impl Ui {
                         if img {
                             198
                         } else if text {
-                            265
+                            171
                         } else {
                             420
                         },
@@ -1490,6 +1708,13 @@ impl Ui {
                 );
                 if text {
                     btn(c, Act::ClipboardText, rect(480, 99, 154, 34), "编辑当前剪贴板", false);
+                    btn(
+                        c,
+                        Act::Categories,
+                        rect(384, 99, 86, 34),
+                        if self.category.is_empty() { "全部分类" } else { &self.category },
+                        !self.category.is_empty(),
+                    );
                 }
                 btn(
                     c,
@@ -1501,6 +1726,9 @@ impl Ui {
                 btn(c, Act::Favorites, rect(454, 29, 90, 34), "★ 收藏", self.only_favorites);
                 if text {
                     btn(c, Act::QuickText, rect(550, 29, 98, 34), "常用文字", false);
+                    if !undo {
+                        btn(c, Act::Sequence, rect(655, 29, 96, 34), "连续粘贴", false);
+                    }
                 }
                 if !text {
                     let ocr = if let Some((done, total)) = self.ocr_progress {
@@ -1606,6 +1834,14 @@ impl Ui {
                         }
                     } else {
                         let mut name = item.name(s);
+                        let note = if let Item::Note(id) = &item { s.texts.iter().find(|n| &n.id == id) } else { None };
+                        if let Some(n) = note.filter(|n| {
+                            !n.title.is_empty()
+                                && (self.query.is_empty()
+                                    || n.title.to_lowercase().contains(&self.query.to_lowercase()))
+                        }) {
+                            name = &n.title;
+                        }
                         if !self.query.is_empty() && matches!(item, Item::Image(_)) {
                             if let Some(ocr) = self.recognized.get(item.path()) {
                                 name = ocr
@@ -1616,7 +1852,17 @@ impl Ui {
                                 .texts
                                 .iter()
                                 .find(|n| &n.id == id)
-                                .map(|n| day_label(&crate::native::date(n.created)))
+                                .map(|n| {
+                                    format!(
+                                        "{}{}",
+                                        if n.pinned { "↑ " } else { "" },
+                                        if n.category.is_empty() {
+                                            day_label(&crate::native::date(n.created))
+                                        } else {
+                                            n.category.clone()
+                                        }
+                                    )
+                                })
                                 .unwrap_or_default(),
                             Item::Image(_) => "图片".into(),
                             Item::Link(_) => "网页".into(),
@@ -1691,6 +1937,9 @@ impl Ui {
                     .filter_map(|&i| self.list.get(i))
                     .filter(|it| s.owned.contains(it.path()))
                     .count();
+                if text && selected > 0 && undo {
+                    button(c, &mut self.hits, Act::Sequence, rect(425, 462, 101, 30), "连续粘贴", false, hot);
+                }
                 let status = if img && selected > 0 {
                     format!(
                         "已选 {selected} 张    截图 {count} · 手动 {}    第 {}/{} 页",
@@ -1701,7 +1950,25 @@ impl Ui {
                 } else {
                     format!("共 {total} 项    已选 {selected} 项   ·   {}/{}", self.index + 1, pages)
                 };
-                c.text(&status, rect(205, 462, if pages > 1 { 324 } else { 431 }, 31), 13, MUTED, false, false);
+                c.text(
+                    &status,
+                    rect(
+                        205,
+                        462,
+                        if text && selected > 0 {
+                            212
+                        } else if pages > 1 {
+                            324
+                        } else {
+                            431
+                        },
+                        31,
+                    ),
+                    13,
+                    MUTED,
+                    false,
+                    false,
+                );
                 if let Some((done, total)) = progress.filter(|_| img) {
                     self.hits.retain(|(_, a)| matches!(a, Act::Go(_) | Act::Close));
                     c.rounded(rect(205, 509, 310, 10), 5, HAIR);
@@ -1766,7 +2033,7 @@ impl Ui {
                     btn(Act::Forget, rect(602, 506, 89, 33), "仅清记录")
                 }
                 if text {
-                    btn(Act::Date, rect(521, 506, 119, 33), "按日期清空")
+                    btn(Act::Date, rect(518, 506, 112, 33), "按日期清空");
                 }
                 if text || img {
                     let label = match (text, selected) {

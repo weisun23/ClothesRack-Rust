@@ -14,6 +14,7 @@ struct Mark {
     size: i32,
     label: String,
     bold: bool,
+    stroke: usize,
     turn: i32,
     image: Option<Rc<Canvas>>,
 }
@@ -71,7 +72,7 @@ impl Mark {
         match self.kind {
             1 | 2 => c.outline(r, self.kind == 2, thick, self.ink),
             3 | 4 => {
-                c.stroke(&[a, b], thick, self.ink);
+                c.pen_stroke(&[a, b], thick, self.ink, self.stroke);
                 if self.kind == 4 {
                     let angle = ((a.1 - b.1) as f32).atan2((a.0 - b.0) as f32);
                     for t in [angle - 0.47, angle + 0.47] {
@@ -85,14 +86,14 @@ impl Mark {
             }
             5 | 11 => {
                 if self.points.len() > 1 {
-                    c.stroke(&self.points, thick, self.ink)
+                    c.pen_stroke(&self.points, thick, self.ink, self.stroke)
                 }
             }
             13 => {
                 if self.points.len() > 1 {
                     let mut points = self.points.clone();
                     points.push(a);
-                    c.stroke(&points, thick, self.ink)
+                    c.pen_stroke(&points, thick, self.ink, self.stroke)
                 }
             }
             14 => {
@@ -256,7 +257,49 @@ pub fn bar_action(id: usize, editing: bool) -> Act {
         _ => Act::None,
     }
 }
+/// 按用户偏好生成剪贴板文字，灰阶像素使用 0 度色相。
+pub fn color_value(col: u32, format: usize) -> String {
+    let (red, green, blue) = ((col >> 16) & 255, (col >> 8) & 255, col & 255);
+    if format == 0 {
+        return format!("#{:06X}", col & 0xffffff);
+    }
+    if format == 1 {
+        return format!("rgb({red}, {green}, {blue})");
+    }
+    let (r, g, b) = (red as f32 / 255., green as f32 / 255., blue as f32 / 255.);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let hue = if d == 0. {
+        0.
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.)
+    } else if max == g {
+        (b - r) / d + 2.
+    } else {
+        (r - g) / d + 4.
+    };
+    let h = (hue * 60.).round() as i32 % 360;
+    let light = (max + min) / 2.;
+    let sat = if d == 0. {
+        0.
+    } else if format == 2 {
+        d / (1. - (2. * light - 1.).abs())
+    } else {
+        d / max
+    };
+    format!(
+        "{}({h}, {:.1}%, {:.1}%)",
+        if format == 2 { "hsl" } else { "hsv" },
+        100. * sat,
+        100. * if format == 2 { light } else { max }
+    )
+}
 pub struct Editor {
+    pub compact: bool,
+    pub format: usize,
+    pub custom: Option<u32>,
+    pub recent: Vec<u32>,
     pub bar_order: Vec<usize>,
     pub bar_position: Option<(i32, i32)>,
     pub bar_drag: Option<(i32, i32)>,
@@ -270,6 +313,7 @@ pub struct Editor {
     pub color: usize,
     pub size: i32,
     bold: bool,
+    stroke: usize,
     // 各类工具分别保留本次编辑的宽度，调大文字不影响下一次画线。
     widths: [i32; 14],
     pub white: bool,
@@ -338,8 +382,13 @@ impl Editor {
             area,
             tool: if editing { 1 } else { 0 },
             color: 0,
+            compact: false,
+            format: 0,
+            custom: None,
+            recent: vec![],
             size: 3,
             bold: true,
+            stroke: 0,
             widths: [3; 14],
             editing,
             white: false,
@@ -406,18 +455,32 @@ impl Editor {
         self.crosshair = state.crosshair;
         self.magnify = state.lens;
         self.bar_order = state.toolbar.clone();
+        self.compact = state.compact_tools;
+        self.format = state.pick_format;
+        self.custom = state.pen_custom;
+        self.recent = state.recent_colors.clone();
         self.widths = state.pen_widths;
         self.size = self.widths[self.tool];
         self.bold = state.text_bold;
+        self.stroke = state.stroke_style;
         self.color = state.pen_color.min(COLORS.len() - 1);
     }
     pub fn save_style(&self, state: &mut crate::model::State) -> bool {
-        if state.pen_widths == self.widths && state.pen_color == self.color && state.text_bold == self.bold {
+        if state.pen_widths == self.widths
+            && state.pen_color == self.color
+            && state.text_bold == self.bold
+            && state.stroke_style == self.stroke
+            && state.pen_custom == self.custom
+            && state.recent_colors == self.recent
+        {
             return false;
         }
         state.pen_widths = self.widths;
         state.pen_color = self.color;
         state.text_bold = self.bold;
+        state.stroke_style = self.stroke;
+        state.pen_custom = self.custom;
+        state.recent_colors = self.recent.clone();
         true
     }
     pub fn bounds(&self) -> Area {
@@ -722,7 +785,7 @@ impl Editor {
             }
         }
         if self.magnify || self.lens || self.pick_only || self.eyedropper {
-            draw_lens(c, sample, self.pointer, dpi, avoid)
+            draw_lens(c, sample, self.pointer, dpi, avoid, self.format)
         }
     }
     pub fn choose(&mut self, tool: usize) {
@@ -740,11 +803,26 @@ impl Editor {
         }
     }
     pub fn recolor(&mut self, color: usize) {
+        self.custom = None;
         self.color = color;
         if let Some(i) = self.selected {
             self.remember();
             self.marks[i].ink = COLORS[color]
         }
+    }
+    pub fn custom_color(&mut self, color: u32) {
+        let ink = color | 0xff000000;
+        self.custom = Some(ink);
+        self.recent.retain(|&v| v != ink);
+        self.recent.insert(0, ink);
+        self.recent.truncate(6);
+        if let Some(i) = self.selected {
+            self.remember();
+            self.marks[i].ink = ink;
+        }
+    }
+    pub fn ink(&self) -> u32 {
+        self.custom.unwrap_or(COLORS[self.color])
     }
     pub fn remove_selected(&mut self) -> bool {
         if let Some(i) = self.selected {
@@ -782,6 +860,7 @@ impl Editor {
             points: vec![(x, y), (x + box_.w, y + box_.h)],
             label: String::new(),
             bold: self.bold,
+            stroke: self.stroke,
             turn: 0,
             image: Some(Rc::new(img)),
         });
@@ -850,6 +929,19 @@ impl Editor {
         }
         if let Some(m) = &mut self.pending {
             m.size = size
+        }
+    }
+    /// 笔型同时作用于在画的折线或选中的线条，已有标注可单独撤销。
+    pub fn cycle_stroke(&mut self) {
+        if let Some(i) = self.selected {
+            self.remember();
+            self.stroke = (self.marks[i].stroke + 1) % 3;
+            self.marks[i].stroke = self.stroke;
+        } else {
+            self.stroke = (self.stroke + 1) % 3
+        }
+        if let Some(m) = &mut self.pending {
+            m.stroke = self.stroke;
         }
     }
     pub fn toggle_bold(&mut self) {
@@ -948,13 +1040,15 @@ impl Editor {
             return;
         }
         if matches!(self.tool, 11 | 13) && self.area.hit(pos.0, pos.1) {
+            let ink = self.ink();
             let m = self.pending.get_or_insert_with(|| Mark {
                 kind: self.tool,
-                ink: COLORS[self.color],
+                ink,
                 size: self.size,
                 points: vec![],
                 label: String::new(),
                 bold: self.bold,
+                stroke: self.stroke,
                 turn: 0,
                 image: None,
             });
@@ -976,11 +1070,12 @@ impl Editor {
         }
         self.pending = Some(Mark {
             kind: self.tool,
-            ink: COLORS[self.color],
+            ink: self.ink(),
             points: vec![pos],
             size: self.size,
             label,
             bold: self.bold,
+            stroke: self.stroke,
             turn: 0,
             image: None,
         });
@@ -1114,6 +1209,7 @@ impl Editor {
                 size: a.clamp(1, 20),
                 kind: 9,
                 bold: false,
+                stroke: 0,
                 turn: 0,
                 image: None,
             };
@@ -1403,11 +1499,7 @@ impl Editor {
         } else {
             self.source.pixels()[(y * self.source.w + x) as usize]
         };
-        let v = if rgb {
-            format!("rgb({}, {}, {})", col >> 16 & 255, col >> 8 & 255, col & 255)
-        } else {
-            format!("#{:06X}", col & 0xffffff)
-        };
+        let v = color_value(col, if rgb { 1 } else { self.format });
         Some((col, v))
     }
     pub fn draw(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, dpi: f32) {
@@ -1520,7 +1612,7 @@ impl Editor {
             let msg = if !self.flash.is_empty() {
                 self.flash.as_str()
             } else if self.pick_only {
-                "单击或 C 复制 HEX    Shift+C 复制 RGB    Esc 取消"
+                "单击或 C 复制色值    Shift+C 复制 RGB    Esc 取消"
             } else if self.scroll_pick {
                 "长截图    单击选取滚动区或拖动框选    Esc 取消"
             } else if self.elements {
@@ -1590,6 +1682,9 @@ impl Editor {
     pub fn visible_tools(&self, width: i32, dpi: f32) -> Vec<usize> {
         let cap = (((width as f32 / dpi).round() as i32 - 104) / 35 - 2).max(14) as usize;
         let mut order = self.bar_order.clone();
+        if self.compact {
+            order.retain(|&v| v <= 12 || v == 30);
+        }
         if self.editing && order.contains(&21) {
             order.retain(|&id| id != 29)
         }
@@ -1753,11 +1848,12 @@ impl Editor {
             left += 35;
         }
         let bar_y = if below { y + bh + 6 } else { y - 46 };
-        let x = x.min(w - 542).max(7);
+        let x = x.min(w - 611).max(7);
         let bw = bw.max(535).min(w - x - 7);
         let kind = selected.map_or(self.tool, |v| v.kind);
         let colors = matches!(kind, 1..=7 | 11 | 13);
         let adjustable = colors || matches!(kind, 8 | 9);
+        let line = matches!(kind, 3..=5 | 11 | 13);
         if selected.is_some() || adjustable {
             let actions = [
                 (Act::Edit, "修改文字  F2"),
@@ -1774,15 +1870,21 @@ impl Editor {
                 3
             };
             let width = 16
-                + if colors { 154 } else { 0 }
+                + if colors { 221 } else { 0 }
                 + if adjustable { 148 } else { 0 }
-                + if kind == 7 { 36 } else { 0 }
+                + if kind == 7 {
+                    36
+                } else if line {
+                    56
+                } else {
+                    0
+                }
                 + n * 34;
             let mut bx = x + 8;
             c.card(rect(x, bar_y, width, 40));
             hits.push((rect(x, bar_y, width, 40), Act::Toolbar));
             if colors {
-                let ink = selected.map_or(COLORS[self.color], |m| m.ink);
+                let ink = selected.map_or(self.ink(), |m| m.ink);
                 for (i, &col) in COLORS.iter().enumerate() {
                     let r = rect(bx, bar_y + 9, 22, 22);
                     c.rounded(r, 11, if ink == col || hot == Act::Color(i) { BLUE } else { HAIR });
@@ -1791,7 +1893,19 @@ impl Editor {
                     hits.push((r, Act::Color(i)));
                     bx += 25
                 }
-                bx += 4;
+                let custom = rect(bx, bar_y + 6, 30, 28);
+                c.rounded(custom, 7, self.custom.unwrap_or(PALE));
+                c.text("+", custom, 18, if self.custom.is_some() { WHITE } else { BLUE }, true, true);
+                hits.push((custom, Act::Ink));
+                if hot == Act::Ink {
+                    hint = Some((custom, "自定义画笔颜色"))
+                }
+                let history = rect(bx + 32, bar_y + 6, 32, 28);
+                button(c, hits, Act::Recent(0), history, "…", false, hot);
+                if hot == Act::Recent(0) {
+                    hint = Some((history, "最近的颜色"))
+                }
+                bx += 71;
             }
             if adjustable {
                 let amount = selected.map_or(self.size, |m| m.size);
@@ -1822,6 +1936,15 @@ impl Editor {
                     }
                     bx += 36;
                 }
+            }
+            if line {
+                let b = rect(bx, bar_y + 5, 50, 30);
+                let style = selected.map_or(self.stroke, |m| m.stroke);
+                button(c, hits, Act::Stroke, b, ["实线", "虚线", "点线"][style], style != 0, hot);
+                if hot == Act::Stroke {
+                    hint = Some((b, "切换实线、虚线或点线"))
+                }
+                bx += 56;
             }
             for &(a, label) in actions.iter().skip((5 - n) as usize) {
                 let r = rect(bx, bar_y + 4, 32, 32);
@@ -2104,7 +2227,7 @@ fn table_ranges(source: &Canvas, parent: Area, (px, py): (i32, i32), cell: Optio
         let p = (y * source.w + x) as usize;
         let a = pixels[p];
         let b = pixels[p - source.w as usize];
-        [0, 8, 16].iter().any(|&s| ((a >> s) & 255u32).abs_diff((b >> s) & 255u32) >= 12)
+        [0, 8, 16].iter().any(|&s| ((a >> s) & 255u32).abs_diff((b >> s) & 255u32) >= 8)
     };
     let mut lines = Vec::new();
     for y in (py - 900).max(parent.y + 1)..=(py + 900).min(parent.y + parent.h - 1) {
@@ -2154,9 +2277,41 @@ fn table_ranges(source: &Canvas, parent: Area, (px, py): (i32, i32), cell: Optio
     if end - start < 2 && cell.is_none() {
         return out;
     }
+    // 横竖边同色时，交点本身与上方没有色差，补回两端相连的外框。
+    let line = &pixels[(top * source.w) as usize..((top + 1) * source.w) as usize];
+    let left = if left > parent.x && line[left as usize] == line[left as usize - 1] { left - 1 } else { left };
+    let right = if right + 1 < parent.x + parent.w && line[right as usize] == line[right as usize + 1] {
+        right + 1
+    } else {
+        right
+    };
     out.push(rect(left, top, right - left + 1, bottom - top + 1));
     if end - start >= 2 {
-        out.push(rect(left, lines[start].1, right - left + 1, lines[end].1 - lines[start].1 + 1))
+        out.push(rect(left, lines[start].1, right - left + 1, lines[end].1 - lines[start].1 + 1));
+        // 有水平分隔线的网页只给行与整表；竖线贯穿相邻行时，再把单元格拓展成列。
+        if let Some(c) =
+            cell.filter(|c| c.y.abs_diff(top) <= 2 && (c.y + c.h - 1).abs_diff(bottom) <= 2 && c.w < right - left)
+        {
+            let y0 = lines[start].1;
+            let y1 = lines[end].1;
+            let vertical = |x: i32, step: i32| {
+                let n = (y1 - y0).min(64);
+                (0..n)
+                    .filter(|i| {
+                        let y = y0 + 1 + i * (y1 - y0 - 1) / n;
+                        let p = (y * source.w + x) as usize;
+                        let a = pixels[p];
+                        let b = pixels[(p as i32 + step) as usize];
+                        [0, 8, 16].iter().any(|&s| ((a >> s) & 255u32).abs_diff((b >> s) & 255u32) >= 8)
+                    })
+                    .count() as i32
+                    * 10
+                    >= n * 8
+            };
+            if vertical(c.x, 1) && vertical(c.x + c.w - 1, -1) {
+                out.push(rect(c.x, y0, c.w, y1 - y0 + 1))
+            }
+        }
     }
     out
 }
@@ -2174,7 +2329,7 @@ pub fn bordered_region(source: &Canvas, bounds: Area, (px, py): (i32, i32)) -> O
     let pixels = source.pixels();
     let at = |x: i32, y: i32| pixels[(y * source.w + x) as usize];
     let contrast =
-        |a: u32, b: u32| [0, 8, 16].iter().any(|shift| ((a >> *shift) & 255u32).abs_diff((b >> *shift) & 255u32) >= 12);
+        |a: u32, b: u32| [0, 8, 16].iter().any(|shift| ((a >> *shift) & 255u32).abs_diff((b >> *shift) & 255u32) >= 8);
     let mut edges = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (dir, edge) in edges.iter_mut().enumerate() {
         let horizontal = dir >= 2;
@@ -2264,7 +2419,7 @@ fn handles(c: &mut Canvas, r: Area) {
     }
 }
 /// 框选前、拖动中默认显示原始像素。靠近边缘时在光标另一侧显示，导出只读底图。
-fn draw_lens(c: &mut Canvas, pixels: &[u32; 187], (x, y): (i32, i32), dpi: f32, avoid: Area) {
+fn draw_lens(c: &mut Canvas, pixels: &[u32; 187], (x, y): (i32, i32), dpi: f32, avoid: Area, format: usize) {
     if !c.area().hit(x, y) {
         return;
     }
@@ -2306,13 +2461,59 @@ fn draw_lens(c: &mut Canvas, pixels: &[u32; 187], (x, y): (i32, i32), dpi: f32, 
     c.outline(rect(cx - 6, cy - 6, 12, 12), false, 1.7, BLUE);
     c.rounded(rect(left + 9, top + 129, 20, 20), 5, WHITE);
     c.rounded(rect(left + 10, top + 130, 18, 18), 4, col | 0xff000000);
-    c.text(&format!("#{col:06X}"), rect(left + 33, top + 121, 73, 36), 12, WHITE, true, false);
-    c.text(&format!("{x}, {y}"), rect(left + 102, top + 121, 78, 36), 11, 0xffc9d9e9, false, true);
+    if format == 0 {
+        c.text(&format!("#{col:06X}"), rect(left + 33, top + 121, 73, 36), 12, WHITE, true, false);
+        c.text(&format!("{x}, {y}"), rect(left + 102, top + 121, 78, 36), 11, 0xffc9d9e9, false, true);
+    } else {
+        c.text(&color_value(col, format), rect(left + 32, top + 121, 149, 21), 11, WHITE, true, true);
+        c.text(&format!("{x}, {y}"), rect(left + 32, top + 139, 149, 17), 10, 0xffc9d9e9, false, true);
+    }
     c.scale(1.);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_models_and_recent_slots() {
+        assert_eq!(color_value(0xffff0000, 2), "hsl(0, 100.0%, 50.0%)");
+        assert_eq!(color_value(0xff00ff00, 3), "hsv(120, 100.0%, 100.0%)");
+        assert_eq!(color_value(0xff000000, 2), "hsl(0, 0.0%, 0.0%)");
+        let _rt = Runtime::start().unwrap();
+        let mut ed = Editor::new(Canvas::new(200, 160).unwrap(), false);
+        for i in 0..8 {
+            ed.custom_color(0xff123400 + i)
+        }
+        ed.custom_color(0xff123406);
+        assert_eq!(ed.recent.len(), 6);
+        assert_eq!(ed.recent[0], 0xff123406);
+        assert_eq!(ed.ink(), 0xff123406);
+        ed.compact = true;
+        assert_eq!(ed.visible_tools(1920, 1.).len(), 14);
+    }
+    #[test]
+    fn faint_grid_cell_row_column_and_table() {
+        let _rt = Runtime::start().unwrap();
+        let mut src = Canvas::new(600, 300).unwrap();
+        src.clear(WHITE);
+        // 直接填真实位图，避免 GDI+ 把 1px 分隔线混合到邻行。
+        for x in [80, 180, 280, 380] {
+            for y in 30..=150 {
+                src.data()[y * 600 + x] = 0xfff6f6f6
+            }
+        }
+        for y in [30, 60, 90, 120, 150] {
+            src.data()[y * 600 + 80..=y * 600 + 380].fill(0xfff6f6f6)
+        }
+        let p = (231, 78);
+        let cell = bordered_region(&src, src.area(), p);
+        assert_eq!(cell, Some(rect(180, 60, 101, 31)));
+        let ranges = table_ranges(&src, src.area(), p, cell);
+        assert_eq!(ranges, [rect(80, 60, 301, 31), rect(80, 30, 301, 121), rect(180, 30, 101, 121)]);
+        for y in 91..150 {
+            src.data()[y * 600 + 180] = WHITE
+        }
+        assert!(!table_ranges(&src, src.area(), p, cell).contains(&rect(180, 30, 101, 121)));
+    }
     #[test]
     fn table_row_and_full_table_without_vertical_lines() {
         let _rt = Runtime::start().unwrap();
@@ -2386,6 +2587,25 @@ mod tests {
         assert_eq!(ed.visible_tools(1920, 1.5).len(), BAR_NAMES.len());
         let narrow = ed.visible_tools(800, 1.25);
         assert!((0..13).all(|id| narrow.contains(&id)) && narrow.len() < BAR_NAMES.len());
+    }
+    #[test]
+    fn stroke_style_undo_and_persist() {
+        let _rt = Runtime::start().unwrap();
+        let mut ed = Editor::new(Canvas::new(800, 400).unwrap(), true);
+        ed.choose(3);
+        ed.begin((24, 60), String::new());
+        ed.end((670, 60));
+        let original = ed.export().unwrap();
+        ed.cycle_stroke();
+        let dashed = ed.export().unwrap();
+        assert_ne!(original.pixels(), dashed.pixels());
+        ed.cycle_stroke();
+        assert_ne!(ed.export().unwrap().pixels(), dashed.pixels());
+        let mut s = crate::model::State::default();
+        assert!(ed.save_style(&mut s));
+        assert_eq!(s.stroke_style, 2);
+        ed.undo();
+        assert_eq!(ed.export().unwrap().pixels(), dashed.pixels());
     }
     #[test]
     fn widths_are_independent_and_editable() {

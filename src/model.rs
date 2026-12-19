@@ -75,6 +75,13 @@ pub struct Note {
     pub id: String,
     pub content: String,
     pub created: u64,
+    /// 展示名称和分类不参与复制，旧便签反序列化后仍以正文显示。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Rod {
@@ -236,6 +243,17 @@ pub struct State {
     pub extra_keys: [(u32, u32); 14],
     /// 单独存储新入口，不改变历史配置的固定长度数组。
     pub quick_text_key: (u32, u32),
+    pub plain_key: (u32, u32),
+    pub sequence_key: (u32, u32),
+    pub find_key: (u32, u32),
+    pub clip_exclusions: Vec<String>,
+    pub compact_tools: bool,
+    pub pen_custom: Option<u32>,
+    pub stroke_style: usize,
+    pub recent_colors: Vec<u32>,
+    pub pick_format: usize,
+    /// 仅明确开启时临时保存已框选的截图。
+    pub draft_enabled: bool,
 }
 /// 优先排列绘图和输出工具。保留原编号，旧版自定义顺序不受升级影响。
 pub fn default_toolbar() -> Vec<usize> {
@@ -313,6 +331,16 @@ impl Default for State {
             shortcut_mod: 3,
             capture_mod: 3,
             quick_text_key: (0, 0),
+            plain_key: (0, 0),
+            sequence_key: (0, 0),
+            find_key: (0, 0),
+            clip_exclusions: vec![],
+            compact_tools: false,
+            pen_custom: None,
+            stroke_style: 0,
+            recent_colors: vec![],
+            pick_format: 0,
+            draft_enabled: false,
             extra_keys: [
                 (32, 3),
                 (86, 3),
@@ -332,7 +360,7 @@ impl Default for State {
         }
     }
 }
-pub const SHORTCUTS: [(&str, usize); 17] = [
+pub const SHORTCUTS: [(&str, usize); 20] = [
     ("展开挂架", 14),
     ("区域截图", 1),
     ("搜索全部", 13),
@@ -350,13 +378,77 @@ pub const SHORTCUTS: [(&str, usize); 17] = [
     ("隐藏贴图", 8),
     ("解除穿透", 10),
     ("常用文字", 16),
+    ("纯文本粘贴", 17),
+    ("连续粘贴", 18),
+    ("快速搜索", 19),
 ];
 impl State {
+    /// 滑动、数值录入与恢复默认共用同一组上下限。
+    pub fn flag(&mut self, i: usize) -> &mut bool {
+        let s = self;
+        match i {
+            0 => &mut s.image_feedback,
+            1 => &mut s.text_feedback,
+            2 => &mut s.collect_image,
+            3 => &mut s.collect_text,
+            4 => &mut s.auto_hang,
+            5 => &mut s.watch,
+            6 => &mut s.hover,
+            7 => &mut s.outside,
+            8 => &mut s.trigger,
+            9 => &mut s.double_open,
+            10 => &mut s.basket,
+            11 => &mut s.envelope,
+            12 => &mut s.click_copy,
+            13 => &mut s.click_open,
+            14 => &mut s.copy_imports,
+            16 => &mut s.crosshair,
+            17 => &mut s.lens,
+            18 => &mut s.shot_preview,
+            19 => &mut s.pin_auto_hide,
+            20 => &mut s.long_press,
+            21 => &mut s.drag_out,
+            22 => &mut s.edge_slide,
+            23 => &mut s.update_notice,
+            24 => &mut s.compact_tools,
+            25 => &mut s.draft_enabled,
+            _ => unreachable!(),
+        }
+    }
+    pub fn number(&self, id: usize) -> (i32, i32, i32) {
+        match id {
+            0 => (self.slide, 0, 100),
+            1 => (self.preview, 30, 95),
+            2 => (self.zoom, 0, 50),
+            3 => (self.min, 40, self.max),
+            4 => (self.max, self.min, 240),
+            5 => (self.rod_gap, 26, 64),
+            6 => (self.rack_opacity, 35, 100),
+            _ => (self.edge_band, 1, 16),
+        }
+    }
+    pub fn set_number(&mut self, id: usize, value: i32) {
+        let (_, lo, hi) = self.number(id);
+        let target = match id {
+            0 => &mut self.slide,
+            1 => &mut self.preview,
+            2 => &mut self.zoom,
+            3 => &mut self.min,
+            4 => &mut self.max,
+            5 => &mut self.rod_gap,
+            6 => &mut self.rack_opacity,
+            _ => &mut self.edge_band,
+        };
+        *target = value.clamp(lo, hi)
+    }
     pub fn hotkey(&self, index: usize) -> (u32, u32) {
         match index {
             0 => (self.shortcut_key, self.shortcut_mod),
             1 => (self.capture_key, self.capture_mod),
             16 => self.quick_text_key,
+            17 => self.plain_key,
+            18 => self.sequence_key,
+            19 => self.find_key,
             _ => self.extra_keys[index - 2],
         }
     }
@@ -365,6 +457,9 @@ impl State {
             0 => (self.shortcut_key, self.shortcut_mod) = binding,
             1 => (self.capture_key, self.capture_mod) = binding,
             16 => self.quick_text_key = binding,
+            17 => self.plain_key = binding,
+            18 => self.sequence_key = binding,
+            19 => self.find_key = binding,
             _ => self.extra_keys[index - 2] = binding,
         }
     }
@@ -404,7 +499,17 @@ impl State {
             n += 1
         }
         let id = n.to_string();
-        self.texts.insert(0, Note { id: id.clone(), content: s, created: now() });
+        self.texts.insert(
+            0,
+            Note {
+                id: id.clone(),
+                content: s,
+                created: now(),
+                title: String::new(),
+                category: String::new(),
+                pinned: false,
+            },
+        );
         Some(id)
     }
     pub fn collect(&mut self, s: String, owned: bool, hang: bool) -> bool {
@@ -480,7 +585,7 @@ impl State {
             .collect();
         self.texts
             .iter()
-            .filter(|n| n.created > 0 && n.created < cutoff)
+            .filter(|n| !n.pinned && n.created > 0 && n.created < cutoff)
             .map(|n| Item::Note(n.id.clone()))
             .chain(self.images.iter().filter(|p| self.owned.contains(*p)).filter_map(|p| {
                 let created = Path::new(p).file_stem()?.to_str()?.strip_prefix("截图_")?.parse::<u64>().ok()?;
@@ -558,6 +663,13 @@ impl State {
             *w = (*w).clamp(1, 48)
         }
         self.pen_color = self.pen_color.min(5);
+        self.pick_format = self.pick_format.min(3);
+        self.pen_custom = self.pen_custom.map(|c| c | 0xff000000);
+        self.stroke_style = self.stroke_style.min(2);
+        self.recent_colors.truncate(6);
+        for c in &mut self.recent_colors {
+            *c |= 0xff000000;
+        }
         self.rod_gap = self.rod_gap.clamp(26, 64);
         self.rack_opacity = self.rack_opacity.clamp(35, 100);
         self.appearance = self.appearance.min(2);
@@ -658,6 +770,8 @@ impl State {
         if import {
             // 通过备份导入时不继承自动清理，需在本机重新选择。
             state.retention_days = 0;
+            // 未完成截图的保存授权只在本机生效，不能由备份开启。
+            state.draft_enabled = false;
             state.screenshots.extend(state.owned.drain());
             let base = now();
             for (i, scene) in state.scenes.iter_mut().enumerate() {
@@ -756,7 +870,14 @@ impl State {
                 .next()
                 .and_then(|n| n.parse().ok())
                 .unwrap_or_else(now);
-            s.texts.push(Note { id: string(&t["Id"]), content: string(&t["Content"]), created });
+            s.texts.push(Note {
+                id: string(&t["Id"]),
+                content: string(&t["Content"]),
+                created,
+                title: String::new(),
+                category: String::new(),
+                pinned: false,
+            });
         }
         let mut work: Vec<_> = array(&v["Workspaces"]).iter().collect();
         if work.is_empty() {
@@ -842,6 +963,9 @@ impl State {
         old.collect_text = self.collect_text;
         old.update_notice = self.update_notice;
         old.watch = self.watch;
+        old.daily_backup = self.daily_backup;
+        old.draft_enabled = self.draft_enabled;
+        old.clip_exclusions.clone_from(&self.clip_exclusions);
         if start == 0 {
             old.validate()?;
             return Ok(old);
@@ -984,8 +1108,11 @@ mod tests {
         for i in 0..SHORTCUTS.len() {
             state.set_hotkey(i, (65 + i as u32, 6))
         }
+        state.draft_enabled = true;
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!State::read(&file, true).unwrap().draft_enabled);
         let restored = State::read(&file, false).unwrap();
+        assert!(restored.draft_enabled);
         assert_eq!(restored.toolbar, state.toolbar);
         for i in 0..SHORTCUTS.len() {
             assert_eq!(restored.hotkey(i), (65 + i as u32, 6))

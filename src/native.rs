@@ -573,6 +573,25 @@ pub fn recycle(file: &str) -> bool {
         SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0 && !Path::new(file).exists()
     }
 }
+/// 颜色对话框用 BGR，画布使用 ARGB。颜色历史独立保存在当前用户的偏好里。
+pub fn pick_ink(h: HWND, ink: u32, recent: &[u32]) -> Option<u32> {
+    let swap = |n: u32| ((n & 255) << 16) | (n & 0xff00) | ((n >> 16) & 255);
+    let mut colors = [0xffffffu32; 16];
+    for (cell, &color) in colors.iter_mut().zip(recent) {
+        *cell = swap(color)
+    }
+    unsafe {
+        let mut chooser = CHOOSECOLORW {
+            lStructSize: size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: h,
+            rgbResult: swap(ink),
+            lpCustColors: colors.as_mut_ptr(),
+            Flags: CC_RGBINIT | CC_FULLOPEN,
+            ..zeroed()
+        };
+        (ChooseColorW(&mut chooser) != 0).then(|| 0xff000000 | swap(chooser.rgbResult))
+    }
+}
 pub fn choose(save: bool, ext: &str) -> Option<String> {
     unsafe {
         let mut buf = vec![0u16; 32768];
@@ -979,6 +998,17 @@ unsafe fn bytes<T>(v: &[T]) -> &[u8] {
 fn own() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PicRope.OwnClipboard")) }
 }
+/// 纯文本入口不把复制的文件列表误转为路径，也不读取图片数据。
+pub fn plain_text() -> Option<String> {
+    unsafe {
+        let _guard = clipboard(null_mut())?;
+        if IsClipboardFormatAvailable(CF_HDROP as u32) != 0 || IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 {
+            return None;
+        }
+        let text = unicode(&block_data(GetClipboardData(CF_UNICODETEXT as u32), 4_000_002)?);
+        (!text.is_empty()).then_some(text)
+    }
+}
 pub fn copy_text(owner: HWND, s: &str) -> bool {
     unsafe {
         let Some(_lock) = clipboard(owner) else { return false };
@@ -1267,6 +1297,7 @@ pub enum Collected {
 }
 pub fn clipboard_read(
     sequence: u32,
+    excluded: Vec<String>,
     pictures: bool,
     text: bool,
 ) -> io::Result<std::thread::JoinHandle<Option<Collected>>> {
@@ -1275,7 +1306,7 @@ pub fn clipboard_read(
             return None;
         }
         let result = if sequence == GetClipboardSequenceNumber() {
-            read_clip(true, pictures, text).map(|clip| match clip {
+            read_clip_filtered(true, pictures, text, &excluded).map(|clip| match clip {
                 Clip::Image(img) => Collected::Image(img.w, img.h, img.pixels().to_vec()),
                 Clip::Text(s) => Collected::Text(s),
             })
@@ -1287,8 +1318,18 @@ pub fn clipboard_read(
     })
 }
 pub fn read_clip(auto: bool, pictures: bool, text: bool) -> Option<Clip> {
+    read_clip_filtered(auto, pictures, text, &[])
+}
+/// 在锁定同一份剪贴板后核对来源，避免先复制正文再判定排除应用。
+fn read_clip_filtered(auto: bool, pictures: bool, text: bool, excluded: &[String]) -> Option<Clip> {
     unsafe {
         let lock = clipboard(null_mut())?;
+        if auto && !excluded.is_empty() {
+            let source = clipboard_app();
+            if source.is_empty() || excluded.iter().any(|v| v.eq_ignore_ascii_case(&source)) {
+                return None;
+            }
+        }
         let has = |n| IsClipboardFormatAvailable(n) != 0;
         if auto && (has(own()) || has(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")))) {
             return None;
