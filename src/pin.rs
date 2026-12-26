@@ -38,6 +38,7 @@ pub struct Pin {
     pub group: usize,
     pub scene: u64,
     pub snapshot: Option<u64>,
+    pub placement: Option<Placement>,
     pub smooth: bool,
     pub sample: Option<u32>,
     image_bounds: Area,
@@ -83,6 +84,7 @@ impl Pin {
             group,
             scene: 0,
             snapshot: None,
+            placement: None,
             smooth: true,
             sample: None,
             image_bounds: Area::default(),
@@ -618,7 +620,9 @@ pub fn release_mouse() {
 pub struct SavedPin {
     pub scene: u64,
     pub group: usize,
-    snapshot: u64,
+    pub(super) snapshot: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<Placement>,
     label: Option<String>,
     x: i32,
     y: i32,
@@ -753,6 +757,7 @@ pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin
             scene: p.scene,
             group: p.group,
             snapshot: p.snapshot.unwrap(),
+            placement: p.placement,
             label: None,
             x: a.x,
             y: a.y,
@@ -859,6 +864,7 @@ pub fn restore(
         p.smooth = row.smooth.unwrap_or(true);
         p.scene = row.scene;
         p.snapshot = Some(row.snapshot);
+        p.placement = row.placement;
         p.scale = row.scale.clamp(0.001, max);
         p.alpha = row.alpha.clamp(40, 255);
         p.mini = row.mini;
@@ -873,4 +879,263 @@ pub fn restore(
         pins.push(p)
     }
     Ok((group, pins))
+}
+
+// 仅保存用户主动记忆的位置，不保存原文、不复制第二份图像。贴图关闭后布局随快照一起移除。
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone)]
+pub struct Placement {
+    x: i32,
+    y: i32,
+    scale: f32,
+    alpha: u8,
+    mini: bool,
+    locked: bool,
+    visible: bool,
+}
+impl Pin {
+    pub fn remember_position(&mut self) {
+        let r = pos(self.hwnd);
+        self.placement = Some(Placement {
+            x: r.x,
+            y: r.y,
+            scale: self.scale,
+            alpha: self.alpha,
+            mini: self.mini,
+            locked: self.position_locked,
+            visible: unsafe { IsWindowVisible(self.hwnd) != 0 },
+        })
+    }
+    pub fn recall_position(&mut self) -> io::Result<()> {
+        if let Some(info) = self.placement {
+            let work = screen(info.x, info.y, true).0;
+            move_to(self.hwnd, info.x.clamp(work.x, work.x + work.w - 1), info.y.clamp(work.y, work.y + work.h - 1));
+            self.scale = info.scale.clamp(0.001, (4096. / self.img.w.max(self.img.h) as f32).max(0.001));
+            self.alpha = info.alpha.max(40);
+            self.mini = info.mini;
+            self.position_locked = info.locked;
+            self.draw(false)?;
+            let r = pos(self.hwnd);
+            move_to(
+                self.hwnd,
+                info.x.clamp(work.x, (work.x + work.w - r.w).max(work.x)),
+                info.y.clamp(work.y, (work.y + work.h - r.h).max(work.y)),
+            );
+            self.visible(info.visible);
+        }
+        Ok(())
+    }
+}
+
+impl crate::desk::Ui {
+    pub(super) fn pin_panel(&mut self, c: &mut Canvas, s: &crate::model::State) {
+        let group = s.rack().active_group.unwrap_or_default().min(s.rack().groups.len() - 1);
+        let hot = self.hot;
+        let mut b = |c: &mut Canvas, a, r, t: &str, active| button(c, &mut self.hits, a, r, t, active, hot);
+        b(c, Act::PinOp(0), rect(420, 28, 175, 35), &format!("{}  ▾", s.rack().groups[group]), false);
+        b(c, Act::PinOp(1), rect(606, 28, 144, 35), "布局与分组…", false);
+        b(
+            c,
+            Act::PinOp(2),
+            rect(205, 97, 100, 33),
+            if self.pin_count > 0 && self.pin_count == self.chosen_pins.len() {
+                "取消全选"
+            } else {
+                "全选本组"
+            },
+            false,
+        );
+        b(c, Act::PinOp(3), rect(312, 97, 111, 33), "记住布局", false);
+        b(c, Act::PinOp(4), rect(430, 97, 111, 33), "恢复布局", false);
+        if self.index > 0 {
+            b(c, Act::PinOp(5), rect(637, 97, 71, 33), "上一页", false)
+        }
+        if self.index + 1 < self.pin_count.div_ceil(6) {
+            b(c, Act::PinOp(6), rect(716, 97, 73, 33), "下一页", false)
+        }
+        c.text(&format!("共 {} 张", self.pin_count), rect(546, 97, 87, 33), 13, MUTED, false, true);
+        if self.pin_count == 0 {
+            c.text("当前组没有贴图", rect(204, 254, 584, 44), 18, INK, true, true);
+            b(c, Act::Pin, rect(319, 319, 169, 38), "贴出剪贴板", true);
+            b(c, Act::Go(crate::desk::Page::Images), rect(505, 319, 169, 38), "去图片篮子", false);
+            return;
+        }
+        for (i, t) in ["显示", "隐藏", "锁定", "解锁", "透明度", "关闭…"].iter().enumerate() {
+            b(c, Act::PinOp(7 + i), rect(204 + i as i32 * 99, 506, 91, 34), t, i == 0 && !self.chosen_pins.is_empty())
+        }
+        for (j, (key, img, info)) in self.pin_cards.iter().enumerate() {
+            let r = rect(205 + j as i32 % 3 * 198, 143 + j as i32 / 3 * 161, 188, 151);
+            let a = Act::CheckPin(*key);
+            let on = self.chosen_pins.contains(key);
+            let locate = Act::LocatePin(*key);
+            c.rounded(r, 11, if on || hot == a { BLUE } else { HAIR });
+            c.rounded(r.inset(if on { 2 } else { 1 }), 10, if on { PALE } else { WHITE });
+            c.blit(img, rect(r.x + 8, r.y + 9, r.w - 16, 101).fit(img.w, img.h));
+            c.rounded(rect(r.x + 8, r.y + 8, 23, 23), 6, if on { BLUE } else { HAIR });
+            if on {
+                c.stroke(&[(r.x + 13, r.y + 19), (r.x + 18, r.y + 24), (r.x + 26, r.y + 14)], 2., WHITE)
+            }
+            c.text(info, rect(r.x + 9, r.y + 115, 116, 29), 12, INK, false, false);
+            self.hits.push((r, a));
+            button(c, &mut self.hits, locate, rect(r.x + 126, r.y + 114, 54, 29), "定位", false, hot)
+        }
+        c.text(
+            &format!("已选 {} 张    ·    按住 Shift 拖动贴图，可一起移动本组未锁定的可见贴图", self.chosen_pins.len()),
+            rect(205, 469, 582, 29),
+            12,
+            MUTED,
+            false,
+            false,
+        )
+    }
+}
+
+impl crate::App {
+    /// 仅为当前组可见的一页生成小图。使用窗口句柄作为本次会话的选择标识，关闭中间一张不会选错下一张。
+    pub(super) fn update_pin_panel(&mut self) -> io::Result<()> {
+        let scene = self.s.rack().id;
+        let rows: Vec<_> =
+            self.pins.iter().filter(|p| !p.preview && p.scene == scene && p.group == self.group).collect();
+        self.ui.pin_count = rows.len();
+        self.ui.index = self.ui.index.min(rows.len().saturating_sub(1) / 6);
+        self.ui.chosen_pins.retain(|key| rows.iter().any(|p| p.hwnd as usize == *key));
+        self.ui.pin_cards.clear();
+        for (i, p) in rows.iter().enumerate().skip(self.ui.index * 6).take(6) {
+            let pic = Canvas::thumbnail(p.img.pixels(), p.img.w as usize, p.img.area(), rect(0, 0, 342, 204))?;
+            let status = if unsafe { IsWindowVisible(p.hwnd) == 0 } {
+                "隐藏"
+            } else if p.position_locked {
+                "锁定"
+            } else {
+                "可见"
+            };
+            let info = format!("{} · {status} · {}%", i + 1, (u16::from(p.alpha) * 100 + 127) / 255);
+            self.ui.pin_cards.push((p.hwnd as usize, pic, info));
+        }
+        Ok(())
+    }
+
+    pub(super) fn pin_panel_action(&mut self, a: Act) -> io::Result<()> {
+        let scene = self.s.rack().id;
+        match a {
+            Act::CheckPin(key) => {
+                if !self.ui.chosen_pins.remove(&key) {
+                    self.ui.chosen_pins.insert(key);
+                }
+                return self.paint();
+            }
+            Act::LocatePin(key) => {
+                if let Some(p) = self
+                    .pins
+                    .iter_mut()
+                    .find(|p| p.hwnd as usize == key && !p.preview && p.scene == scene && p.group == self.group)
+                {
+                    p.visible(true);
+                    p.pass(false);
+                    p.draw(false)?;
+                    let h = p.hwnd;
+                    self.close();
+                    show(h, true);
+                    self.dirty_pins();
+                    return Ok(());
+                }
+            }
+            Act::PinOp(0) => {
+                let options: Vec<_> = self
+                    .s
+                    .rack()
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (i as u32 + 1, s.as_str(), i == self.group))
+                    .collect();
+                let k = popup(self.h, &options);
+                if k != 0 {
+                    self.select_group(k as usize - 1)?;
+                    self.ui.index = 0
+                }
+            }
+            Act::PinOp(1) => self.manage_pins()?,
+            Act::PinOp(2) => {
+                self.ui.chosen_pins = if self.ui.chosen_pins.len() == self.ui.pin_count {
+                    Default::default()
+                } else {
+                    self.pins
+                        .iter()
+                        .filter(|p| p.scene == scene && p.group == self.group && !p.preview)
+                        .map(|p| p.hwnd as usize)
+                        .collect()
+                };
+            }
+            Act::PinOp(5) => self.ui.index = self.ui.index.saturating_sub(1),
+            Act::PinOp(6) => self.ui.index += 1,
+            Act::PinOp(n) => {
+                let ids: Vec<_> = self
+                    .pins
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        !p.preview
+                            && p.scene == scene
+                            && p.group == self.group
+                            && (n == 3
+                                || n == 4 && p.placement.is_some()
+                                || n > 6 && self.ui.chosen_pins.contains(&(p.hwnd as usize)))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if ids.is_empty() {
+                    self.flash(match n {
+                        3 => "当前组没有贴图",
+                        4 => "本组没有保存的布局",
+                        _ => "请先勾选贴图",
+                    });
+                    return Ok(());
+                }
+                if n == 12
+                    && !confirm(&format!("关闭所选 {} 张贴图？仅保留最近关闭的一张供恢复，源文件会保留。", ids.len()))
+                {
+                    return Ok(());
+                }
+                let alpha = if n == 11 {
+                    let Some(v) = input("统一设置不透明度 · 16 至 100%", "85", false) else { return Ok(()) };
+                    let n = v
+                        .trim()
+                        .trim_end_matches('%')
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|v| (16..=100).contains(v))
+                        .ok_or_else(|| io::Error::other("请输入 16 至 100 的整数"))?;
+                    ((n * 255 + 50) / 100) as u8
+                } else {
+                    255
+                };
+                crate::records::log(&self.root, &format!("整理贴图 操作={n} 数量={}", ids.len()));
+                self.dirty_pins();
+                for i in ids.into_iter().rev() {
+                    let p = &mut self.pins[i];
+                    match n {
+                        3 => p.remember_position(),
+                        4 => p.recall_position()?,
+                        7 | 8 => p.visible(n == 7),
+                        9 | 10 => p.position_locked = n == 9,
+                        11 => {
+                            p.alpha = alpha;
+                            p.draw(false)?
+                        }
+                        12 => self.pin_action(i, Act::Close)?,
+                        _ => {}
+                    }
+                }
+                if n == 3 {
+                    self.save_pins();
+                    if !self.pins_dirty {
+                        self.flash("已记住本组贴图布局")
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.update_pin_panel()?;
+        self.paint()
+    }
 }

@@ -31,15 +31,40 @@ pub const CHANGE: u32 = WM_APP + 6;
 pub const DROP: u32 = WM_APP + 7;
 pub const CANCEL_DRAG: u32 = WM_APP + 8;
 pub const PANEL_CLASS: *const u16 = w!("ClothesRack.Rust.2");
+pub const OUTSIDE_SHOT: u32 = WM_APP + 35;
+
+/// 卡片存活期间只接收鼠标按下事件，既不拦截输入也不记录按键和轨迹。
+pub fn shot_input(hwnd: HWND, on: bool) -> io::Result<()> {
+    use windows_sys::Win32::UI::Input::*;
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd } else { null_mut() },
+    };
+    if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 pub fn error(msg: &str) {
     unsafe {
-        MessageBoxW(null_mut(), wide(msg).as_ptr(), w!("晾衣架 · Rust"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        MessageBoxW(
+            null_mut(),
+            wide(&crate::lang::label(msg)).as_ptr(),
+            wide(&crate::lang::label("晾衣架 · Rust")).as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_TOPMOST,
+        );
     }
 }
 pub fn confirm(s: &str) -> bool {
     unsafe {
-        MessageBoxW(null_mut(), wide(s).as_ptr(), w!("晾衣架"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST)
-            == IDYES
+        MessageBoxW(
+            null_mut(),
+            wide(&crate::lang::label(s)).as_ptr(),
+            wide(&crate::lang::label("晾衣架")).as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
+        ) == IDYES
     }
 }
 pub fn cursor() -> (i32, i32) {
@@ -344,6 +369,33 @@ pub fn icon() -> HICON {
 }
 unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isize {
     let event = match m {
+        WM_INPUT => {
+            use windows_sys::Win32::UI::Input::*;
+            let mut data: RAWINPUT = zeroed();
+            let mut size = size_of::<RAWINPUT>() as u32;
+            if GetRawInputData(
+                b as HRAWINPUT,
+                RID_INPUT,
+                (&mut data as *mut RAWINPUT).cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            ) != u32::MAX
+                && data.header.dwType == RIM_TYPEMOUSE
+                && u32::from(data.data.mouse.Anonymous.Anonymous.usButtonFlags)
+                    & (RI_MOUSE_LEFT_BUTTON_DOWN
+                        | RI_MOUSE_RIGHT_BUTTON_DOWN
+                        | RI_MOUSE_MIDDLE_BUTTON_DOWN
+                        | RI_MOUSE_BUTTON_4_DOWN
+                        | RI_MOUSE_BUTTON_5_DOWN)
+                    != 0
+            {
+                let (x, y) = cursor();
+                if !pos(h).hit(x, y) {
+                    PostMessageW(h, OUTSIDE_SHOT, 0, 0);
+                }
+            }
+            return DefWindowProcW(h, m, a, b);
+        }
         WM_CLOSE => SHUT,
         WM_CLIPBOARDUPDATE => RECLIP,
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -469,7 +521,7 @@ pub fn tray(h: HWND, icon: HICON, add: bool) -> bool {
             hIcon: icon,
             ..zeroed()
         };
-        let tip = wide("晾衣架 · Rust");
+        let tip = wide(&crate::lang::label("晾衣架 · Rust"));
         n.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &n) != 0
     }
@@ -520,7 +572,7 @@ pub fn append_commands(menu: HMENU, items: &[(u32, &str, bool)]) {
             MF_STRING
         };
         unsafe {
-            AppendMenuW(menu, flags, id as usize, wide(&title.replace('&', "&&")).as_ptr());
+            AppendMenuW(menu, flags, id as usize, wide(&crate::lang::label(title).replace('&', "&&")).as_ptr());
         }
     }
 }
@@ -528,7 +580,9 @@ pub fn append_commands(menu: HMENU, items: &[(u32, &str, bool)]) {
 pub fn append_group(root: HMENU, title: &str, rows: &[(u32, &str, bool)]) -> io::Result<()> {
     let child = unsafe { CreatePopupMenu() };
     if child.is_null()
-        || unsafe { AppendMenuW(root, MF_POPUP, child as usize, wide(&title.replace('&', "&&")).as_ptr()) } == 0
+        || unsafe {
+            AppendMenuW(root, MF_POPUP, child as usize, wide(&crate::lang::label(title).replace('&', "&&")).as_ptr())
+        } == 0
     {
         let err = io::Error::last_os_error();
         unsafe {
@@ -541,6 +595,21 @@ pub fn append_group(root: HMENU, title: &str, rows: &[(u32, &str, bool)]) -> io:
     }
     append_commands(child, rows);
     Ok(())
+}
+/// 收藏正文等动态菜单保留原文，即使其内容恰好与某个界面指令相同。
+pub fn content_menu(owner: HWND, rows: &[(u32, &str, bool)]) -> u32 {
+    let menu = unsafe { CreatePopupMenu() };
+    for &(id, label, checked) in rows {
+        unsafe {
+            AppendMenuW(
+                menu,
+                if checked { MF_CHECKED } else { MF_STRING },
+                id as usize,
+                wide(&label.replace('&', "&&")).as_ptr(),
+            );
+        }
+    }
+    show_menu(owner, menu)
 }
 pub fn popup(owner: HWND, items: &[(u32, &str, bool)]) -> u32 {
     let menu = unsafe { CreatePopupMenu() };
@@ -628,7 +697,8 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
         let filter = wide(match ext {
             "json" => "配置文件\0*.json\0",
             "txt" => "文本文件\0*.txt\0",
-            "png" => "PNG 图片（保留透明）\0*.png\0JPEG 图片（白底）\0*.jpg;*.jpeg\0BMP 图片（白底）\0*.bmp\0",
+            "pdf"=>"PDF 文档\0*.pdf\0",
+            "png" => "PNG 图片（保留透明）\0*.png\0JPEG 图片（白底）\0*.jpg;*.jpeg\0BMP 图片（白底）\0*.bmp\0无损 WebP\0*.webp\0",
             _ => "所有文件\0*.*\0",
         });
         let suffix = wide(ext);
@@ -653,6 +723,7 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
             path.set_extension(match ofn.nFilterIndex {
                 2 => "jpg",
                 3 => "bmp",
+                4 => "webp",
                 _ => "png",
             });
             if path.exists() && !confirm(&format!("{} 已存在，确认替换？", path.display())) {
@@ -683,7 +754,7 @@ pub fn directory() -> Option<String> {
     }
 }
 /// 交由 Windows Shell 生成标准文件拖放对象。只允许复制，外部应用取消时原挂件和文件保持原状。
-pub fn drag_out(path: &str) -> io::Result<()> {
+pub fn drag_out(path: &str, right: bool, cancel: Option<(Area, Area)>) -> io::Result<bool> {
     unsafe {
         type Obj = *mut std::ffi::c_void;
         let iid = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
@@ -705,13 +776,9 @@ pub fn drag_out(path: &str) -> io::Result<()> {
         if result < 0 {
             return Err(io::Error::other("无法准备文件拖放"));
         }
-        let mut effect = 0;
-        let result = SHDoDragDrop(null_mut(), data, null_mut(), DROPEFFECT_COPY, &mut effect);
+        let result = crate::transfer::send(data, right, cancel.unwrap_or_default());
         release(data);
-        if result < 0 {
-            return Err(io::Error::other("目标程序不接受此文件"));
-        }
-        Ok(())
+        result
     }
 }
 pub fn drop_files(a: usize) -> (POINT, Vec<String>) {
@@ -753,7 +820,7 @@ pub fn week_start() -> String {
     }
     date(crate::model::now().saturating_sub(u64::from((local.wDayOfWeek + 6) % 7) * 86400000))
 }
-fn local_time(ms: u64) -> SYSTEMTIME {
+pub fn local_time(ms: u64) -> SYSTEMTIME {
     unsafe {
         let t = ms.saturating_mul(10000).saturating_add(116444736000000000);
         let src = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
@@ -848,7 +915,7 @@ fn tidy_json(source: &str) -> Result<String, &'static str> {
     Ok(out)
 }
 /// 整理后的文字留在原生编辑框，使用可撤销替换，只有用户确认后才交给保存流程。
-fn tidy_note(source: &str, choice: u32) -> Result<String, &'static str> {
+pub fn tidy_note(source: &str, choice: u32) -> Result<String, &'static str> {
     let value = match choice {
         1 => source.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\r\n"),
         2 => {
@@ -905,7 +972,7 @@ pub fn edit_dialog(
         let frame = CreateWindowExW(
             WS_EX_TOOLWINDOW | if record_keys || note { 0 } else { WS_EX_TOPMOST },
             w!("STATIC"),
-            wide(title).as_ptr(),
+            wide(&crate::lang::label(title)).as_ptr(),
             WS_CAPTION | WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
             area.x + (area.w - w) / 2,
             area.y + (area.h - h) / 2,
@@ -957,11 +1024,23 @@ pub fn edit_dialog(
             0,
             w!("BUTTON"),
             if read_only {
-                w!("关闭")
+                if crate::lang::english() {
+                    w!("Close")
+                } else {
+                    w!("关闭")
+                }
             } else if note {
-                w!("保存并复制")
+                if crate::lang::english() {
+                    w!("Save+copy")
+                } else {
+                    w!("保存并复制")
+                }
             } else {
-                w!("确定")
+                if crate::lang::english() {
+                    w!("OK")
+                } else {
+                    w!("确定")
+                }
             },
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             r.right - 7 * pad,
@@ -979,7 +1058,7 @@ pub fn edit_dialog(
             CreateWindowExW(
                 0,
                 w!("BUTTON"),
-                w!("取消"),
+                if crate::lang::english() { w!("Cancel") } else { w!("取消") },
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 r.right - if note { 21 } else { 14 } * pad,
                 r.bottom - 3 * pad,
@@ -995,7 +1074,7 @@ pub fn edit_dialog(
             CreateWindowExW(
                 0,
                 w!("BUTTON"),
-                w!("仅保存"),
+                if crate::lang::english() { w!("Save only") } else { w!("仅保存") },
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 r.right - 14 * pad,
                 r.bottom - 3 * pad,
@@ -1013,7 +1092,7 @@ pub fn edit_dialog(
             CreateWindowExW(
                 0,
                 w!("BUTTON"),
-                w!("整理文字…"),
+                if crate::lang::english() { w!("Clean up…") } else { w!("整理文字…") },
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 pad,
                 r.bottom - 3 * pad,
@@ -1235,23 +1314,30 @@ pub fn file_list(paths: &[&str]) -> Vec<u8> {
     v
 }
 pub fn copy_image(owner: HWND, image: &Canvas, path: Option<&str>) -> bool {
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    copy_ready(owner, image, path, image.png().ok().as_deref(), sequence)
+}
+/// 大图可提前在后台编码，写入时持有系统剪贴板再核对序号，避免覆盖用户刚复制的内容。
+pub fn copy_ready(owner: HWND, image: &Canvas, path: Option<&str>, png: Option<&[u8]>, sequence: u32) -> bool {
     unsafe {
         let bmp = image.bitmap();
         if bmp.is_null() {
             return false;
         }
-        let png = image.png().ok();
         let Some(_lock) = clipboard(owner) else {
             DeleteObject(bmp);
             return false;
         };
-        if EmptyClipboard() == 0 || SetClipboardData(CF_BITMAP as u32, bmp).is_null() {
+        if GetClipboardSequenceNumber() != sequence
+            || EmptyClipboard() == 0
+            || SetClipboardData(CF_BITMAP as u32, bmp).is_null()
+        {
             DeleteObject(bmp);
             return false;
         }
         put(own(), &[1]);
         if let Some(data) = png {
-            put(RegisterClipboardFormatW(w!("PNG")), &data);
+            put(RegisterClipboardFormatW(w!("PNG")), data);
         }
         if let Some(path) = path {
             put(CF_HDROP as u32, &file_list(&[path]));
@@ -1332,11 +1418,15 @@ fn html_body(bytes: &[u8]) -> String {
         .replace("&#39;", "'")
         .replace("&amp;", "&")
 }
-fn clipboard_app() -> String {
+pub fn clipboard_app() -> String {
+    unsafe { window_app(GetClipboardOwner()) }
+}
+/// 只读取进程文件名，场景和分流均不记录窗口标题及路径。
+pub fn window_app(window: HWND) -> String {
     unsafe {
         use windows_sys::Win32::System::Threading::*;
         let mut pid = 0;
-        GetWindowThreadProcessId(GetClipboardOwner(), &mut pid);
+        GetWindowThreadProcessId(window, &mut pid);
         if pid == 0 {
             return String::new();
         }

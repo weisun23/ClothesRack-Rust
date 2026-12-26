@@ -27,6 +27,9 @@
 /Imported/
 *.bundle
 /selected-draft*.png
+/ocr.json
+/ocr.json.tmp
+/ClothesRack.json
 /Captures/
 /Pins/
 /Backups/

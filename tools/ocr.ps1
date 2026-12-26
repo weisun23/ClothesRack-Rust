@@ -15,6 +15,40 @@ function Wait-RackOcr($op,[Type]$type) {
     if(!$task.Wait(12000)){throw 'OCR timeout'}
     $task.Result
 }
+# 选区经匿名管道送入识别引擎，不把屏幕或识别内容写入临时文件。
+if($env:CLOTHESRACK_OCR_WIDTH){
+    $width=[int]$env:CLOTHESRACK_OCR_WIDTH
+    $height=[int]$env:CLOTHESRACK_OCR_HEIGHT
+    $null=[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    $null=[Windows.Graphics.Imaging.BitmapPixelFormat,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    $null=[Windows.Graphics.Imaging.BitmapAlphaMode,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    if($width -lt 1 -or $height -lt 1 -or [long]$width*$height -gt 16777216){throw 'Invalid selection'}
+    $inputStream=[Console]::OpenStandardInput()
+    $pixels=[byte[]]::new($width*$height*4)
+    $offset=0
+    while($offset -lt $pixels.Length){
+        $count=$inputStream.Read($pixels,$offset,$pixels.Length-$offset)
+        if(!$count){throw 'Incomplete selection'}
+        $offset+=$count
+    }
+    $buffer=[System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($pixels)
+    $bitmap=[Windows.Graphics.Imaging.SoftwareBitmap]::CreateCopyFromBuffer($buffer,[Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,$width,$height,[Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)
+    try {
+        $result=Wait-RackOcr ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+        $rows=@(foreach($row in $result.Lines){
+            $words=@(foreach($word in $row.Words){
+                $r=$word.BoundingRect
+                @{text=$word.Text;x=[int]$r.X;y=[int]$r.Y;w=[int]$r.Width;h=[int]$r.Height}
+            })
+            @{text=$row.Text;words=$words}
+        })
+        [Console]::WriteLine((ConvertTo-Json -InputObject $rows -Depth 6 -Compress))
+    } finally {
+        $bitmap.Dispose()
+        $inputStream.Dispose()
+    }
+    exit 0
+}
 while($null -ne ($line=[Console]::ReadLine())){
     $stream=$null
     $bitmap=$null

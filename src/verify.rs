@@ -456,6 +456,128 @@ fn verify_color() -> io::Result<()> {
             app.ed.is_none() && IsClipboardFormatAvailable(bitmap) != 0 && IsClipboardFormatAvailable(unicode) == 0,
             "Ctrl+C 未复制截图",
         )?;
+        // 所有拖出动作都从真实挂架的命中矩形开始，只在独立窗口站读写剪贴板。
+        let original = app.s.clone();
+        let demo = qr_sample()?;
+        let path = records::save_picture(&app.root, &demo)?;
+        let item = Item::Image(path.clone());
+        app.s.collect(path.clone(), true, true);
+        app.open(Page::Rack)?;
+        app.timer(PULSE, 0);
+        app.slide = None;
+        app.paint()?;
+        let rect_for = |app: &App| {
+            app.ui
+                .hits
+                .iter()
+                .find_map(|&(r, a)| match a {
+                    Act::Card(row, i) if app.s.rack().rods[row].items[i] == item => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let start = rect_for(&app);
+        let (cx, cy) = (start.x + start.w / 2, start.y + start.h / 2);
+        let limit = desk::drag_limit(&app.s, (app.area.h as f32 / app.dpi).floor() as i32);
+        let mouse = |app: &mut App, msg, x, y| app.mouse(&MSG { hwnd: app.h, message: msg, ..zeroed() }, x, y);
+        let finish = |app: &mut App| -> io::Result<()> {
+            let until = Instant::now() + Duration::from_secs(20);
+            while app.file_job.is_some() && Instant::now() < until {
+                app.poll_files()?;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert_ok(app.file_job.is_none(), "异步拖出超时")
+        };
+        let seq = GetClipboardSequenceNumber();
+        for stop in 0..3 {
+            mouse(&mut app, WM_RBUTTONDOWN, cx, cy)?;
+            mouse(&mut app, WM_MOUSEMOVE, cx, limit + 85)?;
+            assert_ok(app.ui.motion.is_some() && app.pins.is_empty(), "拖动过程中提前创建贴图")?;
+            if stop == 0 {
+                app.key(27)?;
+                mouse(&mut app, WM_RBUTTONUP, cx, cy)?;
+            } else {
+                let (tx, ty) = if stop == 1 { (cx, cy) } else { (40, limit - 21) };
+                mouse(&mut app, WM_MOUSEMOVE, tx, ty)?;
+                if stop == 2 {
+                    app.paint()?;
+                    app.frame.as_ref().unwrap().save(&app.root.join("拖出取消.png"))?
+                }
+                mouse(&mut app, WM_RBUTTONUP, tx, ty)?;
+            }
+            assert_ok(
+                app.ui.motion.is_none()
+                    && app.down.is_none()
+                    && app.pins.is_empty()
+                    && GetClipboardSequenceNumber() == seq,
+                "取消拖出产生副作用",
+            )?;
+        }
+        mouse(&mut app, WM_RBUTTONDOWN, cx, cy)?;
+        mouse(&mut app, WM_MOUSEMOVE, cx, limit + 110)?;
+        mouse(&mut app, WM_RBUTTONUP, cx, limit + 110)?;
+        finish(&mut app)?;
+        assert_ok(
+            app.pins.len() == 1
+                && !app.pins[0].preview
+                && app.pins[0].img.pixels() == demo.pixels()
+                && GetClipboardSequenceNumber() == seq,
+            "右键拖出未贴图或覆盖剪贴板",
+        )?;
+        app.pin_action(0, Act::Destroy)?;
+        app.s.drag_actions = [1, 2];
+        app.open(Page::Rack)?;
+        app.timer(PULSE, 0);
+        app.slide = None;
+        app.paint()?;
+        mouse(&mut app, WM_RBUTTONDOWN, cx, cy)?;
+        mouse(&mut app, WM_MOUSEMOVE, cx, limit + 75)?;
+        assert_ok(GetClipboardSequenceNumber() == seq, "右键复制在松手前写入")?;
+        mouse(&mut app, WM_RBUTTONUP, cx, limit + 75)?;
+        finish(&mut app)?;
+        assert_ok(
+            IsClipboardFormatAvailable(bitmap) != 0
+                && GetClipboardSequenceNumber() != seq
+                && app.s.rack().locate(&item).is_some()
+                && Path::new(&path).is_file(),
+            "拖出复制丢失来源或未写入",
+        )?;
+        app.open(Page::Rack)?;
+        app.timer(PULSE, 0);
+        app.slide = None;
+        app.paint()?;
+        let initial = app.s.rack().rods.clone();
+        mouse(&mut app, WM_LBUTTONDOWN, cx, cy)?;
+        mouse(&mut app, WM_MOUSEMOVE, cx, limit + 95)?;
+        mouse(&mut app, WM_MOUSEMOVE, 180, 35)?;
+        mouse(&mut app, WM_LBUTTONUP, 180, 35)?;
+        assert_ok(
+            app.pins.is_empty() && app.s.rack().rods == initial && app.file_job.is_none(),
+            "左键从架外拖回误触发贴图或排序",
+        )?;
+        mouse(&mut app, WM_LBUTTONDOWN, cx, cy)?;
+        mouse(&mut app, WM_MOUSEMOVE, cx, limit + 75)?;
+        mouse(&mut app, WM_LBUTTONUP, cx, limit + 75)?;
+        finish(&mut app)?;
+        assert_ok(app.pins.len() == 1 && app.pins[0].item.as_ref() == Some(&item), "左键映射贴图未执行")?;
+        app.pin_action(0, Act::Destroy)?;
+        app.s.rack_mut().temporary.push(model::Temporary { item: item.clone(), start: now(), until: 0 });
+        app.copy(&item)?;
+        assert_ok(copy_text(app.h, "刚复制的其他内容"), "模拟外部剪贴板写入失败")?;
+        finish(&mut app)?;
+        assert_ok(
+            paste() == "刚复制的其他内容" && app.s.rack().locate(&item).is_some(),
+            "过时的图片覆盖了新剪贴板或取下挂件",
+        )?;
+        app.copy(&item)?;
+        finish(&mut app)?;
+        assert_ok(
+            app.s.rack().locate(&item).is_none() && app.s.images.contains(&path) && Path::new(&path).exists(),
+            "使用后取下误删原件或未取下",
+        )?;
+        app.s = original;
+        writeln!(report, "通过 左右键拖出独立配置、右键贴图、移动不复制、Esc、拖回与取消区、原挂件和外部原件保留")?;
+
         assert_ok(OpenClipboard(app.h) != 0, "不能关闭测试剪贴板")?;
         let cleared = GetClipboardOwner() == app.h && EmptyClipboard() != 0;
         CloseClipboard();
@@ -481,8 +603,12 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     assert_ok(thread != 0 && unsafe { GetThreadDesktop(thread) } == desk, "桌面隔离失败")?;
     writeln!(report, "创建隐藏窗口 {:?}，初始工作集与私有提交量 KiB {:?}", t.elapsed(), memory())?;
     // 联网验收仅在显式传参时运行。按旧版检查和下载，绝不启动安装器。
-    if std::env::args_os().nth(2).is_some_and(|arg| arg == "--update-test") {
-        let result = update::check(true, "2.0.0").task.join().map_err(|_| io::Error::other("检查更新线程异常"))??;
+    if std::env::args_os().nth(2).is_some_and(|arg| arg == "--update-test" || arg == "--public-test") {
+        let result = if std::env::args_os().nth(2).is_some_and(|arg| arg == "--public-test") {
+            update::from_page("2.0.0", &std::sync::atomic::AtomicBool::new(false))?
+        } else {
+            update::check(true, "2.0.0").task.join().map_err(|_| io::Error::other("检查更新线程异常"))??
+        };
         let update::ResultItem::Found(release) = result else { return Err(io::Error::other("未发现新版本")) };
         writeln!(report, "识别正式版 {} 匿名访问={}", release.tag, release.public)?;
         let n = update::verify_first_chunk(&root, &release)?;
@@ -526,6 +652,52 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         img.clear(WHITE);
         img.text("截图识别   2026", rect(12, 10, 666, 150), 68, INK, true, true);
         img.text("Simple English", rect(12, 159, 666, 119), 56, INK, true, true);
+        let mut table = Canvas::new(750, 250)?;
+        table.clear(WHITE);
+        for (i, (left, right)) in [("合成示例", "2026"), ("本机离线", "3690")].iter().enumerate() {
+            let y = 10 + i as i32 * 110;
+            table.text(left, rect(15, y, 280, 95), 42, INK, true, false);
+            table.text(right, rect(455, y, 241, 95), 42, INK, true, false);
+        }
+        let result = records::recognize_selection(table.pixels().to_vec(), table.w, table.h, true)?;
+        assert_ok(
+            result.text.contains("\t2026") && result.text.contains("\t3690") && result.text.lines().count() == 2,
+            "选区表格未还原行列",
+        )?;
+        let mut redacted = Canvas::new(750, 250)?;
+        redacted.clear(WHITE);
+        redacted.text("138 0000 0000", rect(16, 30, 700, 100), 54, INK, true, false);
+        let result = records::recognize_selection(redacted.pixels().to_vec(), redacted.w, redacted.h, false)?;
+        assert_ok(!result.masks.is_empty(), "手机号码示例未识别遮挡位置")?;
+        writeln!(report, "通过 匿名管道选区识别、中文行列位置和模拟号码遮挡")?;
+        let mut frozen = Canvas::new(1024, 650)?;
+        frozen.clear(WHITE);
+        frozen.overlay(&redacted, 100, 40);
+        let mut editor = Editor::new(frozen, false);
+        editor.area = rect(100, 40, 750, 250);
+        app.show_editor(editor, rect(0, 0, 1024, 650), 1.)?;
+        let wait_result = |app: &App| -> io::Result<()> {
+            let until = Instant::now() + Duration::from_secs(40);
+            while app.selection_job.as_ref().is_some_and(|job| !job.is_finished()) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(15))
+            }
+            assert_ok(app.selection_job.as_ref().is_some_and(|job| job.is_finished()), "未从选区识别快捷键收到结果")
+        };
+        app.key(89)?;
+        wait_result(&app)?;
+        app.ed.as_mut().unwrap().area.x += 3;
+        app.poll_selection()?;
+        assert_ok(app.ed.as_ref().unwrap().flash.contains("选区已变化"), "旧选区识别覆盖了当前画面")?;
+        app.ed.as_mut().unwrap().area.x -= 3;
+        app.edit_action(Act::Cover)?;
+        wait_result(&app)?;
+        app.poll_selection()?;
+        assert_ok(app.ed.as_ref().unwrap().export()?.pixels().contains(&0xff192030), "编辑器没有实际遮挡文本")?;
+        app.frame.as_ref().unwrap().save(&root.join("自动遮挡.png"))?;
+        app.edit_action(Act::UndoMark)?;
+        assert_ok(app.ed.as_ref().unwrap().export()?.pixels() == redacted.pixels(), "撤销遮挡后未还原原图")?;
+        app.close();
+        writeln!(report, "通过 Y 区域识别、旧选区丢弃、自动遮挡及逐像素撤销")?;
         let path = root.join("识别 样本.png");
         img.save(&path)?;
         let file = path.to_string_lossy().into_owned();
@@ -635,7 +807,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.s.collect(file, true, true);
     }
     for name in ["工作资料", "常用工具"] {
-        app.s.rack_mut().rods.push(Rod { name: name.into(), items: vec![], pull_locked: false })
+        app.s.rack_mut().rods.push(Rod { rule: String::new(), name: name.into(), items: vec![], pull_locked: false })
     }
     let files = app.s.images.clone();
     for (i, p) in files.iter().enumerate() {
@@ -701,14 +873,14 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     )?;
     app.close();
     app.s = saved;
-    app.undo = None;
+    app.invalidate_undo();
     app.save()?;
     writeln!(report, "通过 批量挂载满额保留未挂项和换杆重试")?;
     // 直接枚举 Windows 子菜单，不打开用户桌面，也不执行任何命令。
     for active in [false, true] {
         if active {
             app.paste_queue.push_back("sample".into());
-            app.undo = Some(app.s.clone());
+            app.remember(app.s.clone());
         }
         let tray = app.build_tray_menu()?;
         let mut ids = std::collections::HashSet::new();
@@ -740,7 +912,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             "托盘临时操作与状态不匹配",
         )?;
     }
-    app.undo = None;
+    app.invalidate_undo();
     app.paste_queue.clear();
     writeln!(report, "通过 原生托盘七个子菜单及撤销、连续粘贴和长图恢复的动态显示")?;
     verify_navigation(&mut app, &mut report)?;
@@ -748,6 +920,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         (Page::Home, "首页"),
         (Page::Settings, "设置"),
         (Page::Themes, "材质"),
+        (Page::Tools, "工具箱"),
         (Page::Images, "图片篮子"),
         (Page::Texts, "文字信封"),
         (Page::Scenes, "场景"),
@@ -785,6 +958,24 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             writeln!(report, "通过 外观页真实挂架常驻、悬停试用和点击持久化")?;
         } else {
             assert_ok(app.theme_rack.is_none(), "离开外观后仍有预览窗口")?;
+        }
+        if page == Page::Tools {
+            for i in [2, 1, 0] {
+                app.action(Act::ToolTab(i))?;
+                let cards = app.ui.hits.iter().filter(|(_, a)| matches!(a, Act::Utility(_))).count();
+                assert_ok(
+                    cards == 12
+                        && app
+                            .ui
+                            .hits
+                            .iter()
+                            .filter(|(_, a)| matches!(a, Act::Utility(_)))
+                            .all(|(r, a)| hit(&app.ui.hits, r.x + r.w / 2, r.y + r.h / 2) == *a),
+                    "工具箱按钮命中不正确",
+                )?;
+                app.frame.as_ref().unwrap().save(&root.join(format!("工具箱-{i}.png")))?;
+            }
+            writeln!(report, "通过 3 组 36 个工具的显示及命中")?;
         }
         if page == Page::Texts {
             assert_ok(
@@ -933,7 +1124,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             writeln!(report, "通过 设置搜索跳转、挂架预览、滑动保存、Esc 取消和单项重置")?;
             // 在隔离窗口使用模拟下载计数，检查进度和系统禁用提示，无需修改真实自启选项。
             let (tx, rx) = std::sync::mpsc::channel();
+            app.ui.checking = true;
             app.updates = Some(update::Job {
+                cancelled: Default::default(),
                 manual: false,
                 progress: Some((
                     root.join("download-test"),
@@ -949,13 +1142,21 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             app.poll_update()?;
             assert_ok(app.ui.update_percent == Some(48), "更新进度计数异常")?;
             app.frame.as_ref().unwrap().save(&root.join("更新与自启示例.png"))?;
+            app.check_update(true);
+            assert_ok(
+                app.updates.as_ref().is_some_and(|j| j.cancelled.load(std::sync::atomic::Ordering::Relaxed)),
+                "取消下载未发出停止信号",
+            )?;
             tx.send(()).map_err(|_| io::Error::other("测试更新任务已退出"))?;
             let until = Instant::now() + Duration::from_secs(3);
             while app.updates.is_some() && Instant::now() < until {
                 app.poll_update()?;
                 std::thread::yield_now()
             }
-            assert_ok(app.updates.is_none() && app.ui.update_percent.is_none(), "更新完成后残留进度")?;
+            assert_ok(
+                app.updates.is_none() && app.ui.update_percent.is_none() && app.ui.update_status.contains("取消下载"),
+                "更新取消后残留进度或未提示取消",
+            )?;
             app.ui.startup_disabled = false;
             app.ui.update_status.clear();
             writeln!(report, "通过 模拟下载计数、完成清理和启动禁用提示")?;
@@ -998,6 +1199,36 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             writeln!(report, "通过 混合搜索全选仅用于挂载，不开放批量删除和清记录")?;
         }
     }
+    let original_language = app.s.language;
+    app.s.language = 1;
+    for (page, name) in [
+        (Page::Home, "home"),
+        (Page::Tools, "tools"),
+        (Page::Settings, "settings"),
+        (Page::Themes, "materials"),
+        (Page::Images, "images"),
+    ] {
+        app.open(page)?;
+        settle_thumbs(&mut app)?;
+        if page == Page::Settings {
+            for i in 0..desk::TABS.len() {
+                app.preference_page(i)?;
+                app.frame.as_ref().unwrap().save(&root.join(format!("en-settings-{i}.png")))?;
+            }
+        }
+        app.frame.as_ref().unwrap().save(&root.join(format!("en-{name}.png")))?;
+    }
+    assert_ok(
+        lang::english()
+            && lang::label("工具箱") == "Tools"
+            && desk::settings_matches("preview").iter().any(|v| v.1 == Act::Switch(6)),
+        "英文词表或设置搜索异常",
+    )?;
+    let text = desk::text_pin("工具箱")?;
+    app.s.language = original_language;
+    app.open(Page::Rack)?;
+    assert_ok(desk::text_pin("工具箱")?.pixels() == text.pixels(), "界面语言改变了贴图原文")?;
+    writeln!(report, "通过 中英文界面、双语设置搜索、贴图原文逐像素一致")?;
     app.ui.row = 0;
     app.timer(PULSE, 0);
     app.s.rod_gap = 43;
@@ -1065,9 +1296,13 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     assert_ok(app.s.rack().locate(&item) == Some((1, 0)), "跨杆插入失败")?;
     app.action(Act::Undo)?;
     assert_ok(app.s.rack().locate(&item) == Some((0, 0)), "撤销失败")?;
+    app.action(Act::Redo)?;
+    assert_ok(app.s.rack().locate(&item) == Some((1, 0)), "重做挂载顺序错误")?;
+    app.action(Act::Undo)?;
+    assert_ok(app.s.rack().locate(&item) == Some((0, 0)), "再次撤销失败")?;
     let before = app.s.clone();
     let line_x = 211;
-    let line_y = model::height(7, 0, line_x as f32 / (app.area.w as f32 / app.dpi), 0.5, 0., app.s.rod_gap) as i32;
+    let line_y = model::height(7, 0, line_x as f32 / (app.area.w as f32 / app.dpi), 0.5, 0., app.s.spacing()) as i32;
     for (msg, y) in
         [(WM_LBUTTONDOWN, line_y), (WM_MOUSEMOVE, line_y + 260), (WM_MOUSEMOVE, line_y + 4), (WM_LBUTTONUP, line_y + 4)]
     {
@@ -1125,7 +1360,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     app.frame.as_ref().unwrap().save(&root.join("截图标注.png"))?;
     app.close();
     assert_ok(unsafe { IsWindowVisible(app.h) } == 0 && app.frame.is_none(), "收起未释放画布")?;
-    writeln!(report, "通过 8 种材质、下拉对齐、跨杆插入、撤销、提醒开关、贴图与旋转、编辑和收起。")?;
+    writeln!(report, "通过 12 种材质、下拉对齐、跨杆插入、撤销、提醒开关、贴图与旋转、编辑和收起。")?;
     parity(&mut app, &root, &item, &mut report)?;
     app.ui.clear_thumbs();
     let prior = app.s.clone();
@@ -1208,7 +1443,9 @@ fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         }
         Ok(())
     };
-    for page in [Page::Images, Page::Texts, Page::Search, Page::Home, Page::Scenes, Page::Themes, Page::Settings] {
+    for page in
+        [Page::Images, Page::Texts, Page::Search, Page::Home, Page::Scenes, Page::Themes, Page::Tools, Page::Settings]
+    {
         click(app, Act::Go(page))?;
         assert_ok(app.frame.as_ref().unwrap().pixels().as_ptr() == buffer, "导航切换时重新分配了窗口画布")?;
         if pos(app.h) != base {
@@ -1260,7 +1497,7 @@ fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         }
     }
     writeln!(report, "通过 主窗口缩放手柄命中、取消、85% 切页记忆及双击恢复")?;
-    for tab in [1, 2, 0, 7, 4, 5, 8, 6, 3, 1] {
+    for tab in [1, 2, 0, 7, 4, 5, 8, 6, 3, 9, 1] {
         click(app, Act::Preferences(tab))?;
         assert_ok(pos(app.h) == base && app.theme_rack.is_some() == (tab == 1), "切换设置分类后位置或预览异常")?;
     }
@@ -1290,7 +1527,7 @@ fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     app.save()?;
     writeln!(
         report,
-        "通过 七个侧栏页面与九个设置分类切换，窗口保持 {} × {}，贴边预览避让、重开记忆与快速搜索独立",
+        "通过 八个侧栏页面与十个设置分类切换，窗口保持 {} × {}，贴边预览避让、重开记忆与快速搜索独立",
         base.w, base.h
     )
 }
@@ -1325,6 +1562,46 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     app.frame.as_ref().unwrap().save(&root.join("实时搜索.png"))?;
     app.open(Page::Images)?;
     settle_thumbs(app)?;
+    assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::ImageTools), "图片工具入口缺失")?;
+    let sources: Vec<_> = app.ui.list.iter().take(2).map(|it| it.path().to_owned()).collect();
+    app.start_files(sources.clone(), files::Task::Compare)?;
+    let until = Instant::now() + Duration::from_secs(15);
+    while app.file_job.is_some() && Instant::now() < until {
+        pump(app, 40)?
+    }
+    assert_ok(app.ui.comparison.is_some(), "双图对比没有打开")?;
+    for k in 0..4 {
+        app.action(Act::Compare(k))?;
+        app.frame.as_ref().unwrap().save(&root.join(format!("对比-{k}.png")))?;
+        if k == 2 {
+            let area = app.ui.hits.iter().find(|(_, a)| *a == Act::Compare(10)).unwrap().0;
+            let mid = area.y + area.h / 2;
+            let mouse =
+                |app: &mut App, msg, x| app.mouse(&MSG { message: msg, hwnd: app.h, ..unsafe { zeroed() } }, x, mid);
+            mouse(app, WM_LBUTTONDOWN, area.x + area.w / 2)?;
+            let before = records::fingerprint(app.frame.as_ref().unwrap());
+            let steps = if std::env::var_os("CLOTHESRACK_VERIFY_FRAMES").is_some() { 42 } else { 4 };
+            for j in 0..steps {
+                let t = j as f32 / steps as f32 * std::f32::consts::TAU;
+                let x = area.x + (area.w as f32 * (0.5 + t.sin() * 0.43)) as i32;
+                mouse(app, WM_MOUSEMOVE, x)?;
+                if j == steps / 4 {
+                    assert_ok(before != records::fingerprint(app.frame.as_ref().unwrap()), "拖动对比滑块未改变画面")?
+                }
+                if steps > 4 {
+                    app.frame.as_ref().unwrap().save(&root.join(format!("滑动-{j:02}.png")))?
+                }
+            }
+            mouse(app, WM_LBUTTONUP, area.x + area.w / 2)?;
+            assert_ok(app.down.is_none(), "滑块松开仍然捕获鼠标")?;
+        }
+    }
+    app.action(Act::Compare(6))?;
+    app.action(Act::Compare(9))?;
+    app.key(27)?;
+    assert_ok(app.ui.comparison.is_none() && app.ui.page == Page::Images, "退出对比没有回到篮子")?;
+    files::verify_export(root, &sources)?;
+    writeln!(report, "通过 双图联动、差异高亮、按 Esc 返回与合成图片离线导出")?;
     let item = app.ui.list[5].clone();
     app.action(Act::Star(5))?;
     assert_ok(app.ui.list[0] == item && records::load(root)?.favorites.contains(&item), "收藏未置顶或持久化")?;
@@ -1370,6 +1647,44 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     assert_ok(app.pins.iter().all(|p| unsafe { IsWindowVisible(p.hwnd) == 0 }), "一键收纳仍有可见贴图")?;
     app.pins_command(1)?;
     assert_ok(app.pins.iter().all(|p| unsafe { IsWindowVisible(p.hwnd) != 0 }), "显示当前组未找回贴图")?;
+    app.open(Page::Pins)?;
+    app.action(Act::PinOp(2))?;
+    assert_ok(app.ui.chosen_pins.len() == 3 && app.ui.pin_cards.len() == 3, "管理页全选错误")?;
+    app.frame.as_ref().unwrap().save(&root.join("贴图管理.png"))?;
+    app.action(Act::PinOp(3))?;
+    app.action(Act::PinOp(9))?;
+    app.action(Act::PinOp(8))?;
+    assert_ok(
+        app.pins.iter().all(|p| p.position_locked && unsafe { IsWindowVisible(p.hwnd) == 0 }),
+        "批量锁定和隐藏失败",
+    )?;
+    app.action(Act::PinOp(4))?;
+    assert_ok(
+        app.pins.iter().all(|p| !p.position_locked && unsafe { IsWindowVisible(p.hwnd) != 0 }),
+        "恢复本组布局失败",
+    )?;
+    writeln!(report, "通过 贴图管理缩略图、全选、锁定、隐藏和布局还原")?;
+    files::verify_archive(app)?;
+    writeln!(report, "通过 包含三张贴图和原始图片的迁移包、编号映射与布局回读")?;
+    app.pins[1].visible(false);
+    let prior_focus = app.s.focus_until;
+    app.present_mode()?;
+    app.action(Act::Go(Page::Home))?;
+    app.event(&MSG { hwnd: app.h, message: WM_TIMER, wParam: LATER, ..unsafe { zeroed() } })?;
+    assert_ok(
+        app.s.presenting
+            && app.ui.page == Page::Hidden
+            && app.pins.iter().all(|p| unsafe { IsWindowVisible(p.hwnd) == 0 }),
+        "演示中泄露贴图或延时截图",
+    )?;
+    app.present_mode()?;
+    assert_ok(
+        !app.s.presenting
+            && app.s.focus_until == prior_focus
+            && app.pins.iter().enumerate().all(|(i, p)| unsafe { (IsWindowVisible(p.hwnd) != 0) == (i != 1) }),
+        "演示后未还原先前状态",
+    )?;
+    writeln!(report, "通过 演示模式阻止延时截图、隐藏全部贴图并按原状态恢复")?;
     app.pins.clear();
     app.save_pins();
     writeln!(report, "通过 多图等比平铺、左对齐、顶对齐、收纳和恢复")?;
@@ -1432,7 +1747,7 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     let state = app.s.clone();
     let row_event =
         |app: &mut App, message, x, y| app.mouse(&MSG { hwnd: app.h, message, ..unsafe { zeroed() } }, x, y);
-    let y = model::height(app.s.theme, 0, 0.5, 0.5, 0., app.s.rod_gap) as i32;
+    let y = model::height(app.s.theme, 0, 0.5, 0.5, 0., app.s.spacing()) as i32;
     let center = (app.area.w as f32 / app.dpi / 2.) as i32;
     row_event(app, WM_LBUTTONDOWN, center, y)?;
     assert_ok(!app.pulling, "已锁定杆仍在下拉")?;
@@ -1561,6 +1876,54 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     app.event(&MSG { hwnd: app.h, message: WM_TIMER, wParam: SHOT, ..unsafe { zeroed() } })?;
     writeln!(report, "通过 截图卡片悬停暂停、过期计时忽略、移出后关闭")?;
     assert_ok(unsafe { IsWindow(h) } == 0, "截图预览残留")?;
+    let previous = (app.s.shot_seconds, app.s.shot_outside);
+    app.s.shot_seconds = 1;
+    app.s.shot_outside = true;
+    app.show_shot(&img, first.path(), None)?;
+    let h = app.shot.as_ref().unwrap().0;
+    // 不构造伪造设备句柄，也不操作真实桌面。验收事件路由和窗口队列，保证快速点击不依赖轮询。
+    assert_ok(!app.event(&MSG { hwnd: h, message: WM_INPUT, ..unsafe { zeroed() } })?, "通知截断原始鼠标消息")?;
+    app.event(&MSG { hwnd: h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } })?;
+    app.timer(PULSE, 0);
+    assert_ok(unsafe { PostMessageW(h, OUTSIDE_SHOT, 0, 0) != 0 }, "外部点击消息入队失败")?;
+    pump(app, 75)?;
+    assert_ok(app.shot.is_none() && !app.shot_listening && unsafe { IsWindow(h) } == 0, "卡片悬停时外部点击未释放")?;
+    writeln!(report, "通过 原始鼠标消息转发、停用轮询后队列短点击及通知窗口销毁")?;
+    app.s.shot_outside = false;
+    for round in 0..3 {
+        app.show_shot(&img, first.path(), None)?;
+        let h = app.shot.as_ref().unwrap().0;
+        app.event(&MSG { hwnd: h, message: OUTSIDE_SHOT, ..unsafe { zeroed() } })?;
+        assert_ok(
+            app.shot.is_some() && app.shot_until.is_some_and(|t| t <= Instant::now() + Duration::from_secs(1)),
+            "通知配置未应用",
+        )?;
+        app.event(&MSG { hwnd: h, message: windows_sys::Win32::UI::Controls::WM_MOUSELEAVE, ..unsafe { zeroed() } })?;
+        if round == 1 {
+            app.timer(SHOT, 0);
+            app.timer(PULSE, 0)
+        }
+        if round == 2 {
+            for _ in 0..240 {
+                unsafe {
+                    PostMessageW(app.h, WM_NULL, 0, 0);
+                }
+            }
+        }
+        pump(app, 1220)?;
+        writeln!(
+            report,
+            "卡片计时复核 剩余毫秒={:?} 指针位于卡片内={}",
+            app.shot_until.map(|t| t.saturating_duration_since(Instant::now()).as_millis()),
+            app.shot.as_ref().is_some_and(|(h, _, _)| {
+                let (x, y) = cursor();
+                pos(*h).hit(x, y)
+            })
+        )?;
+        assert_ok(app.shot.is_none(), "1 秒到时未关闭")?;
+    }
+    (app.s.shot_seconds, app.s.shot_outside) = previous;
+    writeln!(report, "通过 截图通知外部点击、停留时长、悬停移开与资源回收")?;
     writeln!(
         report,
         "通过 行内中文搜索、收藏置顶与筛选、Shift 区间多选、预览过期结果保护、滚轮换图、操作栏显隐和截图操作卡"
@@ -1594,7 +1957,7 @@ fn stability(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         app.slide = None;
         settle_thumbs(app)?;
         let x = 211;
-        let y = model::height(app.s.theme, 0, x as f32 * app.dpi / app.area.w as f32, 0.5, 0., app.s.rod_gap) as i32;
+        let y = model::height(app.s.theme, 0, x as f32 * app.dpi / app.area.w as f32, 0.5, 0., app.s.spacing()) as i32;
         let mouse = |app: &mut App, message, y| app.mouse(&MSG { hwnd: app.h, message, ..unsafe { zeroed() } }, x, y);
         mouse(app, WM_LBUTTONDOWN, y)?;
         assert_ok(app.pulling, "未命中下拉区域")?;
@@ -1629,7 +1992,7 @@ fn stability(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     }
     writeln!(
         report,
-        "通过 16 轮预热和 200 轮八种材质切换、窗口开合、下拉拖回、回弹停帧、预览销毁，共用时 {:.1} 秒",
+        "通过 16 轮预热和 200 轮十二种材质切换、窗口开合、下拉拖回、回弹停帧、预览销毁，共用时 {:.1} 秒",
         start.elapsed().as_secs_f64()
     )
 }
@@ -2122,6 +2485,7 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     app.open(Page::Images)?;
     let selected: std::collections::HashSet<_> = [plain.clone(), item.path().to_owned()].into_iter().collect();
     let simulated = |success| Recycling {
+        dirty: 0,
         basket: true,
         items: vec![],
         selected: selected.clone(),
@@ -2176,6 +2540,18 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
             && fs::read(&plain)? == original,
         "回收结算越界或漏项",
     )?;
+    let mut failed = simulated(false);
+    failed.stopped = true;
+    failed.dirty = 1;
+    failed.total = 2;
+    failed.finished = 1;
+    app.s.tags.insert(addition.clone(), "结算检查".into());
+    app.recycling = Some(failed);
+    wait(app)?;
+    assert_ok(
+        records::load(root)?.tags.get(&addition).is_some_and(|v| v == "结算检查"),
+        "停止且末项失败时未保存已完成记录",
+    )?;
     writeln!(report, "通过 模拟回收成功、失败、关窗停止、锁定选择、手动原件与新增项保护，未操作系统回收站")?;
     let mut scene = Scene::new("动画验收".into());
     scene.id = app.s.scenes.iter().map(|s| s.id).max().unwrap() + 1;
@@ -2199,12 +2575,12 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     app.s.rack_mut().place(file.clone(), 0, 2);
     let current = app.s.rack().rods[0].items.clone();
     assert_ok(current.len() == 3 && current.iter().all(|it| !app.s.can_recycle(root, it)), "清空样本不安全")?;
-    for theme in [1, 5, 6, 7] {
+    for theme in [1, 5, 6, 7, 8, 9, 10, 11] {
         app.s.theme = theme;
         app.paint()?;
         let w = app.area.w as f32 / app.dpi;
         let x = 180;
-        let y = model::height(theme, 0, x as f32 / w, 0.5, 0., app.s.rod_gap) as i32;
+        let y = model::height(theme, 0, x as f32 / w, 0.5, 0., app.s.spacing()) as i32;
         for (msg, py) in [(WM_LBUTTONDOWN, y), (WM_MOUSEMOVE, y + 216), (WM_LBUTTONUP, y + 216)] {
             let m = MSG { hwnd: app.h, message: msg, ..unsafe { zeroed() } };
             app.mouse(&m, x, py)?
@@ -2263,6 +2639,7 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
     assert_ok(app.drag_entered.is_none() && unsafe { IsWindowVisible(app.h) } == 0, "取消拖入后接收带仍显示")?;
     app.s.theme = 6;
     app.s.rack_mut().rods.push(Rod {
+        rule: String::new(),
         name: "目标杆".into(),
         pull_locked: false,
         items: vec![Item::Link("https://example.org/last".into())],
@@ -2721,7 +3098,7 @@ fn verify_snip(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<
     app.ed.as_mut().unwrap().pointer = (x, y);
     writeln!(report, "通过 N 连续标注、三个序号逐步撤销与原选区像素复核")?;
     app.edit_action(Act::Mark(5))?;
-    for action in [Act::Ink, Act::Recent(0), Act::Stroke, Act::More, Act::Copy] {
+    for action in [Act::Ink, Act::Recent(0), Act::Stroke, Act::More, Act::Copy, Act::Ocr] {
         let b = button(app, action)?;
         assert_ok(hit(&app.ui.hits, b.x + b.w / 2, b.y + b.h / 2) == action, "紧凑模式下工具命中错误")?;
     }

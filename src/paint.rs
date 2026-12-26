@@ -34,16 +34,20 @@ mod gif_test {
         let original = dir.join("原件.png");
         img.save(&original).unwrap();
         let bytes = fs::read(&original).unwrap();
-        for (ext, magic) in
-            [("png", &b"\x89PNG"[..]), ("jpg", &b"\xff\xd8"[..]), ("jpeg", &b"\xff\xd8"[..]), ("bmp", &b"BM"[..])]
-        {
+        for (ext, magic) in [
+            ("png", &b"\x89PNG"[..]),
+            ("jpg", &b"\xff\xd8"[..]),
+            ("jpeg", &b"\xff\xd8"[..]),
+            ("bmp", &b"BM"[..]),
+            ("webp", &b"RIFF"[..]),
+        ] {
             let path = dir.join(format!("副本.{ext}"));
             fs::write(&path, b"fixture").unwrap();
             img.save_copy(&path, original.to_str()).unwrap();
             assert!(fs::read(&path).unwrap().starts_with(magic));
             let decoded = Canvas::load(&path.to_string_lossy(), 32768).unwrap();
             assert_eq!(decoded.area(), img.area());
-            if ext == "png" {
+            if matches!(ext, "png" | "webp") {
                 assert_eq!(decoded.pixels(), img.pixels())
             } else {
                 assert_eq!(decoded.pixels()[0], WHITE)
@@ -452,12 +456,17 @@ impl Canvas {
     }
     /// 用户另存与内部 PNG 快照分开处理，先在目标目录完成编码，再原子替换，失败时保留原文件。
     pub fn save_copy(&self, path: &Path, source: Option<&str>) -> io::Result<()> {
+        self.save_quality(path, source, 94)
+    }
+    /// 压缩只影响有损 JPG。WebP 使用内置无损编码，保留透明通道。
+    pub fn save_quality(&self, path: &Path, source: Option<&str>, mut quality: u32) -> io::Result<()> {
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
         let encoder = match ext.as_str() {
             "png" => &PNG,
             "jpg" | "jpeg" => &JPEG,
             "bmp" => &BMP,
-            _ => return Err(io::Error::other("请选择 PNG、JPEG 或 BMP 图片格式")),
+            "webp" => &PNG,
+            _ => return Err(io::Error::other("请选择 PNG、JPEG、BMP 或 WebP")),
         };
         if let Some(file) = source {
             let same = Path::new(file)
@@ -473,6 +482,24 @@ impl Canvas {
         let temp = dir.join(format!(".clothesrack-{}-{}.tmp", std::process::id(), crate::model::now()));
         fs::File::create_new(&temp)?;
         let result = (|| {
+            if ext == "webp" {
+                check(self.w <= 16383 && self.h <= 16383)?;
+                let mut bytes = Vec::with_capacity(self.pixels().len() * 4);
+                for &p in self.pixels() {
+                    let a = p >> 24;
+                    let channel = |shift: u32| {
+                        (((p >> shift) & 255) * 255 + a / 2).checked_div(a).unwrap_or_default().min(255) as u8
+                    };
+                    bytes.extend([channel(16), channel(8), channel(0), a as u8]);
+                }
+                let file = fs::OpenOptions::new().write(true).truncate(true).open(&temp)?;
+                image_webp::WebPEncoder::new(&file)
+                    .encode(&bytes, self.w as u32, self.h as u32, image_webp::ColorType::Rgba8)
+                    .map_err(io::Error::other)?;
+                file.sync_all()?;
+                drop(file);
+                return fs::rename(&temp, path);
+            }
             let mut flat;
             // JPEG 和普通 BMP 没有可靠的透明通道，按白色背景合成，避免透明像素变黑。
             let output = if ext == "png" {
@@ -483,7 +510,7 @@ impl Canvas {
                 flat.overlay(self, 0, 0);
                 &flat
             };
-            let mut quality = 94u32;
+            quality = quality.clamp(1, 100);
             let params = EncoderParameters {
                 Count: 1,
                 Parameter: [EncoderParameter {
@@ -531,6 +558,31 @@ impl Canvas {
     }
     /// 同一次解码读取原始尺寸，避免鼠标悬停时重新打开原件。
     pub fn load_size(path: &str, limit: i32, max_pixels: u64) -> io::Result<(Self, u32, u32)> {
+        if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("webp")) {
+            let mut decoder =
+                image_webp::WebPDecoder::new(io::BufReader::new(fs::File::open(path)?)).map_err(io::Error::other)?;
+            let (w, h) = decoder.dimensions();
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels.min(80_000_000) || limit <= 0 {
+                return Err(io::Error::other("WebP 图片尺寸超限"));
+            }
+            decoder.set_memory_limit(384 * 1024 * 1024);
+            let size = decoder.output_buffer_size().ok_or_else(|| io::Error::other("WebP 尺寸无效"))?;
+            let mut buf = vec![0u8; size];
+            decoder.read_image(&mut buf).map_err(io::Error::other)?;
+            let n = if decoder.has_alpha() { 4 } else { 3 };
+            let fit = rect(0, 0, limit.min(w as i32), limit.min(h as i32)).fit(w as i32, h as i32);
+            let mut result = Self::new(fit.w, fit.h)?;
+            let dst = result.data();
+            for (i, p) in dst.iter_mut().enumerate() {
+                let x = (i % fit.w as usize * 2 + 1) * w as usize / (fit.w as usize * 2);
+                let y = (i / fit.w as usize * 2 + 1) * h as usize / (fit.h as usize * 2);
+                let pixel = &buf[(y * w as usize + x) * n..];
+                let alpha = if n == 4 { u32::from(pixel[3]) } else { 255 };
+                let col = |k: usize| (u32::from(pixel[k]) * alpha + 127) / 255;
+                *p = alpha << 24 | col(0) << 16 | col(1) << 8 | col(2);
+            }
+            return Ok((result, w, h));
+        }
         unsafe {
             let mut b = null_mut();
             if GdipCreateBitmapFromFile(wide(path).as_ptr(), &mut b) != 0 {
@@ -914,6 +966,12 @@ impl Canvas {
         }
     }
     pub fn text(&mut self, text: &str, r: Area, px: i32, color: u32, bold: bool, center: bool) {
+        let label = crate::lang::label(text);
+        let size = if crate::lang::english() && label.len() > 5 { px - (px >= 13) as i32 } else { px };
+        self.literal(&label, r, size, color, bold, center)
+    }
+    /// 用户原文和标注使用独立入口，语言切换不会改变文字内容、字号或导出像素。
+    pub fn literal(&mut self, text: &str, r: Area, px: i32, color: u32, bold: bool, center: bool) {
         unsafe {
             if text.is_empty() || r.w <= 0 || r.h <= 0 {
                 return;
@@ -968,15 +1026,15 @@ impl Canvas {
                 let before = format!("{}{}", if start == 0 { "" } else { "…" }, &prefix[start..]);
                 let width = |s: &str| s.chars().map(|ch| if ch.is_ascii() { 9 } else { 15 }).sum::<i32>();
                 let left = if before.is_empty() { 0 } else { width(&before) + 4 };
-                self.text(&before, rect(r.x, r.y, left, r.h), 14, INK, false, false);
+                self.literal(&before, rect(r.x, r.y, left, r.h), 14, INK, false, false);
                 let w = (width(kw) + 10).min((r.w - left).max(1));
                 self.rounded(
                     rect(r.x + left, r.y + 2, w, (r.h - 4).max(1)),
                     6,
                     if self.dark { 0xff654920 } else { 0xffffedab },
                 );
-                self.text(kw, rect(r.x + left, r.y, w, r.h), 14, INK, true, true);
-                self.text(
+                self.literal(kw, rect(r.x + left, r.y, w, r.h), 14, INK, true, true);
+                self.literal(
                     &line[i + word.len()..],
                     rect(r.x + left + w + 3, r.y, r.w - left - w - 3, r.h),
                     14,
@@ -987,7 +1045,7 @@ impl Canvas {
                 return;
             }
         }
-        self.text(line, r, 14, INK, false, false)
+        self.literal(line, r, 14, INK, false, false)
     }
     pub fn button(&mut self, r: Area, label: &str, active: bool, hover: bool) {
         self.rounded(

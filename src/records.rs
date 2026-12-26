@@ -77,21 +77,33 @@ pub fn copy_legacy_images(source: &Path, archive: &Path, state: &mut State) -> i
     Ok(mapped.len())
 }
 /// 只统计本应用管理的文件，跳过符号链接与目录联接，不遍历挂载的外部目标。
-pub fn usage(root: &Path) -> io::Result<u64> {
+pub fn usage(root: &Path) -> io::Result<[u64; 6]> {
     use std::os::windows::fs::MetadataExt;
-    let mut total = 0;
-    let mut dirs = vec![root.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
+    let mut total = [0; 6];
+    let mut dirs = vec![(root.to_owned(), 5usize)];
+    while let Some((dir, group)) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let m = entry.metadata()?;
             if m.file_attributes() & 0x400 != 0 {
                 continue;
             }
             if m.is_dir() {
-                dirs.push(entry.path())
+                let k = if dir != root {
+                    group
+                } else {
+                    match entry.file_name().to_str().unwrap_or("") {
+                        "Captures" => 0,
+                        "Imported" => 1,
+                        "Pins" => 2,
+                        "Backups" => 3,
+                        "Updates" => 4,
+                        _ => 5,
+                    }
+                };
+                dirs.push((entry.path(), k))
             } else {
-                total += m.len()
+                total[group] += m.len()
             }
         }
     }
@@ -107,6 +119,8 @@ pub fn recognize(paths: Vec<String>, tx: std::sync::mpsc::SyncSender<(String, Op
     let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("找不到 Windows 目录"))?;
     let mut child = Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../tools/ocr.ps1")])
+        .env_remove("CLOTHESRACK_OCR_WIDTH")
+        .env_remove("CLOTHESRACK_OCR_HEIGHT")
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -142,6 +156,203 @@ pub fn recognize(paths: Vec<String>, tx: std::sync::mpsc::SyncSender<(String, Op
     }
     Ok(())
 }
+
+/// 识别时只传选区的 BGRA 和尺寸。工作线程走匿名管道，未授权的选区不会经过磁盘或索引。
+#[derive(serde::Deserialize)]
+struct Word {
+    text: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+#[derive(serde::Deserialize)]
+struct Line {
+    text: String,
+    words: Vec<Word>,
+}
+pub struct Recognized {
+    pub text: String,
+    pub masks: Vec<crate::Area>,
+}
+pub fn recognize_selection(pixels: Vec<u32>, w: i32, h: i32, table: bool) -> io::Result<Recognized> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    if w <= 0 || h <= 0 || w > 4096 || h > 4096 || pixels.len() != (w * h) as usize {
+        return Err(io::Error::other("识别选区无效"));
+    }
+    let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("找不到 Windows 目录"))?;
+    let mut child = Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../tools/ocr.ps1")])
+        .env("CLOTHESRACK_OCR_WIDTH", w.to_string())
+        .env("CLOTHESRACK_OCR_HEIGHT", h.to_string())
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Windows 为小端，画布内存原生就是 WinRT 需要的预乘 BGRA。
+    let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
+    let written = child.stdin.take().unwrap().write_all(bytes);
+    drop(pixels);
+    let output = child.wait_with_output()?;
+    if !output.status.success() || written.is_err() || output.stdout.len() > 16 * 1024 * 1024 {
+        return Err(io::Error::other("本机选区识别失败，请检查 Windows 文字识别语言包"));
+    }
+    let lines: Vec<Line> = serde_json::from_slice(&output.stdout).map_err(|_| io::Error::other("识别结果无效"))?;
+    let raw = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\r\n");
+    let mut words: Vec<_> = lines.into_iter().flat_map(|l| l.words).collect();
+    words.retain(|v| v.w > 0 && v.h > 0 && v.x >= 0 && v.y >= 0 && v.x < w && v.y < h && v.w <= w && v.h <= h);
+    words.sort_unstable_by_key(|v| v.y + v.h / 2);
+    let mut rows: Vec<Vec<Word>> = vec![];
+    for word in words {
+        let same = rows.last().is_some_and(|row| {
+            let a = &row[0];
+            (word.y + word.h / 2 - a.y - a.h / 2).abs() <= a.h.max(word.h) / 2
+        });
+        if !same {
+            rows.push(vec![])
+        }
+        rows.last_mut().unwrap().push(word);
+    }
+    let mut masks = vec![];
+    let mut cells = vec![];
+    for row in &mut rows {
+        row.sort_by_key(|v| v.x);
+        let joined = row.iter().map(|v| v.text.as_str()).collect::<String>();
+        if private_line(&joined) {
+            let x = row.iter().map(|v| v.x).min().unwrap().saturating_sub(5).max(0);
+            let y = row.iter().map(|v| v.y).min().unwrap().saturating_sub(4).max(0);
+            let right = row.iter().map(|v| v.x + v.w).max().unwrap() + 5;
+            let bottom = row.iter().map(|v| v.y + v.h).max().unwrap() + 4;
+            masks.push(crate::rect(x, y, right.min(w) - x, bottom.min(h) - y));
+        }
+        if !table {
+            continue;
+        }
+        let mut parts: Vec<(i32, String)> = vec![];
+        let mut end = 0;
+        for v in row {
+            let gap = v.x - end;
+            if parts.is_empty() || gap > v.h.max(8) {
+                parts.push((v.x, String::new()))
+            } else if gap > v.h / 5 && v.text.is_ascii() {
+                parts.last_mut().unwrap().1.push(' ');
+            }
+            parts.last_mut().unwrap().1.push_str(&v.text);
+            end = v.x + v.w;
+        }
+        cells.push(parts);
+    }
+    // 使用列最完整的一行作参照，空缺处补制表符，保留后续列的位置。
+    let text = if table {
+        let cols =
+            cells.iter().max_by_key(|r| r.len()).map(|r| r.iter().map(|p| p.0).collect::<Vec<_>>()).unwrap_or_default();
+        cells
+            .into_iter()
+            .map(|row| {
+                let mut out = Vec::new();
+                for (x, mut text) in row {
+                    while out.len() + 1 < cols.len() && x > (cols[out.len()] + cols[out.len() + 1]) / 2 {
+                        out.push(String::new())
+                    }
+                    if text.trim_start().starts_with(['=', '-', '+', '@']) {
+                        text.insert(0, '\'')
+                    }
+                    out.push(text)
+                }
+                out.resize(cols.len().max(out.len()), String::new());
+                out.join("\t")
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    } else {
+        raw
+    };
+    Ok(Recognized { text, masks })
+}
+
+fn private_line(s: &str) -> bool {
+    let text = s.trim().to_ascii_lowercase();
+    if sensitive(&text)
+        || text.contains('@') && text.contains('.')
+        || ["密码", "验证码", "口令", "手机号", "身份证", "password", "secret", "token", "apikey", "verificationcode"]
+            .iter()
+            .any(|p| text.contains(p))
+    {
+        return true;
+    }
+    let mut digits = 0;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+            if digits >= 7 {
+                return true;
+            }
+        } else if !c.is_whitespace() && !matches!(c, '-' | '(' | ')') {
+            digits = 0
+        }
+    }
+    false
+}
+
+type SearchCache = HashMap<String, (u64, u128, String)>;
+fn image_stamp(p: &str) -> Option<(u64, u128)> {
+    let meta = fs::metadata(p).ok()?;
+    let at = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), at))
+}
+/// 索引默认关闭。只缓存仍在篮子中的图片，在重新读取时校验文件大小和最后修改时间。
+pub fn load_ocr(root: &Path, state: &State) -> io::Result<HashMap<String, String>> {
+    let file = root.join("ocr.json");
+    if !state.ocr_cache || !file.try_exists()? {
+        return Ok(HashMap::new());
+    }
+    if fs::metadata(&file)?.len() > 32 * 1024 * 1024 {
+        return Err(io::Error::other("索引超过 32 MiB"));
+    }
+    let allowed: std::collections::HashSet<_> = state.images.iter().collect();
+    let cache: SearchCache = serde_json::from_slice(&fs::read(file)?)?;
+    Ok(cache
+        .into_iter()
+        .filter_map(|(p, (size, time, text))| {
+            (allowed.contains(&p) && image_stamp(&p) == Some((size, time))).then_some((p, text))
+        })
+        .collect())
+}
+pub fn cache_ocr(root: &Path, enabled: bool, values: &HashMap<String, String>) -> io::Result<()> {
+    let file = root.join("ocr.json");
+    let temp = root.join("ocr.json.tmp");
+    if !enabled || values.is_empty() {
+        for path in [file, temp] {
+            if path.try_exists()? {
+                fs::remove_file(path)?
+            }
+        }
+        return Ok(());
+    }
+    let mut budget = 28 * 1024 * 1024usize;
+    let mut cache = SearchCache::new();
+    for (p, text) in values {
+        let size = p.len() + text.len() + 64;
+        if size > budget {
+            break;
+        }
+        if let Some((len, time)) = image_stamp(p) {
+            cache.insert(p.clone(), (len, time, text.clone()));
+            budget -= size;
+        }
+    }
+    let data = serde_json::to_vec(&cache)?;
+    if data.len() > 32 * 1024 * 1024 {
+        return Err(io::Error::other("索引过大"));
+    }
+    fs::write(&temp, data)?;
+    fs::rename(temp, file)
+}
+
 pub fn log(root: &Path, event: &str) {
     let p = root.join("runtime.log");
     if fs::metadata(&p).is_ok_and(|m| m.len() > 1024 * 1024) {
@@ -284,6 +495,12 @@ pub fn restore_records(current: &mut State, old: State) -> (usize, usize, usize)
         }
         if old.screenshots.contains(&path) {
             current.screenshots.insert(path.clone());
+        }
+        if let Some(title) = old.labels.get(&path) {
+            current.labels.insert(path.clone(), title.clone());
+        }
+        if let Some(tag) = old.tags.get(&path) {
+            current.tags.insert(path.clone(), tag.clone());
         }
         current.images.push(path);
         pics += 1;
@@ -537,7 +754,7 @@ mod tests {
         assert!(w.poll(&dir, false).is_empty());
         img.save(&dir.join("专注期间.png")).unwrap();
         assert!(w.poll(&dir, true).is_empty());
-        assert!(usage(&root).unwrap() > 0)
+        assert!(usage(&root).unwrap().iter().sum::<u64>() > 0)
     }
     #[test]
     fn interrupted_first_save() {
@@ -551,6 +768,30 @@ mod tests {
         fs::write(root.join("state.json"), b"{").unwrap();
         assert!(load(&root).is_err());
         assert_eq!(fs::read(root.join("state.json")).unwrap(), b"{");
+    }
+    #[test]
+    fn recognition_cache_is_opt_in_and_discards_changed_images() {
+        let dir = std::env::temp_dir().join(format!("cr-index-{}-{}", std::process::id(), now()));
+        fs::create_dir(&dir).unwrap();
+        let image = dir.join("index.png");
+        let key = image.to_string_lossy().into_owned();
+        fs::write(&image, b"sample").unwrap();
+        let mut s = State { images: vec![key.clone()], ..State::default() };
+        let values = HashMap::from([(key.clone(), "合成".to_string())]);
+        cache_ocr(&dir, false, &values).unwrap();
+        assert!(!dir.join("ocr.json").exists());
+        s.ocr_cache = true;
+        cache_ocr(&dir, true, &values).unwrap();
+        assert_eq!(load_ocr(&dir, &s).unwrap(), values);
+        fs::write(&image, b"replacement").unwrap();
+        assert!(load_ocr(&dir, &s).unwrap().is_empty());
+        cache_ocr(&dir, false, &values).unwrap();
+        assert!(!dir.join("ocr.json").exists());
+        assert!(
+            private_line("测试 test@example.invalid")
+                && private_line("示例 138 0000 0000")
+                && !private_line("日期2026")
+        );
     }
     #[test]
     fn interrupted_snapshot() {

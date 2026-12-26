@@ -9,6 +9,7 @@ Copyright (c) 2026 Alejandro Buján
 本项目采用独立的名称和 Windows 版图标，未获上游作者背书。界面示例使用本项目生成的合成资料。
 应用通过 windows-sys 调用系统接口，使用 serde 和 serde_json 读写配置。
 离线二维码识别使用 quircs，随包保留 Daniel Beer 与 Friedel Ziegelmayer 的许可声明。
+图片工具通过 image-webp 离线读写 WebP 图片，编码采用无损格式。
 依赖版本见 Cargo.lock。发布包的 LICENSE.txt 包含第三方许可全文。
 
 ---

@@ -74,6 +74,17 @@ impl Mark {
         let r = Area::between(a, b);
         let thick = self.size as f32;
         match self.kind {
+            16 => {
+                // 直接覆写全部像素，避免抗锯齿和透明边缘使被遮挡的内容残留。
+                let stride = c.w as usize;
+                let (left, right) = (r.x.clamp(0, c.w) as usize, (r.x + r.w).clamp(0, c.w) as usize);
+                let rows = r.y.clamp(0, c.h)..(r.y + r.h).clamp(0, c.h);
+                let pixels = c.data();
+                for y in rows {
+                    let n = y as usize * stride;
+                    pixels[n + left..n + right].fill(0xff192030)
+                }
+            }
             15 => {
                 let circle = self.bounds();
                 let radius = self.size;
@@ -123,7 +134,14 @@ impl Mark {
                 for (i, line) in self.label.lines().enumerate() {
                     let sz = 16 + self.size * 2;
                     let (x, y) = if self.turn != 0 { (0, 0) } else { a };
-                    c.text(line, rect(x, y + i as i32 * (sz + 4), c.w.max(c.h), sz + 4), sz, self.ink, self.bold, false)
+                    c.literal(
+                        line,
+                        rect(x, y + i as i32 * (sz + 4), c.w.max(c.h), sz + 4),
+                        sz,
+                        self.ink,
+                        self.bold,
+                        false,
+                    )
                 }
                 if self.turn != 0 {
                     c.rotate_text(0, 0, 0)
@@ -201,7 +219,7 @@ struct Preview {
     result: Canvas,
 }
 const EFFECTS: [&str; 9] = ["亮度", "对比度", "饱和度", "黑白", "反相", "高对比", "复古", "暖色", "模糊"];
-pub const BAR_NAMES: [&str; 32] = [
+pub const BAR_NAMES: [&str; 33] = [
     "选区",
     "矩形",
     "椭圆",
@@ -234,6 +252,7 @@ pub const BAR_NAMES: [&str; 32] = [
     "滤镜",
     "吸管取色",
     "自动序号",
+    "选区提字",
 ];
 /// 原有工具编号保持不变，绘制和折叠菜单统一按此映射，防止排序后点错工具。
 pub fn bar_action(id: usize, editing: bool) -> Act {
@@ -270,6 +289,7 @@ pub fn bar_action(id: usize, editing: bool) -> Act {
         29 => Act::Tool(2),
         30 => Act::Eyedropper,
         31 => Act::Mark(15),
+        32 => Act::Ocr,
         _ => Act::None,
     }
 }
@@ -380,6 +400,7 @@ pub struct Editor {
     pending: Option<Mark>,
     pub pointer: (i32, i32),
     pub flash: String,
+    pub parts: Vec<Canvas>,
     original: Option<(Rc<Canvas>, Area)>,
     pub pin_edit: bool,
     pub candidates: Vec<Area>,
@@ -448,6 +469,7 @@ impl Editor {
             pending: None,
             pointer: (0, 0),
             flash: String::new(),
+            parts: Vec::new(),
             original: None,
             pin_edit: false,
             candidates: vec![],
@@ -899,6 +921,118 @@ impl Editor {
         self.tool = 0;
         self.selected = Some(self.marks.len() - 1)
     }
+
+    /// 将检测框从 OCR 缩略图投回编辑器坐标，遮挡按一笔撤销，导出再投影至原图。
+    pub fn cover_lines(&mut self, areas: &[Area], w: i32, h: i32) {
+        if areas.is_empty() || w <= 0 || h <= 0 {
+            return;
+        }
+        self.remember();
+        self.selected = None;
+        self.tool = 0;
+        let r = self.area;
+        for v in areas {
+            let x = r.x + (v.x * r.w / w - 2).max(0);
+            let y = r.y + (v.y * r.h / h - 2).max(0);
+            let right = r.x + (((v.x + v.w) * r.w + w - 1) / w + 2).min(r.w);
+            let bottom = r.y + (((v.y + v.h) * r.h + h - 1) / h + 2).min(r.h);
+            self.marks.push(Mark {
+                kind: 16,
+                ink: 0xff192030,
+                points: vec![(x, y), (right, bottom)],
+                size: 1,
+                label: String::new(),
+                bold: false,
+                stroke: 0,
+                turn: 0,
+                image: None,
+            });
+        }
+    }
+    pub fn aspect(&mut self, w: i32, h: i32) {
+        let k = (self.area.w / w).min(self.area.h / h);
+        if k == 0 {
+            self.flash = "选区过小，请重新框选".into();
+            return;
+        }
+        let (width, height) = (k * w, k * h);
+        let area = self.area;
+        self.preset(width, height);
+        self.area.x += (area.w - width) / 2;
+        self.area.y += (area.h - height) / 2;
+    }
+    /// 多区域仅在当前冻结画面中保留已选像素，不截取中间间隔。合并后仍可标注与撤销。
+    pub fn next_region(&mut self) -> io::Result<()> {
+        if self.editing || self.area.w <= 0 || self.area.h <= 0 || self.parts.len() >= 15 {
+            return Err(io::Error::other("多区截图仅支持同一屏幕最多 16 个区域"));
+        }
+        let size = self.parts.iter().map(|v| v.w * v.h).sum::<i32>() + self.area.w * self.area.h;
+        if size > 24_000_000 {
+            return Err(io::Error::other("区域合计不能超过 2400 万像素"));
+        }
+        self.parts.push(self.export()?);
+        self.area = Area::default();
+        self.marks.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.pending = None;
+        self.selected = None;
+        self.tool = 0;
+        self.white = false;
+        self.guide = true;
+        self.flash = format!("已留存 {} 个选区。继续框选，U 合并，Esc 返回。", self.parts.len());
+        Ok(())
+    }
+    pub fn combine(&mut self, vertical: bool) -> io::Result<()> {
+        if self.parts.is_empty() || self.area.w <= 0 || self.area.h <= 0 {
+            return Err(io::Error::other("请先保留选区并框选下一块"));
+        }
+        let last = self.export()?;
+        let (mut w, mut h) = (last.w, last.h);
+        for v in &self.parts {
+            if vertical {
+                w = w.max(v.w);
+                h += v.h
+            } else {
+                w += v.w;
+                h = h.max(v.h)
+            }
+        }
+        if i64::from(w) * i64::from(h) > 24_000_000 || w.max(h) > 32768 {
+            return Err(io::Error::other("合并尺寸过大，请换一个方向或减少选区"));
+        }
+        let mut all = Canvas::new(w, h)?;
+        all.clear(WHITE);
+        let mut offset = 0;
+        for part in self.parts.iter().chain(std::iter::once(&last)) {
+            if vertical {
+                all.overlay(part, (w - part.w) / 2, offset);
+                offset += part.h
+            } else {
+                all.overlay(part, offset, (h - part.h) / 2);
+                offset += part.w
+            }
+        }
+        let next = Self::existing(all, self.source.w, self.source.h)?;
+        self.capture_region = self.region();
+        self.source = next.source;
+        self.original = next.original;
+        self.pristine = None;
+        self.area = next.area;
+        self.parts.clear();
+        self.marks.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.selected = None;
+        self.tool = 0;
+        self.white = false;
+        self.editing = true;
+        self.guide = true;
+        self.show_pointer = false;
+        self.flash = "已合并选区，可继续标注、复制或贴图".into();
+        Ok(())
+    }
+
     pub fn preset(&mut self, w: i32, h: i32) {
         let b = self.bounds();
         if w < 1 || h < 1 || w > b.w || h > b.h {
@@ -1041,7 +1175,7 @@ impl Editor {
         }
         let old_selected = self.selected.take();
         if self.tool == 0 {
-            if let Some(i) = old_selected.filter(|&i| matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14)) {
+            if let Some(i) = old_selected.filter(|&i| matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14 | 16)) {
                 let b = self.marks[i].bounds();
                 if let Some(side) = Self::edge(b, pos) {
                     self.selected = Some(i);
@@ -1616,7 +1750,7 @@ impl Editor {
         if let Some(i) = self.selected.filter(|_| self.guide && !self.busy() && !self.previewing()) {
             let m = &self.marks[i];
             c.outline(m.bounds().inset(-3), false, 1., BLUE);
-            if self.tool == 0 && matches!(m.kind, 1 | 2 | 8 | 9 | 14) {
+            if self.tool == 0 && matches!(m.kind, 1 | 2 | 8 | 9 | 14 | 16) {
                 handles(c, m.bounds())
             }
         }
@@ -1654,7 +1788,9 @@ impl Editor {
             }
             let hint = rect(w / 2 - 253, 32, 506, 43);
             c.rounded(hint, 14, 0xe5182a40);
-            let msg = if !self.flash.is_empty() {
+            let msg = if !self.parts.is_empty() && self.flash.is_empty() {
+                "继续选择区域，按 U 合并，Esc 退出"
+            } else if !self.flash.is_empty() {
                 self.flash.as_str()
             } else if self.pick_only {
                 "单击或 C 复制色值    Shift+C 复制 RGB    Esc 取消"
@@ -1694,6 +1830,12 @@ impl Editor {
         if self.tool == 0 && self.guide && !self.busy() && !self.previewing() {
             handles(c, r)
         }
+        if !self.parts.is_empty() {
+            let title = format!("已选 {} 区   J 继续   U 合并", self.parts.len() + 1);
+            let b = rect((w - 276) / 2, 6, 276, 31);
+            c.rounded(b, 7, INK);
+            c.text(&title, b, 14, WHITE, true, true);
+        }
         let badge = rect(r.x.min(w - 163), (r.y - 34).max(3), 160, 28);
         let (rw, rh) = self.current_size();
         c.rounded(badge, 7, INK);
@@ -1723,9 +1865,11 @@ impl Editor {
             )
         }
     }
-    // 加入序号后旧的固定步长会把最后一个扩展工具挤走。宽度紧张时先收掉 1px 间距。
+    // 优先收紧图标间距，在 150% 缩放的全高清屏幕上保留整排工具。
     fn tool_step(&self, width: i32) -> i32 {
-        if width < (self.bar_order.len() as i32 + 2) * 35 + 100 {
+        if width < (self.bar_order.len() as i32 + 2) * 34 + 100 && width >= 1200 {
+            33
+        } else if width < (self.bar_order.len() as i32 + 2) * 35 + 100 {
             34
         } else {
             35
@@ -1737,13 +1881,17 @@ impl Editor {
         let cap = ((available - 100) / self.tool_step(available) - 2).max(14) as usize;
         let mut order = self.bar_order.clone();
         if self.compact {
-            order.retain(|&v| v <= 12 || v == 30 || v == 31);
+            order.retain(|&v| v <= 12 || matches!(v, 30..=32));
         }
         if self.editing && order.contains(&21) {
             order.retain(|&id| id != 29)
         }
         while order.len() > cap {
-            if let Some(i) = order.iter().rposition(|&id| (13..30).contains(&id) || id == 31) {
+            if let Some(i) = order
+                .iter()
+                .rposition(|&id| (13..30).contains(&id) || id == 31)
+                .or_else(|| order.iter().position(|id| *id == 32))
+            {
                 order.remove(i);
             } else {
                 break;
@@ -1886,6 +2034,7 @@ impl Editor {
                 27 => "打印  Ctrl+P",
                 30 => "吸管取色   C / Shift+C",
                 31 => "自动序号  N",
+                32 => "选区提字  Y · 表格  Shift+Y",
                 CANCEL if self.long_mode => "返回  Esc",
                 CANCEL => "取消  Esc",
                 OUTPUT => title,
@@ -1895,7 +2044,7 @@ impl Editor {
                 c.fill(rect(left + 4, y + 13, 1, 22), HAIR);
                 left += 11;
             }
-            let r = rect(left, y + 7, 34, 34);
+            let r = rect(left, y + 7, 34.min(pitch - 1), 34);
             let active = a == Act::Eyedropper && self.eyedropper
                 || a == Act::Mark(self.tool) && !self.eyedropper
                 || a == Act::Mark(10) && self.white
@@ -2098,6 +2247,14 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
         c.stroke(&points, 1.85, color);
     };
     match a {
+        Act::Ocr => {
+            for (u, v, l, t) in [(1, 1, 6, 6), (19, 1, -6, 6), (1, 19, 6, -6), (19, 19, -6, -6)] {
+                line(c, &[(u + l, v), (u, v), (u, v + t)])
+            }
+            line(c, &[(6, 6), (14, 6)]);
+            line(c, &[(10, 6), (10, 15)]);
+            line(c, &[(8, 15), (12, 15)])
+        }
         Act::Mark(15) => {
             c.outline(rect(x + 1, y + 1, 18, 18), true, 1.6, color);
             line(c, &[(8, 8), (11, 6), (11, 15)]);
@@ -2568,7 +2725,9 @@ mod tests {
         assert_eq!(ed.recent[0], 0xff123406);
         assert_eq!(ed.ink(), 0xff123406);
         ed.compact = true;
-        assert_eq!(ed.visible_tools(1920, 1.).len(), 15);
+        assert_eq!(ed.visible_tools(1920, 1.), [0, 1, 2, 3, 5, 4, 31, 6, 30, 32, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(bar_action(32, false), Act::Ocr);
+        assert_eq!(ed.visible_tools(800, 1.25), [0, 1, 2, 3, 5, 4, 6, 30, 7, 8, 9, 10, 11, 12]);
     }
     #[test]
     fn faint_grid_cell_row_column_and_table() {
@@ -2998,6 +3157,27 @@ mod tests {
         e.transform(0, 0, 0).unwrap();
         e.undo();
         assert_eq!(e.marks.len(), 1);
+    }
+    #[test]
+    fn multi_selection_and_opaque_redaction() {
+        let _rt = Runtime::start().unwrap();
+        let mut source = Canvas::new(720, 640).unwrap();
+        source.clear(0xff112233);
+        let mut ed = Editor::new(source, false);
+        ed.area = rect(10, 18, 120, 94);
+        ed.aspect(16, 9);
+        assert_eq!(ed.area.w * 9, ed.area.h * 16);
+        ed.cover_lines(&[rect(10, 10, 10, 10)], 112, 63);
+        assert_eq!(ed.export().unwrap().pixels()[12 * 112 + 10], 0xff192030);
+        ed.undo();
+        assert!(ed.export().unwrap().pixels().iter().all(|v| *v == 0xff112233));
+        ed.next_region().unwrap();
+        ed.area = rect(20, 150, 30, 45);
+        ed.combine(true).unwrap();
+        let pixels = ed.export().unwrap();
+        assert_eq!((pixels.w, pixels.h), (112, 108));
+        assert_eq!(pixels.pixels()[107 * 112], WHITE);
+        assert_eq!(pixels.pixels()[107 * 112 + 53], 0xff112233)
     }
     #[test]
     fn original_pixels() {

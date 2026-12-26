@@ -34,9 +34,9 @@ enum Zone {
     Off,
     Edge,
     Panel,
-    Rack(i32, f32, usize, usize, i32),
+    Rack(i32, f32, usize, usize, (i32, i32)),
 }
-pub fn target(page: crate::desk::Page, width: i32, dpi: f32, theme: usize, count: usize, gap: i32, edge: bool) {
+pub fn target(page: crate::desk::Page, width: i32, dpi: f32, theme: usize, count: usize, gap: (i32, i32), edge: bool) {
     use crate::desk::Page;
     ZONE.with(|z| {
         *z.borrow_mut() = match page {
@@ -96,7 +96,93 @@ unsafe fn set_data(p: Obj, kind: u16, raw: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
-pub fn drag_text(value: &str, link: bool) -> io::Result<()> {
+/// Windows OLE 接管鼠标后主窗口不再收到抬键。保留来源架子的取消带，
+/// 让拖回原架、落在取消按钮、Esc 或同时按下另一键都在实际复制前终止。
+#[repr(C)]
+struct SourceTable {
+    query: unsafe extern "system" fn(*mut Source, *const GUID, *mut Obj) -> i32,
+    add: unsafe extern "system" fn(*mut Source) -> u32,
+    release: unsafe extern "system" fn(*mut Source) -> u32,
+    cont: unsafe extern "system" fn(*mut Source, i32, u32) -> i32,
+    feedback: unsafe extern "system" fn(*mut Source, u32) -> i32,
+}
+#[repr(C)]
+struct Source {
+    table: &'static SourceTable,
+    refs: AtomicU32,
+    button: u32,
+    cancel: (crate::Area, crate::Area),
+}
+unsafe extern "system" fn source_query(p: *mut Source, id: *const GUID, out: *mut Obj) -> i32 {
+    if id.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    *out = null_mut();
+    let iid = GUID::from_u128(0x00000121_0000_0000_c000_000000000046);
+    if ![iid, UNKNOWN]
+        .iter()
+        .any(|i| (*id).data1 == i.data1 && (*id).data2 == i.data2 && (*id).data3 == i.data3 && (*id).data4 == i.data4)
+    {
+        return E_NOINTERFACE;
+    }
+    source_add(p);
+    *out = p.cast();
+    S_OK
+}
+unsafe extern "system" fn source_add(p: *mut Source) -> u32 {
+    (*p).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn source_release(p: *mut Source) -> u32 {
+    let rest = (*p).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if rest == 0 {
+        drop(Box::from_raw(p))
+    }
+    rest
+}
+fn drag_result(button: u32, esc: bool, keys: u32, on_rack: bool) -> i32 {
+    if esc || keys & 3 & !button != 0 {
+        return DRAGDROP_S_CANCEL;
+    }
+    if keys & button != 0 {
+        return S_OK;
+    }
+    if on_rack {
+        DRAGDROP_S_CANCEL
+    } else {
+        DRAGDROP_S_DROP
+    }
+}
+unsafe extern "system" fn source_continue(p: *mut Source, esc: i32, keys: u32) -> i32 {
+    let (x, y) = cursor();
+    drag_result((*p).button, esc != 0, keys, (*p).cancel.0.hit(x, y) || (*p).cancel.1.hit(x, y))
+}
+unsafe extern "system" fn source_feedback(_: *mut Source, _: u32) -> i32 {
+    DRAGDROP_S_USEDEFAULTCURSORS
+}
+static SOURCE_TABLE: SourceTable = SourceTable {
+    query: source_query,
+    add: source_add,
+    release: source_release,
+    cont: source_continue,
+    feedback: source_feedback,
+};
+/// 返回是否实际完成复制，避免取消时触发「用后取下」。
+pub unsafe fn send(data: Obj, right: bool, cancel: (crate::Area, crate::Area)) -> io::Result<bool> {
+    let src = Box::into_raw(Box::new(Source {
+        table: &SOURCE_TABLE,
+        refs: AtomicU32::new(1),
+        button: if right { 2 } else { 1 },
+        cancel,
+    }));
+    let mut effect = 0;
+    let result = SHDoDragDrop(null_mut(), data, src.cast(), DROPEFFECT_COPY, &mut effect);
+    source_release(src);
+    if result < 0 {
+        return Err(io::Error::other("目标程序未接受拖放"));
+    }
+    Ok(result == DRAGDROP_S_DROP && effect & DROPEFFECT_COPY != 0)
+}
+pub fn drag_text(value: &str, link: bool, right: bool, cancel: (crate::Area, crate::Area)) -> io::Result<bool> {
     unsafe {
         let mut obj = null_mut();
         if SHCreateDataObject(null(), 0, null(), null_mut(), &DATA, &mut obj) < 0 {
@@ -107,11 +193,7 @@ pub fn drag_text(value: &str, link: bool) -> io::Result<()> {
             if link {
                 set_text(obj, url_format(), value)?
             }
-            let mut effect = 0;
-            if SHDoDragDrop(null_mut(), obj, null_mut(), DROPEFFECT_COPY, &mut effect) < 0 {
-                return Err(io::Error::other("目标不接受文字"));
-            }
-            Ok(())
+            send(obj, right, cancel)
         })();
         let release: unsafe extern "system" fn(Obj) -> u32 = transmute(slot(obj, 2));
         release(obj);
@@ -286,6 +368,16 @@ pub(super) fn verify_drop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancel_drop_before_copy() {
+        for button in [1, 2] {
+            assert_eq!(drag_result(button, false, button, false), S_OK);
+            assert_eq!(drag_result(button, false, 0, false), DRAGDROP_S_DROP);
+            assert_eq!(drag_result(button, false, 0, true), DRAGDROP_S_CANCEL);
+            assert_eq!(drag_result(button, true, button, false), DRAGDROP_S_CANCEL);
+            assert_eq!(drag_result(button, false, 3, false), DRAGDROP_S_CANCEL);
+        }
+    }
     #[test]
     fn moves_are_never_requested() {
         assert_eq!(effect(DROPEFFECT_MOVE), 0);

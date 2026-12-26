@@ -27,9 +27,16 @@ pub enum ResultItem {
 }
 pub struct Job {
     pub manual: bool,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // 两个通道均从已保留的断点继续计数。
     pub progress: Option<(PathBuf, u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     pub task: thread::JoinHandle<io::Result<ResultItem>>,
+}
+fn active(cancel: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消更新，已完成的分段可续传"));
+    }
+    Ok(())
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::other(s.to_owned())
@@ -95,7 +102,15 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
     Ok(found)
 }
 /// 使用系统证书和代理，不携带本机凭证。下载上限由发布元数据和安装包大小共同限制。
-fn public_get(host: &str, path: &str, limit: usize, range: Option<(u64, u64)>) -> io::Result<Vec<u8>> {
+fn public_request(
+    host: &str,
+    path: &str,
+    limit: usize,
+    range: Option<(u64, u64)>,
+    cancel: &std::sync::atomic::AtomicBool,
+    head: bool,
+) -> io::Result<(Vec<u8>, u64)> {
+    active(cancel)?;
     use windows_sys::Win32::Networking::WinHttp::*;
     unsafe {
         let agent = wide(concat!("ClothesRack/", env!("CARGO_PKG_VERSION")));
@@ -115,7 +130,7 @@ fn public_get(host: &str, path: &str, limit: usize, range: Option<(u64, u64)>) -
             }
             request = WinHttpOpenRequest(
                 server,
-                wide("GET").as_ptr(),
+                wide(if head { "HEAD" } else { "GET" }).as_ptr(),
                 wide(path).as_ptr(),
                 null(),
                 null(),
@@ -123,10 +138,12 @@ fn public_get(host: &str, path: &str, limit: usize, range: Option<(u64, u64)>) -
                 WINHTTP_FLAG_SECURE,
             );
             let policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+            let redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
             let header = range.map(|(a, b)| wide(&format!("Range: bytes={a}-{b}\r\n")));
             let (headers, len) = header.as_ref().map_or((null(), 0), |s| (s.as_ptr(), u32::MAX));
             if request.is_null()
                 || WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, (&policy as *const u32).cast(), 4) == 0
+                || WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, (&redirect as *const u32).cast(), 4) == 0
                 || WinHttpSendRequest(request, headers, len, null(), 0, 0, 0) == 0
                 || WinHttpReceiveResponse(request, null_mut()) == 0
             {
@@ -166,11 +183,36 @@ fn public_get(host: &str, path: &str, limit: usize, range: Option<(u64, u64)>) -
                     return Err(invalid("更新数据范围不匹配"));
                 }
             } else if code != 200 {
-                return Err(invalid(&format!("GitHub 响应 {code}")));
+                return Err(invalid(&match code {
+                    403 | 429 => format!("请求受限 HTTP {code}，请稍后重试"),
+                    404 => "未找到发布附件，请稍后重试".into(),
+                    _ => format!("GitHub 响应 {code}"),
+                }));
+            }
+            if head {
+                // 最终地址可能含 GitHub 临时授权参数，严禁写入日志或落盘。
+                let mut buf = vec![0u16; 8192];
+                let mut len = (buf.len() * 2) as u32;
+                if WinHttpQueryOption(request, WINHTTP_OPTION_URL, buf.as_mut_ptr().cast(), &mut len) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let final_url = String::from_utf16_lossy(&buf[..len as usize / 2]).trim_end_matches('\0').to_owned();
+                let mut length = 0u32;
+                let mut n = 4;
+                let known = WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                    null(),
+                    (&mut length as *mut u32).cast(),
+                    &mut n,
+                    null_mut(),
+                );
+                return Ok((final_url.into_bytes(), if known == 0 { 0 } else { u64::from(length) }));
             }
             let mut data = Vec::new();
             let mut buf = [0u8; 32768];
             loop {
+                active(cancel)?;
                 let mut len = 0;
                 if WinHttpReadData(request, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len) == 0 {
                     return Err(io::Error::last_os_error());
@@ -186,7 +228,7 @@ fn public_get(host: &str, path: &str, limit: usize, range: Option<(u64, u64)>) -
             if let Some((a, b)) = range {
                 check_size(code, data.len(), a, b, limit as u64)?;
             }
-            Ok(data)
+            Ok((data, 0))
         })();
         for handle in [request, server, session] {
             if !handle.is_null() {
@@ -196,7 +238,13 @@ fn public_get(host: &str, path: &str, limit: usize, range: Option<(u64, u64)>) -
         result
     }
 }
-fn gh(args: &[&str]) -> io::Result<Vec<u8>> {
+fn gh(args: &[&str], cancel: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u8>> {
+    use std::{
+        io::Read,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    active(cancel)?;
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
         let p = PathBuf::from(dir);
@@ -211,26 +259,50 @@ fn gh(args: &[&str]) -> io::Result<Vec<u8>> {
         .map(|p| p.join("gh.exe"))
         .find(|p| p.is_file())
         .ok_or_else(|| invalid("未找到 GitHub CLI，请在发布页手动下载。"))?;
-    let out = Command::new(exe)
+    let mut child = Command::new(exe)
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_HOST", "github.com")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GODEBUG", "http2client=0")
         .creation_flags(0x08000000)
-        .output()?;
-    if !out.status.success() {
-        return Err(invalid("无法访问私有发布，请检查 GitHub CLI 登录、仓库权限或网络。"));
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    // 并行读取输出，防止管道满后等待退出形成死锁。只管理本次启动的子进程。
+    let pipe = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut data = Vec::new();
+        pipe.take(68 * 1024 * 1024).read_to_end(&mut data)?;
+        Ok::<_, io::Error>(data)
+    });
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(45) || active(cancel).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            active(cancel)?;
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "GitHub 响应超时"));
+        }
+        if let Some(status) = child.try_wait()? {
+            let out = reader.join().map_err(|_| invalid("读取 GitHub 输出中断"))??;
+            if !status.success() {
+                return Err(invalid("GitHub CLI 无法访问发布，请检查网络或访问权限。"));
+            }
+            return Ok(out);
+        }
+        thread::sleep(Duration::from_millis(80))
     }
-    Ok(out.stdout)
 }
-fn digest(data: &[u8]) -> io::Result<String> {
+pub fn digest(data: &[u8]) -> io::Result<String> {
     let mut out = [0u8; 32];
     if unsafe {
         BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, data.as_ptr(), data.len() as u32, out.as_mut_ptr(), 32)
     } != 0
     {
-        return Err(invalid("无法计算安装包摘要"));
+        return Err(invalid("无法计算 SHA-256 摘要"));
     }
     Ok(out.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -277,19 +349,76 @@ pub fn validate(path: &Path, release: &Release) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// 只接受仓库正式发布标签，拒绝非本仓库的跳转和非正式版。
+fn stable_tag(final_url: &str) -> io::Result<&str> {
+    let tag = final_url
+        .strip_prefix(PAGE)
+        .and_then(|s| s.strip_prefix("/tag/"))
+        .ok_or_else(|| invalid("发布地址与仓库不一致"))?;
+    if !tag.starts_with('v') || version(tag).is_none_or(|v| v.3 != 3) {
+        return Err(invalid("正式版标签无效"));
+    }
+    Ok(tag)
+}
+fn checksum_text(data: &[u8]) -> io::Result<String> {
+    let mut parts = std::str::from_utf8(data).map_err(|_| invalid("发布校验文件编码异常"))?.split_whitespace();
+    let digest = parts.next().unwrap_or_default();
+    if digest.len() != 64
+        || !digest.bytes().all(|v| v.is_ascii_hexdigit())
+        || parts.next() != Some(NAME)
+        || parts.next().is_some()
+    {
+        return Err(invalid("发布文件 SHA-256 无效"));
+    }
+    Ok(digest.to_ascii_lowercase())
+}
+
+/// 匿名 API 额度耗尽时走 GitHub 正式发布页和同版本校验附件。确认下载前仅读取头部和摘要文件。
+pub(super) fn from_page(installed: &str, cancel: &std::sync::atomic::AtomicBool) -> io::Result<ResultItem> {
+    let route = format!("/{REPO}/releases/latest");
+    let (final_url, _) = public_request("github.com", &route, 0, None, cancel, true)?;
+    let url = std::str::from_utf8(&final_url).map_err(|_| invalid("无效的发布地址"))?;
+    let tag = stable_tag(url)?;
+    if version(tag) <= version(installed) {
+        return Ok(ResultItem::Current);
+    }
+    let download = format!("/{REPO}/releases/download/{tag}/{NAME}");
+    let (sum, _) = public_request("github.com", &format!("{download}.sha256"), 512, None, cancel, false)?;
+    let digest = checksum_text(&sum)?;
+    let (_, size) = public_request("github.com", &download, 0, None, cancel, true)?;
+    if !(1..=67108864).contains(&size) {
+        return Err(invalid("安装器长度异常"));
+    }
+    Ok(ResultItem::Found(Release { tag: tag.into(), digest, size, public: true, asset_id: 0 }))
+}
+
 /// 仅获取版本和校验信息。用户确认下载前不创建安装包。
 pub fn check(manual: bool, installed: &'static str) -> Job {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     Job {
+        cancelled: cancel.clone(),
         manual,
         progress: None,
         task: thread::spawn(move || {
             let route = format!("repos/{REPO}/releases?per_page=30");
-            let (out, public) = match public_get("api.github.com", &format!("/{route}"), 4 * 1024 * 1024, None) {
-                Ok(data) => (data, true),
-                Err(http) => {
-                    (gh(&["api", &route]).map_err(|cli| invalid(&format!("无法读取发布列表。{http}。{cli}")))?, false)
-                }
-            };
+            let (out, public) =
+                match public_request("api.github.com", &format!("/{route}"), 4 * 1024 * 1024, None, &cancel, false) {
+                    Ok((data, _)) => (data, true),
+                    Err(http) => {
+                        active(&cancel)?;
+                        match from_page(installed, &cancel) {
+                            Ok(result) => return Ok(result),
+                            Err(page) => {
+                                active(&cancel)?;
+                                let data = gh(&["api", &route], &cancel).map_err(|cli| {
+                                    invalid(&format!("读取发布列表失败。{http}。发布页不可用。{page}。{cli}"))
+                                })?;
+                                (data, false)
+                            }
+                        }
+                    }
+                };
             Ok(match latest(&out, installed)? {
                 Some(mut release) => {
                     release.public = public;
@@ -387,17 +516,18 @@ fn parse_chunk(raw: &[u8], start: u64, end: u64, total: u64) -> io::Result<&[u8]
     }
     Err(invalid("未收到完整的下载响应"))
 }
-fn chunk(release: &Release, start: u64, end: u64) -> io::Result<Vec<u8>> {
+fn chunk(release: &Release, start: u64, end: u64, cancel: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u8>> {
     if release.public {
         let route = format!("/{REPO}/releases/download/{}/{NAME}", release.tag);
-        return public_get("github.com", &route, release.size as usize, Some((start, end)));
+        return public_request("github.com", &route, release.size as usize, Some((start, end)), cancel, false)
+            .map(|v| v.0);
     }
     if release.asset_id == 0 {
         return Err(invalid("无法识别发布附件"));
     }
     let route = format!("repos/{REPO}/releases/assets/{}", release.asset_id);
     let header = format!("Range: bytes={start}-{end}");
-    let raw = gh(&["api", "-i", &route, "-H", "Accept: application/octet-stream", "-H", &header])?;
+    let raw = gh(&["api", "-i", &route, "-H", "Accept: application/octet-stream", "-H", &header], cancel)?;
     Ok(parse_chunk(&raw, start, end, release.size)?.to_vec())
 }
 fn partial(root: &Path, release: &Release) -> PathBuf {
@@ -405,7 +535,7 @@ fn partial(root: &Path, release: &Release) -> PathBuf {
 }
 /// 联网验收用真实发布的首段模拟中断，验证重试时读取的起点。
 pub fn verify_first_chunk(root: &Path, release: &Release) -> io::Result<u64> {
-    let data = chunk(release, 0, 65535.min(release.size - 1))?;
+    let data = chunk(release, 0, 65535.min(release.size - 1), &std::sync::atomic::AtomicBool::new(false))?;
     fs::create_dir(root.join("Updates"))?;
     let part = partial(root, release);
     fs::write(&part, &data)?;
@@ -414,7 +544,9 @@ pub fn verify_first_chunk(root: &Path, release: &Release) -> io::Result<u64> {
 pub fn download(root: PathBuf, release: Release) -> Job {
     let part = partial(&root, &release);
     let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     Job {
+        cancelled: cancel.clone(),
         progress: Some((part.clone(), release.size, bytes.clone())),
         manual: true,
         task: thread::spawn(move || {
@@ -459,7 +591,9 @@ pub fn download(root: PathBuf, release: Release) -> Job {
                 fs::rename(&out, &part)?;
                 while start < release.size {
                     let end = (start + 1024 * 1024).min(release.size) - 1;
-                    let next = chunk(&release, start, end)?;
+                    active(&cancel)?;
+                    let next = chunk(&release, start, end, &cancel)?;
+                    active(&cancel)?;
                     if next.len() as u64 == release.size && start != 0 {
                         use std::io::Seek;
                         f.set_len(0)?;
@@ -470,9 +604,11 @@ pub fn download(root: PathBuf, release: Release) -> Job {
                     start += next.len() as u64;
                     bytes.store(start, Ordering::Relaxed);
                 }
+                f.sync_all()?;
                 drop(f);
+                active(&cancel)?;
                 fs::rename(&part, &out)?;
-                validate(&out, &release)
+                validate(&out, &release).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
             })();
             if let Err(e) = result {
                 if out.is_file() {
@@ -528,6 +664,31 @@ mod tests {
         assert_eq!(cleanup(&root).unwrap(), 1);
         assert!(old.join("保留.txt").exists() && keep.join(NAME).exists() && other.join(NAME).exists());
         assert!(!old.join(NAME).exists());
+    }
+    #[test]
+    fn cancelled_never_uses_network_or_discards_resume() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            public_request("localhost", "/", 1, None, &cancel, false).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(gh(&[], &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+    #[test]
+    fn published_page_accepts_only_stable_tag_and_expected_artifact() {
+        assert_eq!(stable_tag(&format!("{PAGE}/tag/v3.0.0")).unwrap(), "v3.0.0");
+        for url in [
+            "https://example.invalid/tag/v3.0.0",
+            &format!("{PAGE}/tag/v3.0.1-alpha.1"),
+            &format!("{PAGE}/tag/v3.0.1/extra"),
+        ] {
+            assert!(stable_tag(url).is_err())
+        }
+        let sha = "a".repeat(64);
+        assert_eq!(checksum_text(format!("{sha}  {NAME}\r\n").as_bytes()).unwrap(), sha);
+        assert!(checksum_text(format!("{sha}  ClothesRack.exe").as_bytes()).is_err());
+        assert!(checksum_text(format!("{sha}  {NAME}\nextra").as_bytes()).is_err());
+        assert!(checksum_text(&[]).is_err());
     }
     #[test]
     fn binary_ranges() {

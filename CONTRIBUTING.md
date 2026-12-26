@@ -31,6 +31,8 @@ cargo test --locked --bin ClothesRack
 | [src/model.rs](src/model.rs)、[src/records.rs](src/records.rs) | 配置兼容、资料读写、备份、回收边界与本机 OCR |
 | [src/native.rs](src/native.rs)、[src/startup.rs](src/startup.rs) | 系统窗口、剪贴板及登录启动 |
 | [src/update.rs](src/update.rs)、[src/setup.rs](src/setup.rs)、[tools/pack.rs](tools/pack.rs) | 更新检查、安装回滚、封装 EXE 和资源 |
+| [src/files.rs](src/files.rs)、[src/tools.rs](src/tools.rs) | 批量输出、图片对比、迁移与本机工具箱 |
+| [src/organize.rs](src/organize.rs)、[src/lang.rs](src/lang.rs) | 规则和临时挂载、场景、演示与中英文界面 |
 | [src/verify.rs](src/verify.rs) | 独立桌面和非交互窗口站的合成验收 |
 
 ## 验证改动
@@ -58,6 +60,7 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 | `--ocr-test` | 合成图片的文字识别和检索，需要本机中文 OCR 语言包 |
 | `--scroll-test` | 隔离滚动控件和长图拼接 |
 | `--stress` | 216 轮窗口、挂架和预览操作 |
+| `--public-test` | **会联网**。专测公开发布页、同版本摘要附件和断点续传，无需 GitHub CLI，不执行安装 |
 | `--update-test` | **会联网**。模拟旧版本，读取 GitHub 发布、分段下载和验证安装器，不执行安装 |
 
 可在临时工作目录中将第二个参数换成旧版**合成**配置的绝对路径，以验证配置读取与导入。请勿提交真实的导出文件。更多测试结果和边界见[验收记录](docs/验收.md)。

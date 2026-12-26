@@ -1,6 +1,6 @@
 [package]
 name = "clothesrack"
-version = "2.6.0"
+version = "3.0.0"
 edition = "2021"
 description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
 repository = "https://github.com/weisun23/ClothesRack-Rust"
@@ -21,6 +21,7 @@ name = "pack"
 path = "tools/pack.rs"
 
 [dependencies]
+image-webp = "0.2.5"
 quircs = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

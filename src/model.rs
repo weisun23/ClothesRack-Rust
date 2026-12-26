@@ -8,7 +8,7 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
-pub const MATERIALS: [(&str, &str); 8] = [
+pub const MATERIALS: [(&str, &str); 12] = [
     ("classic", "经典银灰"),
     ("linen", "棉麻木夹"),
     ("porcelain", "奶白轻盈"),
@@ -17,6 +17,10 @@ pub const MATERIALS: [(&str, &str); 8] = [
     ("wood", "实木圆杆"),
     ("steel", "不锈钢圆管"),
     ("rainbow", "彩虹拱线"),
+    ("frost", "磨砂玻璃"),
+    ("acrylic", "透明亚克力"),
+    ("walnut", "深胡桃木"),
+    ("custom", "自定义绳线"),
 ];
 pub const MAX_ROPES: usize = 8;
 pub const CAPACITY: usize = 50;
@@ -30,7 +34,7 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub fn is_image(s: &str) -> bool {
     matches!(
         Path::new(s).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "ico"
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "ico" | "webp"
     )
 }
 /// 本地提取网站标识，不请求网络图标，避免预览泄露浏览记录及 URL 参数。
@@ -115,6 +119,9 @@ pub struct Note {
     pub id: String,
     pub content: String,
     pub created: u64,
+    /// 最近一次再次收集的时间，原始创建时间保持不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_collected: Option<u64>,
     /// 展示名称和分类不参与复制，旧便签反序列化后仍以正文显示。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
@@ -123,8 +130,62 @@ pub struct Note {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
 }
+impl Note {
+    /// 筛选、显示和清理以同一个日期为准，兼容没有再次收集时间的历史记录。
+    pub fn activity(&self) -> u64 {
+        self.last_collected.unwrap_or(self.created).max(self.created)
+    }
+}
+
+/// 轻量识别只决定文字的标记样式和可选分流，不执行代码或访问网址。
+pub fn note_kind(s: &str) -> &'static str {
+    let s = s.trim();
+    if web(s) {
+        return "网址";
+    }
+    if (s.starts_with('{') && s.ends_with('}') || s.starts_with('[') && s.ends_with(']')) && s.contains(['"', ':', ','])
+        || [
+            "fn ",
+            "const ",
+            "def ",
+            "class ",
+            "import ",
+            "pub ",
+            "function ",
+            "let ",
+            "SELECT ",
+            "<html",
+            "<?xml",
+            "#!",
+            "\x60\x60\x60",
+        ]
+        .iter()
+        .any(|p| s.starts_with(p))
+        || s.contains('\n') && ["=>", "();", " {", "</", "::", " = "].iter().any(|p| s.contains(p))
+    {
+        return "代码";
+    }
+    if s.contains('\t') && s.contains('\n') {
+        return "表格";
+    }
+    if s.contains("{{日期}}") || s.contains("{{时间}}") || s.contains("{{date}}") || s.contains("{{time}}") {
+        return "模板";
+    }
+    "文字"
+}
+
+/// until 为 0 表示成功使用一次后取下。
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Temporary {
+    pub item: Item,
+    pub start: u64,
+    pub until: u64,
+}
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Rod {
+    /// 空表示普通杆，非空时每行一种自动接收条件。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule: String,
     pub name: String,
     pub items: Vec<Item>,
     /// 仅保护这根杆免于下拉清空，不影响手动整理或外部文件。
@@ -133,6 +194,12 @@ pub struct Rod {
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Scene {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temporary: Vec<Temporary>,
+    #[serde(default)]
+    pub trigger_key: (u32, u32),
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub foreground: String,
     pub name: String,
     pub rods: Vec<Rod>,
     pub default: usize,
@@ -176,7 +243,10 @@ impl Scene {
     pub fn new(name: String) -> Self {
         Self {
             name,
-            rods: vec![Rod { name: "默认绳子".into(), items: vec![], pull_locked: false }],
+            temporary: Vec::new(),
+            trigger_key: (0, 0),
+            foreground: String::new(),
+            rods: vec![Rod { rule: String::new(), name: "默认绳子".into(), items: vec![], pull_locked: false }],
             default: 0,
             locked: vec![],
             id: now(),
@@ -207,6 +277,7 @@ impl Scene {
             self.rods[r].items.remove(i);
         }
         self.locked.retain(|i| i != item);
+        self.temporary.retain(|t| &t.item != item);
     }
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -227,6 +298,13 @@ pub struct State {
     pub badge_size: i32,
     pub text_bold: bool,
     pub rod_gap: i32,
+    /// 自定义线的颜色、线径与中点高度由绘制、命中和外部拖放共用。
+    pub line_color: u32,
+    pub line_width: i32,
+    pub line_curve: i32,
+    pub reduce_motion: bool,
+    pub clear_sparks: bool,
+    pub motion_speed: i32,
     pub rack_opacity: i32,
     pub filter_sensitive: bool,
     /// 只有用户打开时才创建每日历史快照，旧安装保持关闭。
@@ -234,6 +312,19 @@ pub struct State {
     pub crosshair: bool,
     pub lens: bool,
     pub shot_preview: bool,
+    /// 卡片停留秒数，离开操作区后按同一设置重新倒计时。
+    pub shot_seconds: u32,
+    pub shot_outside: bool,
+    pub hover_delay: u32,
+    pub hide_delay: u32,
+    /// 依次为左右键拖出动作。0 系统拖放，1 贴图，2 复制，3 取消。
+    pub drag_actions: [usize; 2],
+    pub instant_copy: bool,
+    pub guide_version: String,
+    pub home_actions: [usize; 3],
+    pub language: usize,
+    /// 文字识别缓存仅在本机显式启用，不跟随其他电脑的备份打开。
+    pub ocr_cache: bool,
     pub pin_auto_hide: bool,
     pub pin_snap: bool,
     pub scroll_speed: usize,
@@ -258,6 +349,8 @@ pub struct State {
     pub basket_view: usize,
     /// 显示别名独立于路径和网址，避免重命名或改写外部文件。
     pub labels: HashMap<String, String>,
+    /// 按路径保存用户填写的图片标签，不修改原文件的元数据。
+    pub tags: HashMap<String, String>,
     pub long_press: bool,
     pub update_notice: bool,
     pub notified_version: String,
@@ -281,6 +374,12 @@ pub struct State {
     pub double_open: bool,
     pub watch: bool,
     pub focus_until: u64,
+    /// 暂停仅影响自动收集，不关闭原有开关。
+    pub clip_pause_until: u64,
+    pub ignore_phrases: Vec<String>,
+    pub merge_separator: String,
+    #[serde(skip)]
+    pub presenting: bool,
     pub shortcuts: bool,
     pub copy_imports: bool,
     pub drag_out: bool,
@@ -313,8 +412,8 @@ pub struct State {
 /// 优先排列绘图和输出工具。保留原编号，旧版自定义顺序不受升级影响。
 pub fn default_toolbar() -> Vec<usize> {
     vec![
-        0, 1, 2, 13, 3, 5, 4, 31, 14, 6, 15, 18, 16, 17, 30, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 8, 9, 10,
-        11, 12,
+        0, 1, 2, 13, 3, 5, 4, 31, 14, 6, 15, 18, 16, 17, 30, 32, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 8, 9,
+        10, 11, 12,
     ]
 }
 impl Default for State {
@@ -332,12 +431,28 @@ impl Default for State {
             badge_size: 16,
             text_bold: true,
             rod_gap: 29,
+            line_color: 0xff24897f,
+            line_width: 7,
+            line_curve: 36,
+            reduce_motion: false,
+            clear_sparks: true,
+            motion_speed: 100,
             rack_opacity: 100,
             filter_sensitive: true,
             daily_backup: false,
             crosshair: true,
             lens: true,
             shot_preview: true,
+            shot_seconds: 4,
+            shot_outside: true,
+            hover_delay: 380,
+            hide_delay: 1250,
+            drag_actions: [0, 1],
+            instant_copy: false,
+            guide_version: String::new(),
+            home_actions: [0, 1, 2],
+            language: 0,
+            ocr_cache: false,
             pin_auto_hide: true,
             pin_snap: true,
             scroll_speed: 1,
@@ -359,6 +474,7 @@ impl Default for State {
             basket_page: 0,
             basket_view: 1,
             labels: HashMap::new(),
+            tags: HashMap::new(),
             long_press: true,
             update_notice: true,
             notified_version: String::new(),
@@ -382,6 +498,10 @@ impl Default for State {
             double_open: true,
             watch: true,
             focus_until: 0,
+            clip_pause_until: 0,
+            ignore_phrases: Vec::new(),
+            merge_separator: "\n".into(),
+            presenting: false,
             shortcuts: true,
             copy_imports: false,
             drag_out: true,
@@ -478,6 +598,8 @@ impl State {
             26 => &mut s.home_images,
             27 => &mut s.home_notes,
             28 => &mut s.pin_snap,
+            29 => &mut s.shot_outside,
+            30 => &mut s.instant_copy,
             _ => unreachable!(),
         }
     }
@@ -529,6 +651,9 @@ impl State {
             _ => self.extra_keys[index - 2] = binding,
         }
     }
+    pub fn spacing(&self) -> (i32, i32) {
+        (self.rod_gap, self.line_curve)
+    }
     pub fn rack(&self) -> &Scene {
         &self.scenes[self.scene]
     }
@@ -536,10 +661,13 @@ impl State {
         &mut self.scenes[self.scene]
     }
     pub fn focused(&self) -> bool {
-        self.focus_until > now()
+        self.presenting || self.focus_until > now()
     }
     /// 显示专注状态，有限时长向上取整，避免到期前显示 0 分钟。
     pub fn focus_label(&self) -> String {
+        if self.presenting {
+            return "演示中".into();
+        }
         let remaining = self.focus_until.saturating_sub(now());
         if remaining == 0 {
             "专注模式".into()
@@ -558,6 +686,7 @@ impl State {
                 let note = self.texts.remove(i);
                 self.texts.insert(0, note);
             }
+            self.texts[0].last_collected = Some(now());
             return Some(self.texts[0].id.clone());
         }
         let mut n = now();
@@ -571,6 +700,7 @@ impl State {
                 id: id.clone(),
                 content: s,
                 created: now(),
+                last_collected: None,
                 title: String::new(),
                 category: String::new(),
                 pinned: false,
@@ -578,7 +708,73 @@ impl State {
         );
         Some(id)
     }
+
+    /// 只对新收集内容分流，按杆从上到下取首个匹配项。显式指定落点时调用方跳过此规则。
+    pub fn route(&self, item: &Item, source: &str) -> Option<usize> {
+        if self.rack().rods.iter().all(|r| r.rule.is_empty()) {
+            return None;
+        }
+        let path = Path::new(item.path());
+        let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let text = if matches!(item, Item::Note(_)) { item.name(self) } else { "" };
+        let image = matches!(item, Item::Image(_));
+        let file = matches!(item, Item::File(_));
+        let app = matches!(ext.as_str(), "lnk" | "exe" | "url" | "appref-ms");
+        self.rack().rods.iter().position(|rod| {
+            if rod.rule.is_empty() || rod.items.len() >= CAPACITY {
+                return false;
+            }
+            rod.rule.lines().any(|line| {
+                let v = line.trim();
+                match v {
+                    "截图" => image && self.screenshots.contains(item.path()),
+                    "图片" => image,
+                    "文字" => !text.is_empty(),
+                    "网址" => matches!(item, Item::Link(_)) || web(text.trim()),
+                    "代码" => !text.is_empty() && note_kind(text) == "代码",
+                    "文件" => file && !app && !path.is_dir(),
+                    "文件夹" => file && path.is_dir(),
+                    "软件" => file && app,
+                    _ if v.starts_with("*.") => (file || image) && ext.eq_ignore_ascii_case(&v[2..]),
+                    _ if v.starts_with("app:") => {
+                        !source.is_empty() && source.eq_ignore_ascii_case(v[4..].trim().trim_end_matches(".exe"))
+                    }
+                    _ if v.starts_with("folder:") => {
+                        (file || image)
+                            && path.parent().is_some_and(|folder| {
+                                folder.ancestors().any(|p| p.to_string_lossy().eq_ignore_ascii_case(v[7..].trim()))
+                            })
+                    }
+                    _ => false,
+                }
+            })
+        })
+    }
+    /// 过期时只移除引用。关闭后跨天也保留截图、文字和外部来源。
+    pub fn expire_mounts(&mut self, at: u64) -> usize {
+        let mut n = 0;
+        for scene in &mut self.scenes {
+            let mut expired = Vec::new();
+            scene.temporary.retain(|t| {
+                if t.until != 0 && at >= t.until {
+                    expired.push(t.item.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            n += expired.len();
+            for item in expired {
+                scene.remove(&item)
+            }
+        }
+        n
+    }
+
     pub fn collect(&mut self, s: String, owned: bool, hang: bool) -> bool {
+        self.collect_from(s, owned, hang, "")
+    }
+    pub fn collect_from(&mut self, s: String, owned: bool, hang: bool, source: &str) -> bool {
         if !self.images.contains(&s) {
             self.images.insert(0, s.clone())
         }
@@ -586,8 +782,8 @@ impl State {
             self.screenshots.insert(s.clone());
             self.owned.insert(s.clone());
         }
-        let row = self.rack().default;
         let item = Item::Image(s);
+        let row = if hang { self.route(&item, source).unwrap_or(self.rack().default) } else { self.rack().default };
         if !hang || self.rack().locate(&item).is_some() {
             return false;
         }
@@ -624,6 +820,7 @@ impl State {
         }
         for path in &images {
             self.labels.remove(*path);
+            self.tags.remove(*path);
         }
         if !images.is_empty() {
             self.images.retain(|p| !images.contains(p));
@@ -638,6 +835,7 @@ impl State {
                 rod.items.retain(keep);
             }
             scene.locked.retain(keep);
+            scene.temporary.retain(|t| keep(&t.item));
         }
     }
     /// 自动清理仅整理过期的本机截图记录和文字。外部原件、收藏、挂件一律保留。
@@ -654,7 +852,7 @@ impl State {
             .collect();
         self.texts
             .iter()
-            .filter(|n| !n.pinned && n.created > 0 && n.created < cutoff)
+            .filter(|n| !n.pinned && n.activity() > 0 && n.activity() < cutoff)
             .map(|n| Item::Note(n.id.clone()))
             .chain(self.images.iter().filter(|p| self.owned.contains(*p)).filter_map(|p| {
                 let created = Path::new(p).file_stem()?.to_str()?.strip_prefix("截图_")?.parse::<u64>().ok()?;
@@ -684,7 +882,8 @@ impl State {
                 .is_some_and(|parent| root.canonicalize().is_ok_and(|r| parent == r.join("Captures")))
     }
     pub fn allow_edge(&self, id: &str, connected: bool, drag: bool) -> bool {
-        (drag || self.trigger && !self.focused())
+        !self.presenting
+            && (drag || self.trigger && !self.focused())
             && !self.disabled_displays.contains(id)
             && (!connected || self.preferred_display.is_empty() || self.preferred_display == id)
     }
@@ -698,7 +897,13 @@ impl State {
         }
         let mut changed = false;
         for scene in &mut self.scenes {
-            for it in scene.rods.iter_mut().flat_map(|r| r.items.iter_mut()).chain(scene.locked.iter_mut()) {
+            for it in scene
+                .rods
+                .iter_mut()
+                .flat_map(|r| r.items.iter_mut())
+                .chain(scene.locked.iter_mut())
+                .chain(scene.temporary.iter_mut().map(|t| &mut t.item))
+            {
                 if it == old {
                     *it = new.clone();
                     changed = true;
@@ -716,6 +921,9 @@ impl State {
             self.screenshots.remove(p);
         }
         if changed {
+            if let Some(tags) = self.tags.remove(old.path()) {
+                self.tags.insert(new.path().to_owned(), tags);
+            }
             if let Some(label) = self.labels.remove(old.path()) {
                 self.labels.insert(new.path().to_owned(), label);
             }
@@ -745,7 +953,22 @@ impl State {
         for c in &mut self.recent_colors {
             *c |= 0xff000000;
         }
+        if self.ignore_phrases.len() > 100
+            || self.ignore_phrases.iter().any(|p| p.trim().is_empty() || p.len() > 512)
+            || self.merge_separator.len() > 256
+        {
+            return Err(io::Error::other("文字过滤或分隔符超出限制"));
+        }
+        self.language = self.language.min(1);
+        let mut visited = HashSet::new();
+        if self.home_actions.iter().any(|&i| i >= crate::desk::HOME.len() || !visited.insert(i)) {
+            self.home_actions = [0, 1, 2]
+        }
         self.rod_gap = self.rod_gap.clamp(26, 64);
+        self.line_color |= 0xff000000;
+        self.line_width = self.line_width.clamp(2, 16);
+        self.line_curve = self.line_curve.clamp(-45, 65);
+        self.motion_speed = self.motion_speed.clamp(50, 200);
         self.rack_opacity = self.rack_opacity.clamp(35, 100);
         if self.panel_zoom != 0 {
             self.panel_zoom = self.panel_zoom.clamp(75, 180)
@@ -799,8 +1022,23 @@ impl State {
             if scene.rods.len() > MAX_ROPES || scene.default >= scene.rods.len() {
                 return Err(io::Error::other("无效的杆布局"));
             }
+            if scene.foreground.len() > 260
+                || scene.foreground.chars().any(char::is_control)
+                || scene.trigger_key.0 > 254
+                || scene.trigger_key.1 > 15
+                || (scene.trigger_key.1 == 0 && !matches!(scene.trigger_key.0, 0 | 44 | 112..=135))
+            {
+                return Err(io::Error::other("场景切换配置无效"));
+            }
+            let mut temporary = HashSet::new();
+            scene.temporary.retain(|t| {
+                scene.rods.iter().any(|r| r.items.contains(&t.item))
+                    && !scene.locked.contains(&t.item)
+                    && temporary.insert(t.item.clone())
+            });
             for row in &scene.rods {
-                if row.items.len() > CAPACITY
+                if row.rule.len() > 8192
+                    || row.items.len() > CAPACITY
                     || row.items.iter().any(|it| match it {
                         Item::Link(s) => !web(s),
                         Item::Note(id) => !note_ids.contains(id),
@@ -818,10 +1056,38 @@ impl State {
         self.max = self.max.clamp(self.min, 240);
         self.zoom = self.zoom.clamp(0, 50);
         self.preview = self.preview.clamp(30, 95);
+        self.shot_seconds = self.shot_seconds.clamp(1, 60);
+        self.hover_delay = self.hover_delay.clamp(0, 3000);
+        self.hide_delay = self.hide_delay.clamp(250, 10000);
+        for (i, v) in self.drag_actions.iter_mut().enumerate() {
+            if *v > 3 {
+                *v = i
+            }
+        }
         self.slide = self.slide.clamp(0, 100);
         self.edge_band = self.edge_band.clamp(1, 16);
         self.prune_labels();
         Ok(())
+    }
+    /// 外部备份不能自行授予剪贴板、屏幕和自动收集权限，也不接管本机显示器及自启。
+    pub fn keep_local(&mut self, prior: &State) {
+        self.daily_backup = prior.daily_backup;
+        self.draft_enabled = prior.draft_enabled;
+        self.ocr_cache = prior.ocr_cache;
+        self.home_images = prior.home_images;
+        self.home_notes = prior.home_notes;
+        self.folded = prior.folded;
+        self.panel_zoom = prior.panel_zoom;
+        self.preferred_display.clone_from(&prior.preferred_display);
+        self.disabled_displays.clone_from(&prior.disabled_displays);
+        self.watch = prior.watch;
+        self.collect_image = prior.collect_image;
+        self.collect_text = prior.collect_text;
+        self.filter_sensitive = prior.filter_sensitive;
+        self.focus_until = prior.focus_until;
+        self.clip_pause_until = prior.clip_pause_until;
+        self.ignore_phrases.clone_from(&prior.ignore_phrases);
+        self.clip_exclusions.clone_from(&prior.clip_exclusions);
     }
     pub fn read(path: &Path, import: bool) -> io::Result<Self> {
         if fs::metadata(path)?.len() > 64 * 1024 * 1024 {
@@ -841,8 +1107,14 @@ impl State {
             let original = default_toolbar();
             if !restored.toolbar_customized
                 && (legacy && restored.toolbar.iter().copied().eq(0..13)
+                    || restored.toolbar.iter().copied().eq(original.iter().copied().filter(|&i| i < 32))
                     || [30, 31].iter().any(|&omitted| {
                         restored.toolbar.iter().copied().eq(original.iter().copied().filter(|&i| i != omitted))
+                            || restored
+                                .toolbar
+                                .iter()
+                                .copied()
+                                .eq(original.iter().copied().filter(|&i| i < 32 && i != omitted))
                     })
                     || restored.toolbar.iter().copied().eq(original.iter().copied().filter(|&i| i < 30)))
             {
@@ -855,6 +1127,7 @@ impl State {
             state.retention_days = 0;
             // 未完成截图的保存授权只在本机生效，不能由备份开启。
             state.draft_enabled = false;
+            state.ocr_cache = false;
             state.home_images = false;
             state.home_notes = false;
             state.screenshots.extend(state.owned.drain());
@@ -959,6 +1232,7 @@ impl State {
                 id: string(&t["Id"]),
                 content: string(&t["Content"]),
                 created,
+                last_collected: None,
                 title: String::new(),
                 category: String::new(),
                 pinned: false,
@@ -1010,7 +1284,7 @@ impl State {
                     }
                     items.push(it);
                 }
-                scene.rods.push(Rod { name: string(&r["Name"]), items, pull_locked: false });
+                scene.rods.push(Rod { rule: String::new(), name: string(&r["Name"]), items, pull_locked: false });
             }
             s.scenes.push(scene)
         }
@@ -1077,7 +1351,7 @@ impl State {
             }
             merged.texts.push(note)
         }
-        merged.texts.sort_by_key(|t| std::cmp::Reverse(t.created));
+        merged.texts.sort_by_key(|t| std::cmp::Reverse(t.activity()));
         let mut images: HashSet<_> = self.images.iter().cloned().collect();
         for p in old.images {
             if images.insert(p.clone()) {
@@ -1103,6 +1377,11 @@ impl State {
     }
     /// 清掉已完全移除的文件与网址别名，不影响仍被其他场景引用的同一项目。
     pub fn prune_labels(&mut self) {
+        if !self.tags.is_empty() {
+            let paths: HashSet<_> = self.images.iter().collect();
+            self.tags
+                .retain(|path, t| paths.contains(path) && t.chars().count() <= 30 && !t.chars().any(char::is_control));
+        }
         if self.labels.is_empty() {
             return;
         }
@@ -1122,6 +1401,117 @@ impl State {
                 && !name.chars().any(char::is_control)
         });
     }
+
+    /// 仅用明确列举的显示、手势、按键和编辑偏好。收藏、路径、收集授权等字段不会进入便携偏好。
+    pub fn preferences(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert("format".into(), serde_json::json!("ClothesRack.Preferences.1"));
+        macro_rules! keep{
+        ($($key:ident),*)=>{$(map.insert(stringify!($key).into(),serde_json::json!(self.$key));)*}
+    }
+        keep!(
+            theme,
+            appearance,
+            toolbar,
+            toolbar_customized,
+            pen_widths,
+            pen_color,
+            badge_size,
+            text_bold,
+            rod_gap,
+            line_color,
+            line_width,
+            line_curve,
+            reduce_motion,
+            clear_sparks,
+            motion_speed,
+            rack_opacity,
+            crosshair,
+            lens,
+            shot_preview,
+            shot_seconds,
+            shot_outside,
+            hover_delay,
+            hide_delay,
+            drag_actions,
+            instant_copy,
+            pin_auto_hide,
+            pin_snap,
+            scroll_speed,
+            edge_slide,
+            edge_band,
+            basket_view,
+            long_press,
+            image_feedback,
+            text_feedback,
+            hover,
+            zoom,
+            preview,
+            outside,
+            trigger,
+            slide,
+            min,
+            max,
+            basket,
+            envelope,
+            click_copy,
+            click_open,
+            double_open,
+            shortcuts,
+            drag_out,
+            shortcut_key,
+            capture_key,
+            shortcut_mod,
+            capture_mod,
+            extra_keys,
+            quick_text_key,
+            plain_key,
+            sequence_key,
+            find_key,
+            compact_tools,
+            pen_custom,
+            stroke_style,
+            pick_format,
+            folded,
+            panel_zoom,
+            home_actions,
+            language
+        );
+        serde_json::Value::Object(map)
+    }
+    /// 按导出白名单过滤输入，拒绝伪装为偏好的历史文件。只有整份配置验证通过后才写盘。
+    pub fn with_preferences(&self, value: serde_json::Value) -> io::Result<Self> {
+        let input = value.as_object().ok_or_else(|| io::Error::other("请选择偏好文件"))?;
+        let keys = Self::default().preferences();
+        if input.get("format") != keys.get("format") || input.keys().any(|k| keys.get(k).is_none()) {
+            return Err(io::Error::other("偏好格式不正确或包含非偏好字段"));
+        }
+        let mut config = serde_json::to_value(self)?;
+        for (key, v) in input {
+            if key != "format" {
+                config[key] = v.clone()
+            }
+        }
+        let mut next: Self = serde_json::from_value(config)?;
+        next.validate()?;
+        let mut assigned = HashSet::new();
+        for i in 0..SHORTCUTS.len() {
+            let (key, mods) = next.hotkey(i);
+            if key == 0 {
+                continue;
+            }
+            if mods > 15
+                || key > 254
+                || mods == 0 && !matches!(key, 44 | 112..=135)
+                || !assigned.insert((key, mods))
+                || next.scenes.iter().any(|s| s.trigger_key == (key, mods))
+            {
+                return Err(io::Error::other("偏好中有冲突或无效的快捷键，未覆盖当前配置"));
+            }
+        }
+        Ok(next)
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let temp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec(self)?;
@@ -1150,25 +1540,29 @@ impl State {
 }
 
 /// 杆线与夹子共用物理坐标。刚性杆仅微移，柔性线固定两端。
-pub fn height(theme: usize, row: usize, x: f32, anchor: f32, pull: f32, gap: i32) -> f32 {
+pub fn height(theme: usize, row: usize, x: f32, anchor: f32, pull: f32, (gap, curve): (i32, i32)) -> f32 {
     let x = x.clamp(0., 1.);
     let y = row as f32 * gap as f32;
     let base = match theme {
-        5 | 6 => y + 35.,
+        5 | 6 | 8..=10 => y + 35.,
+        11 if curve < 0 => y + 51. + curve as f32 * 4. * x * (1. - x),
+        11 => 4. * (y + curve as f32) * x * (1. - x) + (12. - curve as f32).max(0.),
         7 => y + 51. - 142. * x * (1. - x),
         _ => 4. * (y + 40.) * x * (1. - x),
     };
     let anchor = anchor.clamp(0.01, 0.99);
     let t = if x <= anchor { x / anchor } else { (1. - x) / (1. - anchor) };
     base + match theme {
-        5 | 6 => pull * (0.6 + 0.4 * x),
+        5 | 6 | 8..=10 => pull * (0.6 + 0.4 * x),
         _ => pull * (t * std::f32::consts::FRAC_PI_2).sin(),
     }
 }
 pub fn stretch(theme: usize, dy: f32) -> f32 {
     let limit = match theme {
-        5 => 12.,
+        5 | 10 => 12.,
         6 => 6.,
+        8 => 8.,
+        9 => 11.,
         0 | 4 => 48.,
         _ => 200.,
     };
@@ -1430,13 +1824,39 @@ mod tests {
         assert_eq!(s, before)
     }
     #[test]
+    fn preferences_omit_text_paths_and_local_permissions() {
+        let mut old = State {
+            line_curve: -25,
+            shot_seconds: 17,
+            home_notes: true,
+            daily_backup: true,
+            ignore_phrases: vec!["私有字词".into()],
+            ..State::default()
+        };
+        old.add_text("私有正文".into());
+        old.images.push(r"D:\私有路径\图片.png".into());
+        let mut pref = old.preferences();
+        assert!(!pref.to_string().contains("私有"));
+        assert!(
+            pref.get("scenes").is_none()
+                && pref.get("texts").is_none()
+                && pref.get("home_notes").is_none()
+                && pref.get("daily_backup").is_none()
+        );
+        let restored = State::default().with_preferences(pref.clone()).unwrap();
+        assert!(!restored.home_notes && !restored.daily_backup);
+        assert_eq!((restored.line_curve, restored.shot_seconds), (-25, 17));
+        pref["collect_text"] = true.into();
+        assert!(old.with_preferences(pref).is_err());
+    }
+    #[test]
     fn motion() {
-        for i in 0..8 {
+        for i in 0..MATERIALS.len() {
             let p = stretch(i, 400.);
             assert!(p > 0.);
             assert_eq!(stretch(i, -20.), 0.);
-            if i != 5 && i != 6 {
-                assert_eq!(height(i, 0, 0., 0.3, p, 29), height(i, 0, 0., 0.3, 0., 29));
+            if !matches!(i, 5 | 6 | 8..=10) {
+                assert_eq!(height(i, 0, 0., 0.3, p, (29, 35)), height(i, 0, 0., 0.3, 0., (29, 35)));
             } else {
                 assert!(p <= 12.)
             }
