@@ -851,6 +851,13 @@ impl Canvas {
             GdipDrawImageRectI(self.g, img.image.cast(), r.x, r.y, r.w, r.h);
         }
     }
+    /// 普通工具窗在 WM_PAINT 中从这块已完成的 DIB 拷贝，不持有画布所有权。
+    pub fn screen_dc(&self) -> HDC {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+        }
+        self.dc
+    }
     pub fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) -> io::Result<()> {
         unsafe {
             GdipFlush(self.g, FlushIntentionSync);
@@ -886,6 +893,19 @@ impl Canvas {
             GdipCreateSolidFill(self.ui_color(col), &mut b);
             GdipFillRectangleI(self.g, b.cast(), r.x, r.y, r.w, r.h);
             GdipDeleteBrush(b.cast());
+        }
+    }
+    /// 细小挂饰使用浮点轮廓。保留曲线采样精度，避免缩放后的绳结和花瓣边缘错开。
+    pub fn polygon(&mut self, points: &[PointF], col: u32) {
+        if points.len() < 3 {
+            return;
+        }
+        unsafe {
+            let mut brush = null_mut();
+            if GdipCreateSolidFill(self.ui_color(col), &mut brush) == 0 {
+                GdipFillPolygon(self.g, brush.cast(), points.as_ptr(), points.len() as i32, FillModeWinding);
+                GdipDeleteBrush(brush.cast());
+            }
         }
     }
     pub fn rounded(&mut self, r: Area, radius: i32, col: u32) {

@@ -8,7 +8,8 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
-pub const MATERIALS: [(&str, &str); 12] = [
+// 主题编号已随配置和迁移包持久化，按末尾追加，展示顺序由外观页单独控制。
+pub const MATERIALS: [(&str, &str); 16] = [
     ("classic", "经典银灰"),
     ("linen", "棉麻木夹"),
     ("porcelain", "奶白轻盈"),
@@ -21,6 +22,10 @@ pub const MATERIALS: [(&str, &str); 12] = [
     ("acrylic", "透明亚克力"),
     ("walnut", "深胡桃木"),
     ("custom", "自定义绳线"),
+    ("lantern", "暖光灯串"),
+    ("sakura", "樱花藤蔓"),
+    ("marine", "海盐编绳"),
+    ("starlight", "月夜星河"),
 ];
 pub const MAX_ROPES: usize = 8;
 pub const CAPACITY: usize = 50;
@@ -280,6 +285,21 @@ impl Scene {
         self.temporary.retain(|t| &t.item != item);
     }
 }
+/// 总数超过门槛后才检查过期时间。天数为零表示关闭，门槛为零表示只按日期。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct Retention {
+    pub days: u32,
+    pub threshold: usize,
+}
+impl Retention {
+    pub const MAX_DAYS: u32 = 3650;
+    pub const MAX_COUNT: usize = 1_000_000;
+
+    pub fn cutoff(self, total: usize, at: u64) -> Option<u64> {
+        (self.days > 0 && self.days <= Self::MAX_DAYS && total > self.threshold && self.threshold <= Self::MAX_COUNT)
+            .then(|| at.saturating_sub(u64::from(self.days) * 86_400_000))
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct State {
@@ -329,7 +349,12 @@ pub struct State {
     pub pin_snap: bool,
     pub scroll_speed: usize,
     pub favorites: HashSet<Item>,
+    /// 3.2 及以前的共用天数。旧授权只覆盖文字和本机截图，首次改各自规则前保持原范围。
     pub retention_days: u32,
+    pub note_retention: Option<Retention>,
+    pub image_retention: Option<Retention>,
+    /// 记录加入篮子的时刻，不能用原图的创建或修改日期推算。
+    pub image_added: HashMap<String, u64>,
     pub images: Vec<String>,
     pub texts: Vec<Note>,
     pub owned: HashSet<String>,
@@ -369,6 +394,9 @@ pub struct State {
     pub max: i32,
     pub basket: bool,
     pub envelope: bool,
+    /// 默认杆右侧的工具箱入口。只保存工具编号，不存用户输入和结果。
+    pub toolbox: bool,
+    pub favorite_tools: Vec<usize>,
     pub click_copy: bool,
     pub click_open: bool,
     pub double_open: bool,
@@ -458,6 +486,9 @@ impl Default for State {
             scroll_speed: 1,
             favorites: HashSet::new(),
             retention_days: 0,
+            note_retention: None,
+            image_retention: None,
+            image_added: HashMap::new(),
             images: vec![],
             texts: vec![],
             owned: HashSet::new(),
@@ -493,6 +524,8 @@ impl Default for State {
             max: 142,
             basket: true,
             envelope: true,
+            toolbox: true,
+            favorite_tools: Vec::new(),
             click_copy: true,
             click_open: true,
             double_open: true,
@@ -600,6 +633,7 @@ impl State {
             28 => &mut s.pin_snap,
             29 => &mut s.shot_outside,
             30 => &mut s.instant_copy,
+            31 => &mut s.toolbox,
             _ => unreachable!(),
         }
     }
@@ -776,6 +810,7 @@ impl State {
     }
     pub fn collect_from(&mut self, s: String, owned: bool, hang: bool, source: &str) -> bool {
         if !self.images.contains(&s) {
+            self.image_added.insert(s.clone(), now());
             self.images.insert(0, s.clone())
         }
         if owned {
@@ -811,6 +846,7 @@ impl State {
                     images.insert(path);
                     self.owned.remove(path);
                     self.screenshots.remove(path);
+                    self.image_added.remove(path);
                 }
                 Item::Note(id) => {
                     notes.insert(id);
@@ -838,28 +874,76 @@ impl State {
             scene.temporary.retain(|t| keep(&t.item));
         }
     }
-    /// 自动清理仅整理过期的本机截图记录和文字。外部原件、收藏、挂件一律保留。
-    pub fn expired(&self, at: u64) -> Vec<Item> {
-        if self.retention_days == 0 {
-            return vec![];
+    /// 沿用旧程序写入文件名的本机截图时间。外部图片即使同名也不信任其文件名。
+    fn capture_time(&self, path: &str) -> Option<u64> {
+        if !self.owned.contains(path) {
+            return None;
         }
-        let cutoff = at.saturating_sub(u64::from(self.retention_days) * 86400000);
+        let ms = Path::new(path).file_stem()?.to_str()?.strip_prefix("截图_")?.parse::<u64>().ok()?;
+        (ms > 0).then_some(ms)
+    }
+    /// 升级后没有可靠时间的旧记录从本次加入开始计算。返回新增数量供启动时一次写回。
+    pub fn stamp_images(&mut self, at: u64) -> usize {
+        let mut added = 0;
+        for path in &self.images {
+            if !self.image_added.contains_key(path) {
+                self.image_added.insert(path.clone(), self.capture_time(path).unwrap_or(at));
+                added += 1
+            }
+        }
+        added
+    }
+    pub fn retention(&self, images: bool) -> Retention {
+        let rule = if images { self.image_retention } else { self.note_retention };
+        rule.unwrap_or(Retention { days: self.retention_days, threshold: 0 })
+    }
+    pub fn set_retention(&mut self, images: bool, rule: Retention) {
+        if images {
+            self.image_retention = Some(rule)
+        } else {
+            self.note_retention = Some(rule)
+        }
+        if self.image_retention.is_some() && self.note_retention.is_some() {
+            self.retention_days = 0
+        }
+    }
+    /// 规则预览与定时整理使用相同的总数和时间边界。保护所有场景的挂件、锁定项、收藏和置顶文字。
+    pub fn expired_for(&self, at: u64, images: bool, proposed: Option<Retention>) -> Vec<Item> {
+        let rule = proposed.unwrap_or_else(|| self.retention(images));
+        let total = if images { self.images.len() } else { self.texts.len() };
+        let Some(cutoff) = rule.cutoff(total, at) else { return Vec::new() };
         let protected: HashSet<_> = self
             .scenes
             .iter()
             .flat_map(|s| s.rods.iter().flat_map(|r| &r.items).chain(&s.locked))
             .chain(&self.favorites)
             .collect();
-        self.texts
-            .iter()
-            .filter(|n| !n.pinned && n.activity() > 0 && n.activity() < cutoff)
-            .map(|n| Item::Note(n.id.clone()))
-            .chain(self.images.iter().filter(|p| self.owned.contains(*p)).filter_map(|p| {
-                let created = Path::new(p).file_stem()?.to_str()?.strip_prefix("截图_")?.parse::<u64>().ok()?;
-                (created > 0 && created < cutoff).then(|| Item::Image(p.clone()))
-            }))
-            .filter(|it| !protected.contains(it))
-            .collect()
+        if images {
+            self.images
+                .iter()
+                .filter_map(|path| {
+                    let added = if proposed.is_none() && self.image_retention.is_none() {
+                        self.capture_time(path)?
+                    } else {
+                        *self.image_added.get(path)?
+                    };
+                    (added > 0 && added < cutoff).then(|| Item::Image(path.clone()))
+                })
+                .filter(|it| !protected.contains(it))
+                .collect()
+        } else {
+            self.texts
+                .iter()
+                .filter(|n| !n.pinned && n.activity() > 0 && n.activity() < cutoff)
+                .map(|n| Item::Note(n.id.clone()))
+                .filter(|it| !protected.contains(it))
+                .collect()
+        }
+    }
+    pub fn expired(&self, at: u64) -> Vec<Item> {
+        let mut list = self.expired_for(at, false, None);
+        list.extend(self.expired_for(at, true, None));
+        list
     }
     pub fn shared_note(&self, it: &Item) -> bool {
         matches!(it, Item::Note(_))
@@ -919,6 +1003,9 @@ impl State {
             }
             self.owned.remove(p);
             self.screenshots.remove(p);
+            if let Some(added) = self.image_added.remove(p) {
+                self.image_added.insert(new.path().into(), added);
+            }
         }
         if changed {
             if let Some(tags) = self.tags.remove(old.path()) {
@@ -941,6 +1028,8 @@ impl State {
         {
             return Err(io::Error::other("版本、场景或材质编号无效"));
         }
+        let mut tools = HashSet::new();
+        self.favorite_tools.retain(|&i| i < crate::tools::CARDS.len() && tools.insert(i));
         for w in &mut self.pen_widths {
             *w = (*w).clamp(1, 48)
         }
@@ -984,6 +1073,15 @@ impl State {
         }
         if !matches!(self.retention_days, 0 | 7 | 30 | 90 | 180) {
             self.retention_days = 0;
+        }
+        for rule in [&mut self.note_retention, &mut self.image_retention].into_iter().flatten() {
+            if rule.days == 0 || rule.days > Retention::MAX_DAYS || rule.threshold > Retention::MAX_COUNT {
+                *rule = Retention::default();
+            }
+        }
+        if !self.image_added.is_empty() {
+            let known: HashSet<_> = self.images.iter().collect();
+            self.image_added.retain(|path, time| known.contains(path) && *time != 0);
         }
         self.basket_filter = self.basket_filter.min(2);
         self.basket_days = self.basket_days.min(6);
@@ -1125,6 +1223,9 @@ impl State {
         if import {
             // 通过备份导入时不继承自动清理，需在本机重新选择。
             state.retention_days = 0;
+            state.note_retention = None;
+            state.image_retention = None;
+            state.image_added.clear();
             // 未完成截图的保存授权只在本机生效，不能由备份开启。
             state.draft_enabled = false;
             state.ocr_cache = false;
@@ -1132,6 +1233,7 @@ impl State {
             state.home_notes = false;
             state.screenshots.extend(state.owned.drain());
             let base = now();
+            state.stamp_images(base);
             for (i, scene) in state.scenes.iter_mut().enumerate() {
                 scene.id = base + i as u64
             }
@@ -1328,6 +1430,7 @@ impl State {
         old.home_notes = self.home_notes;
         old.clip_exclusions.clone_from(&self.clip_exclusions);
         if start == 0 {
+            old.stamp_images(now());
             old.validate()?;
             return Ok(old);
         }
@@ -1359,6 +1462,7 @@ impl State {
             }
         }
         merged.screenshots.extend(old.screenshots);
+        merged.stamp_images(now());
         for mut scene in old.scenes {
             for item in scene.rods.iter_mut().flat_map(|r| &mut r.items).chain(&mut scene.locked) {
                 if let Item::Note(id) = item {
@@ -1454,6 +1558,8 @@ impl State {
             max,
             basket,
             envelope,
+            toolbox,
+            favorite_tools,
             click_copy,
             click_open,
             double_open,
@@ -1564,6 +1670,10 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
         8 => 8.,
         9 => 11.,
         0 | 4 => 48.,
+        12 => 105.,
+        13 => 155.,
+        14 => 180.,
+        15 => 130.,
         _ => 200.,
     };
     limit * (1. - (-dy.max(0.) / 220.).exp())
@@ -1595,6 +1705,77 @@ mod tests {
         assert_eq!(state.images, [r"D:\外部\截图_1300.png"]);
         assert_eq!(state.texts.len(), 3);
         assert_eq!(state.scenes[1].locate(&list[2]), Some((0, 0)));
+    }
+    #[test]
+    fn retention_is_independent_and_uses_strict_count_and_age() {
+        let mut s = State::default();
+        let day = 86_400_000;
+        let time = day * 100;
+        let rule = Retention { days: 7, threshold: 2 };
+        s.set_retention(true, rule);
+        s.set_retention(false, Retention { days: 2, threshold: 1 });
+        let id = s.add_text("过期".into()).unwrap();
+        s.texts[0].created = 1;
+        for (path, stamp) in [(r"D:\手动.png", 1), (r"D:\系统.png", time - day * 7)] {
+            s.collect(path.into(), false, false);
+            s.image_added.insert(path.into(), stamp);
+        }
+        assert!(s.expired(time).is_empty());
+        s.collect(r"D:\新导入_20000101.png".into(), false, false);
+        let image = Item::Image(r"D:\手动.png".into());
+        assert_eq!(s.expired(time).as_slice(), std::slice::from_ref(&image));
+        s.screenshots.insert(r"D:\系统.png".into());
+        assert_eq!(s.expired(time + 1).len(), 2);
+        s.add_text("近期".into());
+        s.texts[0].created = time - day * 2;
+        assert_eq!(s.expired(time), [Item::Note(id), image.clone()]);
+        s.set_retention(true, Retention::default());
+        assert_eq!(s.expired(time).len(), 1);
+        s.set_retention(false, Retention { days: 1, threshold: 0 });
+        s.texts[0].pinned = true;
+        s.add_text("过期".into());
+        assert!(s.expired(time).is_empty());
+        assert!(s.relink(&image, Item::Image(r"D:\移动.png".into())));
+        assert_eq!(s.image_added.get(r"D:\移动.png"), Some(&1));
+        assert!(!s.image_added.contains_key(image.path()));
+        s.set_retention(true, rule);
+        let expired = s.expired(time);
+        s.forget(&expired);
+        assert_eq!(s.image_added.len(), 2);
+        assert!(s.images.iter().all(|path| s.image_added.contains_key(path)));
+    }
+    #[test]
+    fn retention_migrates_without_expanding_old_permission_or_trusting_filenames() {
+        let mut s = State { retention_days: 30, ..State::default() };
+        let at = 90 * 86_400_000;
+        let owned = r"D:\Captures\截图_1200.png".to_owned();
+        let external = r"D:\手动\截图_1200.png".to_owned();
+        s.images = vec![owned.clone(), external.clone()];
+        s.owned.insert(owned.clone());
+        s.validate().unwrap();
+        assert_eq!(s.stamp_images(at), 2);
+        assert_eq!(s.stamp_images(at + 10), 0);
+        assert_eq!(s.image_added[&owned], 1200);
+        assert_eq!(s.image_added[&external], at);
+        let future = at * 2;
+        assert_eq!(s.expired(future), [Item::Image(owned.clone())]);
+        s.set_retention(false, Retention::default());
+        assert_eq!(s.retention(true).days, 30);
+        let next = Retention { days: 1, threshold: 0 };
+        assert_eq!(s.expired_for(future, true, Some(next)).len(), 2);
+        s.set_retention(true, next);
+        assert_eq!(s.retention_days, 0);
+        assert_eq!(s.expired(future).len(), 2);
+        s.favorites.insert(Item::Image(owned));
+        s.rack_mut().place(Item::Image(external), 0, 0);
+        assert!(s.expired(future).is_empty());
+        assert!(s.preferences().get("image_added").is_none());
+        assert!(s.preferences().get("image_retention").is_none());
+        s.note_retention = Some(Retention { days: Retention::MAX_DAYS + 1, threshold: 0 });
+        s.image_retention = Some(Retention { days: 1, threshold: Retention::MAX_COUNT + 1 });
+        s.validate().unwrap();
+        assert_eq!(s.retention(false), Retention::default());
+        assert_eq!(s.retention(true), Retention::default());
     }
     #[test]
     fn migrate_toolbar_only_once_and_restore_all_bindings() {
@@ -1848,6 +2029,26 @@ mod tests {
         assert_eq!((restored.line_curve, restored.shot_seconds), (-25, 17));
         pref["collect_text"] = true.into();
         assert!(old.with_preferences(pref).is_err());
+    }
+    #[test]
+    fn old_rack_preferences_enable_the_toolbox_without_losing_choices() {
+        let mut old = State { theme: 14, basket: false, envelope: true, drag_actions: [1, 2], ..State::default() };
+        let mut json = serde_json::to_value(&old).unwrap();
+        for key in ["toolbox", "favorite_tools"] {
+            json.as_object_mut().unwrap().remove(key);
+        }
+        let mut upgraded: State = serde_json::from_value(json).unwrap();
+        upgraded.validate().unwrap();
+        assert!(upgraded.toolbox && upgraded.favorite_tools.is_empty());
+        assert_eq!(
+            (upgraded.theme, upgraded.basket, upgraded.envelope, upgraded.drag_actions),
+            (14, false, true, [1, 2])
+        );
+        old.toolbox = false;
+        old.favorite_tools = vec![18, 24, 18, usize::MAX, 60];
+        let settings = upgraded.with_preferences(old.preferences()).unwrap();
+        assert!(!settings.toolbox);
+        assert_eq!(settings.favorite_tools, [18, 24, 60]);
     }
     #[test]
     fn motion() {

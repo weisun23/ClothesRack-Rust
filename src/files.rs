@@ -17,7 +17,6 @@ pub(super) enum Task {
     Pdf,
     Compare,
     Duplicates,
-    Digest,
     Archive(PathBuf, Box<State>),
     Restore(PathBuf),
     Repair,
@@ -28,7 +27,6 @@ enum Output {
     Directory(PathBuf),
     Compared(Box<[Thumb; 3]>),
     Duplicates(HashSet<String>, usize),
-    Digest(String),
     Imported(Box<State>, PathBuf, Vec<PathBuf>),
     Relink(Vec<(String, String)>, usize),
 }
@@ -61,7 +59,7 @@ fn advance(done: &AtomicUsize, n: usize) -> io::Result<()> {
 }
 
 /// 按块求文件校验值，避免把大文件整体映射到内存。
-fn checksum(path: &str, done: &AtomicUsize) -> io::Result<String> {
+pub(super) fn checksum(path: &str, done: &AtomicUsize) -> io::Result<String> {
     let mut file = fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("请指定普通文件"));
@@ -264,7 +262,6 @@ fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize)
             };
             return Ok(Output::Photo { pic, png, pin, point, sequence, scene });
         }
-        Task::Digest => return Ok(Output::Digest(checksum(&paths[0], done)?)),
         Task::Compare => return compare(&paths, done),
         Task::Duplicates => return duplicates(&paths, done),
         _ => {}
@@ -637,7 +634,7 @@ impl App {
             return Ok(());
         }
         let dir = match task {
-            Task::Duplicates | Task::Compare | Task::Digest | Task::Photo(..) => None,
+            Task::Duplicates | Task::Compare | Task::Photo(..) => None,
             _ => {
                 let Some(dir) = directory() else { return Ok(()) };
                 Some(PathBuf::from(dir))
@@ -725,7 +722,6 @@ impl App {
                     self.notice_copy(ok, true)
                 }
             }
-            Output::Digest(value) => self.tool_result("SHA-256", &value),
             Output::Directory(path) => {
                 if !shell(&path.to_string_lossy(), None) {
                     self.flash("已生成副本，请到所选目录查看")
@@ -1201,18 +1197,21 @@ fn stage_archive(folder: &Path, root: &Path, done: &AtomicUsize) -> io::Result<O
                 }
             }
         }
-        for (old, new) in paths {
+        for (old, new) in &paths {
+            if let Some(added) = state.image_added.remove(old) {
+                state.image_added.insert(new.clone(), added);
+            }
             if state.favorites.remove(&Item::Image(old.clone())) {
                 state.favorites.insert(Item::Image(new.clone()));
             }
-            if state.screenshots.remove(&old) {
+            if state.screenshots.remove(old) {
                 state.screenshots.insert(new.clone());
             }
-            if let Some(v) = state.labels.remove(&old) {
+            if let Some(v) = state.labels.remove(old) {
                 state.labels.insert(new.clone(), v);
             }
-            if let Some(v) = state.tags.remove(&old) {
-                state.tags.insert(new, v);
+            if let Some(v) = state.tags.remove(old) {
+                state.tags.insert(new.clone(), v);
             }
         }
         state.validate()?;
@@ -1233,6 +1232,11 @@ fn stage_archive(folder: &Path, root: &Path, done: &AtomicUsize) -> io::Result<O
             let mut used = HashSet::new();
             for row in &mut rows {
                 row.scene = *scenes.get(&row.scene).ok_or_else(|| io::Error::other("找不到贴图所属场景"))?;
+                if let Some(Item::Image(path)) = &mut row.source {
+                    if let Some(new) = paths.get(path) {
+                        path.clone_from(new);
+                    }
+                }
                 if !used.insert(row.snapshot) {
                     return Err(io::Error::other("贴图编号重复"));
                 }

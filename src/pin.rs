@@ -10,6 +10,34 @@ use std::{fs, io, path::Path};
 mod tests {
     use super::*;
     #[test]
+    fn search_preview_never_covers_the_list_or_leaves_the_monitor() {
+        for work in
+            [rect(0, 0, 1920, 1128), rect(-1366, 0, 1366, 720), rect(32, 48, 800, 560), rect(0, -1440, 2560, 1400)]
+        {
+            for dpi in [1., 1.25, 1.5, 2., 3.] {
+                for saved in [None, Some([work.x, work.y]), Some([9999, 9999])] {
+                    for folded in [true, false] {
+                        let (a, k) = crate::panel_layout(work, dpi, saved, folded);
+                        let row = rect(a.x + 80, a.y + 110, a.w - 90, (48. * k) as i32);
+                        let Some(b) = side_preview(work, a, row, dpi) else {
+                            assert!(work.w - a.w < 200 && work.h - a.h < 150);
+                            continue;
+                        };
+                        assert!(work.hit(b.x, b.y) && work.hit(b.x + b.w - 1, b.y + b.h - 1));
+                        assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+                        assert!(b.w <= work.w * 35 / 100 && b.h <= work.h * 44 / 100);
+                    }
+                }
+            }
+        }
+        let work = rect(0, 0, 1680, 980);
+        let row = rect(400, 235, 560, 50);
+        let b = side_preview(work, rect(230, 45, 1040, 715), row, 1.25).unwrap();
+        assert!(b.x >= 1270 && b.y <= 260 && b.y + b.h >= 260);
+        assert!(side_preview(work, rect(620, 45, 1040, 715), row, 1.25).unwrap().x < 620);
+        assert!(side_preview(work, work, row, 1.).is_none());
+    }
+    #[test]
     fn drag_snaps_to_nearest_overlapping_edge() {
         let work = rect(-1920, -100, 1920, 1080);
         let adjacent = rect(-1100, 10, 220, 130);
@@ -18,6 +46,40 @@ mod tests {
         assert_eq!(snap_position(work, rect(-877, 600, 170, 190), std::iter::once(adjacent), 8), (-877, 600));
         assert_eq!(snap_position(work, rect(-165, 894, 170, 90), std::iter::empty(), 8), (-170, 890));
     }
+}
+/// 搜索结果旁的小图使用独立的尺寸上限。优先横向贴近结果，窄屏才使用上下空位，绝不移位主窗口。
+pub(super) fn side_preview(work: Area, panel: Area, row: Area, dpi: f32) -> Option<Area> {
+    let gap = (5. * dpi).round() as i32;
+    let w = ((368. * dpi) as i32).min(work.w * 35 / 100);
+    let h = ((294. * dpi) as i32).min(work.h * 44 / 100);
+    let right = panel.x + panel.w + gap;
+    let bottom = panel.y + panel.h + gap;
+    let left_w = w.min(panel.x - work.x - gap);
+    let right_w = w.min(work.x + work.w - right);
+    let top_h = h.min(panel.y - work.y - gap);
+    let bottom_h = h.min(work.y + work.h - bottom);
+    let x = (row.x + (row.w - w) / 2).clamp(work.x, work.x + work.w - w);
+    let y = (row.y + (row.h - h) / 2).clamp(work.y, work.y + work.h - h);
+    let choices = [
+        rect(right, y, right_w, h),
+        rect(panel.x - gap - left_w, y, left_w, h),
+        rect(x, bottom, w, bottom_h),
+        rect(x, panel.y - gap - top_h, w, top_h),
+    ];
+    let mut best = None;
+    let mut score = 0;
+    for (index, r) in choices.into_iter().enumerate() {
+        if r.w < 80 || r.h < 58 {
+            continue;
+        }
+        // 用近似 4:3 的有效宽度比较可读空间，同等条件优先列表右侧。
+        let quality = r.w.min(r.h * 4 / 3) * if index < 2 { 12 } else { 10 };
+        if quality > score {
+            score = quality;
+            best = Some(r);
+        }
+    }
+    best
 }
 pub struct Pin {
     pub hwnd: HWND,
@@ -31,6 +93,8 @@ pub struct Pin {
     /// 锁定只限制窗口移动和拉伸，仍可平移放大的内容。
     pub position_locked: bool,
     pub preview: bool,
+    /// 搜索页的临时预览从首次绘制就限制在该区域，避免先闪现一帧居中大图。
+    pub(super) side: Option<Area>,
     pub item: Option<crate::model::Item>,
     pub drag: Option<(i32, i32)>,
     pub hits: Hits,
@@ -62,7 +126,14 @@ impl Drop for Pin {
     }
 }
 impl Pin {
-    pub fn new(img: Canvas, label: Option<String>, preview: bool, percent: i32, group: usize) -> io::Result<Self> {
+    pub fn new(
+        img: Canvas,
+        label: Option<String>,
+        preview: bool,
+        percent: i32,
+        group: usize,
+        side: Option<Area>,
+    ) -> io::Result<Self> {
         let hwnd = window("晾衣架 · 贴图", if preview { WS_EX_NOACTIVATE } else { 0 })?;
         let (work, _) = monitor(true);
         let frac = if preview { percent as f32 / 100. } else { 0.66 };
@@ -77,6 +148,7 @@ impl Pin {
             through: false,
             position_locked: false,
             preview,
+            side,
             item: None,
             drag: None,
             hits: vec![],
@@ -220,15 +292,29 @@ impl Pin {
     /// 同一绘制入口可将验证画面写入独立测试目录，不需读取桌面。
     pub fn render(&mut self, center: bool, preview: Option<&Path>) -> io::Result<()> {
         let old = pos(self.hwnd);
-        let (work, dpi) = if center { monitor(true) } else { screen(old.x + old.w / 2, old.y + old.h / 2, true) };
+        let (work, dpi) = if let Some(slot) = self.side {
+            (slot, screen(slot.x + slot.w / 2, slot.y + slot.h / 2, true).1)
+        } else if center {
+            monitor(true)
+        } else {
+            screen(old.x + old.w / 2, old.y + old.h / 2, true)
+        };
+        let compact = self.side.is_some();
+        let show_bar = !self.mini
+            && !self.tools_hidden
+            && (!compact || work.w >= (184. * dpi) as i32 && work.h >= (112. * dpi) as i32);
+        let bar = if show_bar { (if compact { 34. } else { 43. } * dpi) as i32 } else { 0 };
+        if compact {
+            self.scale =
+                ((work.w - 20) as f32 / self.img.w as f32).min((work.h - bar - 20) as f32 / self.img.h as f32).min(1.);
+        }
         let z = if self.mini { 160. / self.img.w.max(self.img.h) as f32 } else { self.scale };
         let iw = (self.img.w as f32 * z).round().max(1.) as i32;
         let ih = (self.img.h as f32 * z).round().max(1.) as i32;
-        let bar = if self.mini || self.tools_hidden { 0 } else { (43. * dpi) as i32 };
-        let max = if self.reader { self.percent as f32 / 100. } else { 1. };
+        let max = if self.reader && !compact { self.percent as f32 / 100. } else { 1. };
         let vw = iw.min(((work.w as f32 * max) as i32 - 20).max(1));
         let vh = ih.min(((work.h as f32 * max) as i32 - 20 - bar).max(1));
-        let w = (vw + 20).max(if self.mini || self.tools_hidden { 64 } else { (335. * dpi) as i32 });
+        let w = if compact { work.w } else { (vw + 20).max(if show_bar { (335. * dpi) as i32 } else { 64 }) };
         let h = vh + 20 + bar;
         let mut c = Canvas::new(w, h)?;
         c.clear(0);
@@ -242,7 +328,19 @@ impl Pin {
         c.smoothing(self.smooth);
         c.clipped(&self.img, self.image_bounds, self.viewport);
         self.hits.clear();
-        if !self.mini && !self.tools_hidden {
+        if show_bar && compact {
+            c.scale(dpi);
+            let width = (w as f32 / dpi) as i32;
+            let y = ((h - bar) as f32 / dpi) as i32 - 3;
+            let actions = [(Act::Lock, "固定"), (Act::Copy, "复制"), (Act::Edit, "标注"), (Act::PinMenu, "更多")];
+            let n = if width >= 252 { 4 } else { 3 };
+            let step = ((width - 20) / n).min(82);
+            for i in 0..n {
+                let (a, title) = actions[if n == 3 && i == 2 { 3 } else { i as usize }];
+                let b = rect((width - n * step) / 2 + i * step + 2, y, step - 4, 27);
+                button(&mut c, &mut self.hits, a, b, title, i == 0, Act::None);
+            }
+        } else if show_bar {
             c.scale(dpi);
             let width = (w as f32 / dpi) as i32;
             let y = ((h - bar) as f32 / dpi) as i32 - 4;
@@ -293,7 +391,7 @@ impl Pin {
         }
         let (x, y) = if self.position_locked {
             (old.x, old.y)
-        } else if center {
+        } else if center || compact {
             (work.x + (work.w - w) / 2, work.y + (work.h - h) / 2)
         } else {
             (old.x + (old.w - w) / 2, old.y + (old.h - h) / 2)
@@ -320,6 +418,7 @@ impl Pin {
     }
     pub fn fixed(&mut self) {
         self.preview = false;
+        self.side = None;
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE) as isize);
@@ -339,7 +438,8 @@ impl Pin {
     }
     /// 静止后只隐藏操作区，保留图片可交互。拖动、平移或缩放过程中不改变窗口尺寸。
     pub fn idle_tools(&mut self, hide: bool) -> io::Result<()> {
-        if self.tools_hidden != hide
+        if self.side.is_none()
+            && self.tools_hidden != hide
             && !self.mini
             && self.drag.is_none()
             && self.resize.is_none()
@@ -621,6 +721,9 @@ pub struct SavedPin {
     pub scene: u64,
     pub group: usize,
     pub(super) snapshot: u64,
+    /// 只保存与历史的关联键，便签不写正文，重启后仍能排除正在使用的记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<crate::model::Item>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placement: Option<Placement>,
     label: Option<String>,
@@ -713,7 +816,7 @@ pub fn legacy_groups(source: &Path, scenes: &mut [crate::model::Scene]) -> io::R
                 if n > 24_000_000 || group_pixels > 64_000_000 || pixels > 256 * 1024 * 1024 / 4 {
                     return Err(io::Error::other("贴图像素超过迁移上限"));
                 }
-                let mut pin = Pin::new(image, None, false, 80, i)?;
+                let mut pin = Pin::new(image, None, false, 80, i, None)?;
                 pin.scene = scene.id;
                 let (x, y) = (snap.x.round() as i32, snap.y.round() as i32);
                 let (work, dpi) = screen(x, y, true);
@@ -757,6 +860,11 @@ pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin
             scene: p.scene,
             group: p.group,
             snapshot: p.snapshot.unwrap(),
+            source: p
+                .item
+                .as_ref()
+                .filter(|it| matches!(it, crate::model::Item::Image(_) | crate::model::Item::Note(_)))
+                .cloned(),
             placement: p.placement,
             label: None,
             x: a.x,
@@ -826,6 +934,11 @@ pub fn restore(
     for mut row in rows {
         // 旧版快照的原文不再写回，只恢复静态像素。
         row.label = None;
+        row.source = row.source.filter(|it| match it {
+            crate::model::Item::Image(path) => state.images.contains(path),
+            crate::model::Item::Note(id) => state.texts.iter().any(|n| &n.id == id),
+            _ => false,
+        });
         if pins.len() >= 128 || !state.scenes.iter().any(|s| s.id == row.scene && row.group < s.groups.len()) {
             deferred.push(row);
             continue;
@@ -853,7 +966,8 @@ pub fn restore(
         *count += n;
         pixels += n;
         bytes += size;
-        let mut p = Pin::new(img, None, false, state.preview, row.group)?;
+        let mut p = Pin::new(img, None, false, state.preview, row.group, None)?;
+        p.item = row.source;
         p.reader = row.reader;
         p.dark = dark_mode(state.appearance);
         if state.pin_auto_hide {

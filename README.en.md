@@ -19,6 +19,8 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 
 | Task | How to do it |
 | --- | --- |
+| Preview a search result | In the 3.3 preview, hover over an image to see it beside the panel. Switch rows or leave to dismiss it. Use the taskbar to return to the main panel. |
+| Manage history | Under **Settings → Data**, set image and note retention separately. You can require the list to exceed a count before removing old entries. Both rules default to off. Image files stay on disk. |
 | Drag an item out | Left-drag to another app or Explorer. Right-drag to pin at the pointer. Files become path labels when pinned. Change either button under **Settings → Mouse**. Press **Esc**, drag back or drop on Cancel to stop. |
 | Dismiss the capture card | The default is four seconds. Hover to pause, leave to restart, or click outside to dismiss. Choose 1–60 seconds, toggle outside clicks, or turn cards off under **Settings → Capture**. |
 | Read text or a table | Press **Y** for text or **Shift+Y** for a table. Review before copying. **Shift+M** masks potentially sensitive lines. Check for missing masks and table errors before sharing. Recognition requires the relevant Windows OCR language. |
@@ -27,7 +29,7 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 | Manage pins | **Ctrl+Alt+V** pins clipboard content. Manage groups, locate pins, select multiple pins and save layouts in the pin manager. Shift-drag moves unlocked visible pins in the same group. |
 | Compare or convert images | Select images in the basket and choose **Image tools**. Compare two images with a slider or a difference overlay. Create copies in PNG, JPEG or lossless WebP, combine images or export a PDF. Animated files export as a still frame. |
 | Automate the rack | Right-click a rod to configure matching rules. Manual drops take precedence. Right-click an item to remove it after one use, after a delay or at midnight. Expiry only detaches the item. |
-| Use a local utility | Open **Tools** for text cleanup, JSON, CSV, URL encoding, timestamps, color formats, units, SHA-256 and Windows utilities. |
+| Use a local utility | In 3.2, click the toolbox on the default rod or open **Tools** in the sidebar. Right-click the toolbox for favorites. Press **Ctrl+K** to search and **Ctrl+Enter** to run. Drag the divider to resize the editors. Save or copy results before closing the window. |
 
 ![Local tools](docs/images/en-tools.png)
 

@@ -1,6 +1,6 @@
 [package]
 name = "clothesrack"
-version = "3.0.0"
+version = "3.3.0"
 edition = "2021"
 description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
 repository = "https://github.com/weisun23/ClothesRack-Rust"
@@ -22,9 +22,15 @@ path = "tools/pack.rs"
 
 [dependencies]
 image-webp = "0.2.5"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+qrcode = { version = "0.14", default-features = false }
+similar = { version = "2", default-features = false, features = ["text"] }
+csv = "1"
+quick-xml = "0.38"
+sqlformat = "0.3"
 quircs = "0.10.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole",

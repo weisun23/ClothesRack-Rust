@@ -1,0 +1,4 @@
+普通面板=true 收到 Windows TaskbarButtonCreated=true
+普通面板=false 收到 Windows TaskbarButtonCreated=false
+普通面板=true 收到 Windows TaskbarButtonCreated=true
+通过 非激活测试窗与真实任务栏创建通知，未读取本机资料

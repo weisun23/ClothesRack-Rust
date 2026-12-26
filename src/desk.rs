@@ -36,7 +36,6 @@ impl Page {
                 | Self::Settings
                 | Self::Themes
                 | Self::Scenes
-                | Self::Tools
                 | Self::Pins
         )
     }
@@ -46,7 +45,6 @@ pub enum Act {
     #[default]
     None,
     Go(Page),
-    ToolTab(usize),
     Utility(usize),
     ImageTools,
     Compare(usize),
@@ -155,7 +153,11 @@ pub enum Act {
     HoverTime,
     HideTime,
     PreviewSample,
-    Retention,
+    Retention(bool),
+    KeepDays(u32),
+    KeepCount(usize),
+    SaveRetention,
+    CancelRetention,
     Star(usize),
     Favorites,
     Pending,
@@ -225,7 +227,7 @@ pub const GRID_COLS: [usize; 4] = [5, 4, 3, 1];
 pub const VIEW_SIZES: [usize; 4] = [20, 12, 6, 6];
 /// 保留旧版 0～3 的日期编号。图片、便签、搜索共用一个时间筛选。
 pub const PERIODS: [&str; 7] = ["全部时间", "今天", "近 7 天", "近 30 天", "昨天", "本周其他", "更早"];
-pub const FLAGS: [(&str, &str, usize); 31] = [
+pub const FLAGS: [(&str, &str, usize); 32] = [
     ("图片复制提醒", "成功复制图片时在右下角提示。", 7),
     ("文字复制提醒", "仅控制成功提醒，失败始终提示。", 7),
     ("收集剪贴板图片", "自动将新复制的图片保存到本机。", 7),
@@ -246,7 +248,7 @@ pub const FLAGS: [(&str, &str, usize); 31] = [
     ("框选放大镜", "显示像素和色值，按 Alt 临时显示。", 2),
     ("截图后快捷预览", "悬停保留操作卡，可编辑或贴图。", 2),
     ("静止时隐藏工具栏", "鼠标移到贴图上即可重新显示。", 3),
-    ("长按图片进入编辑", "长按图片挂件打开编辑器，另存副本后保留原图。", 9),
+    ("长按图片进入编辑", "长按图片编辑并另存，保留原图。", 9),
     ("允许外部拖出", "从挂架或图片篮子拖到其他应用。", 9),
     ("上沿横向滑动", "关闭后停靠上沿即可展开；也可将触发距离调到 0。", 1),
     ("自动检查更新", "启动后检查新版，下载与安装分别征求确认。", 6),
@@ -257,6 +259,7 @@ pub const FLAGS: [(&str, &str, usize); 31] = [
     ("贴图边缘吸附", "靠近屏幕或贴图自动对齐，Alt 暂停。", 3),
     ("点击别处关闭通知", "点击卡片以外的位置立即关闭。", 2),
     ("单击立即复制", "开启后双击也会先复制一次。", 9),
+    ("显示工具箱", "在默认杆右侧常驻工具箱入口。", 1),
 ];
 pub const NUMBERS: [(&str, &str); 8] = [
     ("触发距离", "按当前屏幕宽度的百分比计算，0 表示停靠触发。"),
@@ -274,7 +277,7 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (0, Act::Changes, "查看已改偏好", "对照默认值，点击任意一项跳转。"),
     (0, Act::Appearance, "界面外观", "浅色、深色或跟随 Windows。"),
     (0, Act::Display, "显示器与上沿响应", "选择挂架显示器，可逐屏关闭上沿响应。"),
-    (0, Act::Go(Page::Themes), "外观材质", "预览十二种材质，点击保存。"),
+    (0, Act::Go(Page::Themes), "外观材质", "预览全架材质，点击保存。"),
     (2, Act::ShotTime, "截图通知时长", "鼠标停在卡片时暂停，移开后重新计时。"),
     (9, Act::DragAction(0), "左键拖出", "拖向外部应用、桌面贴图或复制内容。"),
     (9, Act::DragAction(1), "右键拖出", "只点右键仍打开原菜单，拖出后按落点操作。"),
@@ -288,7 +291,8 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (2, Act::RecoverDraft, "找回未完成截图", "异常退出后打开上次保存的框选画面。"),
     (3, Act::PinMenu, "贴图管理", "排列、收纳或恢复本组贴图。"),
     (3, Act::Go(Page::Images), "从图片篮子批量钉图", "先选择多张图片，再点钉图。"),
-    (5, Act::Retention, "自动清理", "按日期清理未挂载的历史记录，保留原文件。"),
+    (5, Act::Retention(true), "图片篮子保留", "按加入时间整理全部图片记录，保留原图。"),
+    (5, Act::Retention(false), "文字信封保留", "按最近收集时间清理，保留置顶和收藏文字。"),
     (5, Act::Backup, "每日备份", "默认关闭。开启后保留最近 7 份配置和记录。"),
     (5, Act::RestoreRecords, "恢复记录与备份", "仅补回缺失记录，图片原件需先从回收站还原。"),
     (5, Act::Export, "备份配置", "导出 JSON，包含文字及图片路径。"),
@@ -365,16 +369,31 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
         Act::Exclude => format!("{} 项", s.clip_exclusions.len()),
         Act::IgnoreWords => format!("{} 条", s.ignore_phrases.len()),
         Act::ClipPause => on(s.clip_pause_until > now()),
-        Act::Retention => {
-            if s.retention_days == 0 {
+        Act::Retention(images) => {
+            let Retention { days, threshold } = s.retention(images);
+            if days == 0 {
                 "关闭".into()
+            } else if images && s.image_retention.is_none() {
+                if crate::lang::english() {
+                    format!("Local · {days} d")
+                } else {
+                    format!("本机 · {days} 天")
+                }
+            } else if threshold != 0 {
+                if crate::lang::english() {
+                    format!(">{threshold} · {days}d")
+                } else {
+                    format!(">{threshold} · {days}天")
+                }
             } else {
-                format!("{} 天", s.retention_days)
+                format!("{days} 天")
             }
         }
         Act::Animation => {
             if s.reduce_motion {
                 "减少动态效果".into()
+            } else if crate::lang::english() {
+                format!("{}% · Burst {}", s.motion_speed, if s.clear_sparks { "on" } else { "off" })
             } else {
                 format!("{}% · 散开{}", s.motion_speed, on(s.clear_sparks))
             }
@@ -396,13 +415,15 @@ pub fn changed(s: &State, startup: bool) -> Vec<(Act, String)> {
         let old = setting_value(&defaults, false, a);
         let next = setting_value(s, startup, a);
         if !old.is_empty() && old != next && a != Act::Autostart {
-            out.push((a, format!("{} · {label}     {old} → {next}", TABS[section])))
+            // 分别翻译标题和状态，拼成菜单后无法按完整词条匹配。
+            let [tab, name, before, after] = [TABS[section], label, &old, &next].map(crate::lang::label);
+            out.push((a, format!("{tab} · {name}     {before} → {after}")))
         }
     }
     out
 }
 
-fn flags(s: &State, startup: bool) -> [bool; 31] {
+fn flags(s: &State, startup: bool) -> [bool; FLAGS.len()] {
     [
         s.image_feedback,
         s.text_feedback,
@@ -435,6 +456,7 @@ fn flags(s: &State, startup: bool) -> [bool; 31] {
         s.pin_snap,
         s.shot_outside,
         s.instant_copy,
+        s.toolbox,
     ]
 }
 
@@ -451,24 +473,27 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::Appearance => "暗色 夜间模式 深色主题 日间 亮色",
             Act::Customize => "自定义图标 排序 截图按钮 扫码 二维码 识别 序号",
             Act::Format => "颜色 rgb hsl hsv hex 拾色 吸色",
+            Act::Switch(31) => "tools toolbox 右侧 常驻 挂架 工具",
             Act::Switch(6) | Act::Number(1) => "大图 预览比例 悬浮 预览大小",
             Act::Number(0) => "滑动距离 滑动百分比 边缘 触发长度",
             Act::Number(3 | 4) => "缩略图尺寸 图片大小",
             Act::Number(5) => "多杆行距 绳子间隔 紧凑",
             Act::Number(6) => "透明度",
-            Act::Go(Page::Themes) => "绳子 晾衣杆 彩虹 不锈钢 实木 棉麻 主题 玻璃 亚克力 颜色 粗细 自定义 弧度",
+            Act::Go(Page::Themes) => "绳子 晾衣杆 主题 颜色 粗细 弧度 星星",
             Act::Switch(25) | Act::RecoverDraft => "崩溃 恢复截图 草稿 隐私",
             Act::Switch(26 | 27) => "隐藏 快捷操作 隐私 首页预览",
             Act::Exclude => "黑名单 进程 排除应用 不收集 剪贴板",
             Act::Sensitive => "密码 验证码 剪贴板",
             Act::Switch(2 | 3) => "自动采集 剪切板 历史记录 隐私",
             Act::Binding(_) => "热键",
-            Act::Retention => "按日期删除 过期",
+            Act::Retention(_) => {
+                "自动清理 历史 期限 天数 按日期删除 过期 数量 上限 触发 门槛 cleanup retention days limit"
+            }
             Act::Switch(23) | Act::Update => "升级 新版本",
             Act::Diagnostics => "诊断报告 故障 状态 日志",
             _ => "",
         };
-        let phrase = format!(
+        let mut phrase = format!(
             "{} {label} {hint} {synonyms} {} {} {}",
             TABS[tab],
             crate::lang::en(TABS[tab]),
@@ -478,6 +503,15 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
         .to_lowercase()
         .replace("钉图", "贴图")
         .replace("剪切板", "剪贴板");
+        // 按样卡上的完整名称查找，避免“暖光灯串”等词被拆开后搜不到。
+        if act == Act::Go(Page::Themes) && !q.is_empty() {
+            for (_, name) in MATERIALS {
+                phrase.push(' ');
+                phrase.push_str(name);
+                phrase.push(' ');
+                phrase.push_str(&crate::lang::en(name).to_ascii_lowercase());
+            }
+        }
         if q.split_whitespace().all(|word| phrase.contains(word)) {
             out.push((tab, act, label))
         }
@@ -501,6 +535,12 @@ pub type Hits = Vec<(Area, Act)>;
 pub fn hit(hits: &Hits, x: i32, y: i32) -> Act {
     hits.iter().rev().find(|(r, _)| r.hit(x, y)).map(|p| p.1).unwrap_or_default()
 }
+/// 绳线、卡片和边缘滚动共用入口占位，关闭一个入口时余下图标自动靠右。
+pub fn rack_margins(s: &State, w: i32) -> (i32, i32) {
+    let n = s.basket as i32 + s.envelope as i32 + s.toolbox as i32;
+    (if w >= 760 { 142 } else { 98 }, (n * 61 + 35).max(64))
+}
+
 /// 取消区位于最后一根杆的下方，不覆盖挂杆排序的落点。
 pub fn drag_limit(s: &State, visible_height: i32) -> i32 {
     // 高缩放或多杆占满窗口时，仍须在屏幕内给松手操作留出一段距离。
@@ -524,7 +564,6 @@ pub struct Ui {
     pub offsets: HashMap<(u64, usize), i32>,
     pub limit: i32,
     pub preferences: usize,
-    pub tools_tab: usize,
     pub chosen_pins: HashSet<usize>,
     pub pin_cards: Vec<(usize, Canvas, String)>,
     pub pin_count: usize,
@@ -534,6 +573,8 @@ pub struct Ui {
     pub file_progress: Option<(usize, usize)>,
     pub setting_focus: Act,
     pub editing_number: Option<usize>,
+    /// 当前规则只在点保存时生效。最后一项为按当前设置预计移除的记录数。
+    pub retention_edit: Option<(bool, Retention, usize)>,
     pub category: String,
     pub quick_find: bool,
     pub only_favorites: bool,
@@ -598,9 +639,10 @@ pub struct Ui {
     sprites: HashMap<(usize, usize, i32, i32, usize, bool), Canvas>,
     pub scale: f32,
 }
-const COLORS: [u32; 12] = [
-    0xff8f9eab, 0xffbf9055, 0xffc6bfb1, 0xff859baf, 0xff424e5e, 0xffaa652d, 0xff8fa1b2, 0xff6482b2, 0xff92bccc,
-    0xffaad5cf, 0xff664132, 0xff24897f,
+/// 每套样式的深色用于杆名与计数，浅色只作为细节强调，浅色桌面也保留文字对比度。
+const ACCENT: [u32; MATERIALS.len()] = [
+    0xff385577, 0xff855229, 0xff785847, 0xff656097, 0xff324050, 0xff7a462c, 0xff3e5f78, 0xff6553a1, 0xff316484,
+    0xff206d6a, 0xff5c3829, 0xff32596d, 0xff895021, 0xff944361, 0xff126071, 0xff4f4387,
 ];
 const CLIPS: [u32; 6] = [0xffd9938f, 0xffedc76f, 0xff9ab997, 0xff8aaaca, 0xffc0a4ce, 0xffdea677];
 const RAIN: [u32; 7] = [0xfffc637a, 0xffff965a, 0xffffd458, 0xff65cf9b, 0xff4bbdee, 0xff687aec, 0xffb38aee];
@@ -651,6 +693,60 @@ fn search_box(c: &mut Canvas, hits: &mut Hits, r: Area, editing: bool, value: &s
     }
     hits.push((r, Act::Query))
 }
+/// 常规设置用线条和色块标示用途，与左侧导航共享色板。
+fn setting_icon(c: &mut Canvas, a: Act, x: i32, y: i32) {
+    let (ink, bg) = match a {
+        Act::Language | Act::Display => (if c.dark { 0xff9cccff } else { BLUE }, PALE),
+        Act::Changes | Act::HomeSetup => (if c.dark { 0xff79decd } else { 0xff107664 }, 0xffd1f0ea),
+        Act::ResetAll => (if c.dark { 0xffff938a } else { RED }, 0xffffefec),
+        _ => (if c.dark { 0xffcbb8f8 } else { 0xff7653bf }, if c.dark { 0xff3a3250 } else { 0xfff0ebfd }),
+    };
+    c.rounded(rect(x, y, 29, 29), 8, bg);
+    let line = |c: &mut Canvas, p: &[(i32, i32)]| {
+        c.stroke(&p.iter().map(|(u, v)| (x + u, y + v)).collect::<Vec<_>>(), 1.5, ink)
+    };
+    match a {
+        Act::Language => {
+            c.outline(rect(x + 7, y + 7, 15, 15), true, 1.4, ink);
+            c.outline(rect(x + 11, y + 7, 7, 15), true, 1.2, ink);
+            line(c, &[(7, 14), (21, 14)])
+        }
+        Act::Display => {
+            c.outline(rect(x + 6, y + 8, 17, 11), false, 1.4, ink);
+            line(c, &[(14, 19), (14, 22)]);
+            line(c, &[(10, 22), (18, 22)])
+        }
+        Act::Changes => {
+            for (u, v) in [(14, 9), (19, 14), (10, 19)] {
+                line(c, &[(7, v), (22, v)]);
+                c.rounded(rect(x + u - 2, y + v - 2, 4, 4), 2, ink)
+            }
+        }
+        Act::Appearance => {
+            c.outline(rect(x + 8, y + 8, 13, 13), true, 1.7, ink);
+            line(c, &[(14, 8), (14, 21)]);
+            for d in 1..5 {
+                line(c, &[(14 + d, 9 + d / 2), (14 + d, 20 - d / 2)])
+            }
+        }
+        Act::HomeSetup => {
+            for (u, v) in [(7, 7), (16, 7), (7, 16), (16, 16)] {
+                c.rounded(rect(x + u, y + v, 6, 6), 2, ink)
+            }
+        }
+        Act::Go(Page::Themes) => {
+            c.outline(rect(x + 6, y + 6, 17, 17), true, 1.4, ink);
+            for (u, v) in [(11, 11), (17, 10), (16, 16)] {
+                c.rounded(rect(x + u - 2, y + v - 2, 4, 4), 2, ink)
+            }
+        }
+        _ => {
+            line(c, &[(8, 12), (11, 8), (18, 8), (21, 12), (21, 17), (17, 21), (12, 21), (9, 18)]);
+            line(c, &[(8, 7), (8, 13), (13, 13)])
+        }
+    }
+}
+
 /// 开关的滑块始终亮色，以位置和底色共同区分状态。
 fn toggle(c: &mut Canvas, x: i32, y: i32, on: bool) {
     c.rounded(rect(x, y - 9, 34, 18), 9, if on { BLUE } else { 0xff8495a8 });
@@ -708,14 +804,264 @@ fn glyph(c: &mut Canvas, i: usize, x: i32, y: i32, color: u32) {
 fn tint(color: u32, alpha: u32) -> u32 {
     color & 0xffffff | alpha << 24
 }
+
+/// 编股的切口跟着绳线斜率走，斜面用浅色纤维收边。单色棉麻与双色航海绳复用同一套绞合轮廓。
+fn braid(c: &mut Canvas, path: &[PointF], id: usize, size: f32, mini: bool) {
+    let navy = id == 14;
+    let width = path.last().unwrap().X - path[0].X;
+    let pitch = if mini {
+        5.5
+    } else if navy {
+        12.
+    } else {
+        8.5
+    };
+    let surface = |x: f32, offset: f32| {
+        let x = x.min(width);
+        let u = (x / width).clamp(0., 1.) * (path.len() - 1) as f32;
+        let i = (u as usize).min(path.len() - 2);
+        let (a, b) = (path[i], path[i + 1]);
+        PointF { X: path[0].X + x, Y: a.Y + (b.Y - a.Y) * (u - i as f32) + size * offset }
+    };
+    for i in 0..(width / pitch).ceil() as i32 {
+        let x = i as f32 * pitch;
+        let edge = |u: f32, v| surface(x + pitch * u, v);
+        if navy && i % 2 == 0 {
+            c.polygon(
+                &[
+                    edge(0., -0.43),
+                    edge(0.96, -0.43),
+                    edge(1.24, 0.),
+                    edge(1.73, 0.43),
+                    edge(0.74, 0.43),
+                    edge(0.25, 0.),
+                ],
+                0xfff9f3dc,
+            );
+            if !mini {
+                c.strand(&[edge(0.54, -0.4), edge(0.78, -0.04), edge(1.22, 0.39)], 1.6, 0xff48aba9);
+                c.strand(&[edge(0.84, 0.24), edge(1.54, 0.24)], 1.2, 0x60828c88)
+            }
+        }
+        if mini {
+            if !navy {
+                c.strand(&[edge(0., -0.35), edge(0.53, 0.4)], 0.75, 0x90815932)
+            }
+            continue;
+        }
+        let seam = [edge(0., -0.44), edge(0.08, -0.2), edge(0.32, 0.08), edge(0.77, 0.44)];
+        c.strand(&seam, 1.12, if navy { 0x9920334d } else { 0x78412612 });
+        c.strand(&[edge(0.14, -0.42), edge(0.24, -0.21), edge(0.48, 0.06), edge(0.8, 0.31)], 1.15, 0xaffff7dc);
+        c.strand(&[edge(0.42, -0.39), edge(0.54, -0.18), edge(0.79, 0.08)], 0.65, 0x68fff4d3)
+    }
+}
+
+/// 灯串、樱花与星月只沿前景绳布置，不额外开定时器。缩略样卡采用相同的挂点和配色。
+fn ornaments(c: &mut Canvas, id: usize, r: Area, slots: Option<(i32, i32, i32, i32)>, y: impl Fn(f32) -> i32) {
+    let mini = slots.is_none();
+    let inset = if mini {
+        0
+    } else if r.w < 760 {
+        114
+    } else {
+        148
+    };
+    let right = slots.map_or(0, |p| p.3).max(inset);
+    let available = r.w - inset - right;
+    if available < 36 {
+        return;
+    }
+    let interval = match id {
+        12 => 74,
+        13 => 98,
+        _ => 86,
+    };
+    let count = if mini { 3 } else { (available / interval).clamp(2, 38) };
+    let step = available as f32 / count as f32;
+    let mut previous = -interval;
+    for i in 0..count {
+        let mut local = if mini { [15, 60, 105][i as usize] } else { inset + (step * (i as f32 + 0.5)) as i32 };
+        // 只移动装饰。夹子与卡片命中区域始终取原挂点，满架时把大挂饰收进卡片间的空隙。
+        let mut tight = mini && i == 1;
+        if let Some((start, pitch, n, _)) = slots {
+            if n == 0 {
+                if (local - r.w / 2).abs() < 92 {
+                    continue;
+                }
+            } else if local >= start - 14 && local <= start + n * pitch + 14 {
+                let slot = ((local - start + pitch / 2) / pitch).clamp(0, n);
+                local = start + slot * pitch;
+                tight = slot > 0 && slot < n;
+                if local < inset || local > r.w - right {
+                    continue;
+                }
+            }
+            if local - previous < interval.min(pitch) / 2 {
+                continue;
+            }
+            previous = local;
+        }
+        let x = r.x + local;
+        let t = y(local as f32 / r.w as f32);
+        match id {
+            12 => {
+                let drop = if mini {
+                    6
+                } else if tight {
+                    10
+                } else {
+                    [12, 15, 10, 17][i as usize % 4]
+                };
+                let cy = t + drop;
+                let bulb = if mini {
+                    3
+                } else if tight {
+                    5
+                } else {
+                    6
+                };
+                let ring =
+                    |c: &mut Canvas, rad: i32, col| c.rounded(rect(x - rad, cy - rad, rad * 2, rad * 2), rad, col);
+                if !mini {
+                    for (rad, alpha) in [(19, 8), (16, 12), (14, 16), (12, 25), (10, 30), (8, 48)] {
+                        ring(c, rad, tint(0xffffc04b, alpha))
+                    }
+                    c.stroke(&[(x, t), (x, cy - 5)], 1.7, 0xff835631);
+                    c.rounded(rect(x - 3, cy - 9, 6, 6), 2, 0xff88502a);
+                    c.fill(rect(x - 2, cy - 8, 4, 1), 0xfff5c380)
+                } else {
+                    c.stroke(&[(x, t), (x, cy - 1)], 1., 0xffefb65f);
+                    ring(c, 6, 0x33ffb940);
+                    ring(c, 4, 0x60ffd866);
+                }
+                ring(c, bulb, 0xffda8836);
+                ring(c, bulb - 1, 0xffffd16c);
+                if !mini {
+                    ring(c, 3, 0xfffff2b3)
+                }
+                c.rounded(rect(x - bulb / 2, cy - bulb / 2, bulb / 2 + 1, bulb / 2 + 1), 2, 0xfffffff5);
+            }
+            13 => {
+                let side = if i % 2 == 0 { 1 } else { -1 };
+                let k = if mini {
+                    0.58
+                } else if tight {
+                    0.73
+                } else {
+                    1.
+                };
+                let point = |dx: f32, dy: f32| PointF { X: x as f32 + dx * k * side as f32, Y: t as f32 + dy * k };
+                let end = if tight {
+                    -1.
+                } else if i % 3 == 0 {
+                    7.
+                } else {
+                    3.
+                };
+                c.strand(&[point(-15., 0.), point(-7., 4.), point(1., end)], 1.6 * k, 0xff527055);
+                c.polygon(
+                    &[point(-11., 2.), point(-16., -4.), point(-25., -5.), point(-20., 1.), point(-16., 3.)],
+                    0xff69996d,
+                );
+                c.polygon(
+                    &[point(-7., 4.), point(-15., 5.), point(-20., 12.), point(-12., 11.), point(-8., 8.)],
+                    0xff86ae76,
+                );
+                if !mini {
+                    c.strand(&[point(-13., 1.), point(-21., -3.)], 0.85, 0xffb6d391);
+                    c.strand(&[point(-8., 5.), point(-17., 10.)], 0.8, 0xffdaedac);
+                    c.strand(&[point(8., 0.), point(15., -6.)], 1.3, 0xff74603e);
+                    c.strand(&[point(15., -6.), point(17., -8.)], 5.5, 0xffe0879b)
+                }
+                let flower = point(1., end);
+                for j in 0..5 {
+                    let theta = j as f32 * std::f32::consts::TAU / 5.;
+                    let (sn, cs) = theta.sin_cos();
+                    let petal = |u: f32, v: f32| PointF {
+                        X: flower.X + (u * cs + v * sn) * k,
+                        Y: flower.Y + (u * sn - v * cs) * k,
+                    };
+                    c.strand(&[petal(0., 3.), petal(0., 6.)], 7.5 * k, 0xffd87592);
+                    c.strand(
+                        &[petal(0., 2.), petal(0., 6.)],
+                        6.1 * k,
+                        if j % 2 == 0 { 0xffffbfd0 } else { 0xffffd9e1 },
+                    );
+                    if !mini {
+                        c.strand(&[petal(0., 2.), petal(-0.9, 5.1)], 1.1, 0xffeb8fa4)
+                    }
+                }
+                let a = if mini { 1 } else { 2 };
+                c.rounded(rect(flower.X as i32 - a, flower.Y as i32 - a, 2 * a, 2 * a), a, 0xffffc154)
+            }
+            15 => {
+                let cy = t + if mini {
+                    6
+                } else if tight {
+                    10
+                } else {
+                    [11, 16, 10, 14][i as usize % 4]
+                };
+                let radius = if mini {
+                    if i == 0 {
+                        6.
+                    } else {
+                        4.
+                    }
+                } else if tight {
+                    6.
+                } else if i % 3 == 0 {
+                    9.
+                } else {
+                    7.
+                };
+                let point = |u: f32, v: f32| PointF { X: x as f32 + radius * u, Y: cy as f32 + radius * v };
+                c.stroke(&[(x, t), (x, cy - 2)], if mini { 0.9 } else { 1.2 }, 0xff9376bf);
+                if !mini {
+                    c.rounded(rect(x - 12, cy - 12, 24, 24), 12, 0x254931be);
+                    c.rounded(rect(x - 9, cy - 9, 18, 18), 9, 0x36ab83fb);
+                    for dx in [-19, 21] {
+                        let ly = y((local + dx) as f32 / r.w as f32);
+                        c.rounded(rect(x + dx - 2, ly - 2, 4, 4), 2, 0xffffdda3)
+                    }
+                }
+                if mini && i == 0 || !mini && i % 4 == 1 {
+                    // 月牙由两道圆弧围成，内侧保留桌面本身的颜色。
+                    let shape = std::array::from_fn::<_, 30, _>(|j| {
+                        if j < 17 {
+                            let a = -1.42 - j as f32 * 3.9 / 16.;
+                            point(a.cos(), a.sin())
+                        } else {
+                            let a = 1.4 + (j - 17) as f32 * 2.77 / 12.;
+                            point(0.49 + 0.93 * a.cos(), -0.23 + 0.93 * a.sin())
+                        }
+                    });
+                    c.polygon(&shape, 0xffffd88d)
+                } else {
+                    let star = |scale: f32| {
+                        std::array::from_fn::<_, 8, _>(|j| {
+                            let (sn, cs) = (j as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                            let d = if j % 2 == 0 { scale } else { 0.37 * scale };
+                            point(sn * d * 0.87, cs * d)
+                        })
+                    };
+                    c.polygon(&star(1.1), 0xff7864a8);
+                    c.polygon(&star(0.9), if i % 2 == 0 { 0xffffe2a2 } else { 0xffe3deff })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 样卡与实际挂架沿用同一条中心线，碰撞、夹子和拖动回弹都以它为准。
-fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: (f32, f32), active: bool, s: &State) {
+fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32, f32)>, active: bool, s: &State) {
     let gap = s.spacing();
-    let (anchor, pull) = motion;
-    let miniature = r.w < 420;
+    let miniature = motion.is_none();
+    let (anchor, pull) = motion.unwrap_or((0.5, 0.));
     let k = if miniature { 0.35 } else { 1. };
     let y = |f: f32| r.y + (height(id, row, f, anchor, pull, gap) * k).round() as i32;
-    let alpha = if active { 255 } else { 177 };
+    let alpha = if miniature { 246 } else { 255 };
     let rigid = matches!(id, 5 | 6 | 8..=10);
     let n = if rigid {
         1
@@ -727,18 +1073,63 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: (f32, f32), 
     let path: Vec<_> = (0..=n)
         .map(|i| {
             let f = i as f32 / n as f32;
-            (r.x as f32 + r.w as f32 * f, r.y as f32 + height(id, row, f, anchor, pull, gap) * k)
+            PointF { X: r.x as f32 + r.w as f32 * f, Y: r.y as f32 + height(id, row, f, anchor, pull, gap) * k }
         })
         .collect();
     let mut band = Vec::with_capacity(path.len());
     let mut layer = |c: &mut Canvas, dy: f32, thickness: f32, color: u32| {
         band.clear();
-        band.extend(path.iter().map(|&(x, t)| PointF { X: x, Y: t + dy * k }));
+        band.extend(path.iter().map(|p| PointF { X: p.X, Y: p.Y + dy * k }));
         c.strand(&band, (thickness * k).max(0.75), color)
     };
-    if active && !miniature {
-        layer(c, 1.5, if rigid || id == 7 { 28. } else { 20. }, 0x1e64b8ff);
-        layer(c, 1., if rigid || id == 7 { 22. } else { 14. }, 0x2e62b6ff);
+    // 后排保留同一套几何和材质，用窄轮廓代替反复叠加高光，避免多根绳抢前景。
+    if !active {
+        let color = match id {
+            11 => s.line_color,
+            13 => 0xff527757,
+            14 => 0xff107b90,
+            15 => 0xff7761af,
+            _ => ACCENT[id],
+        };
+        if id == 7 {
+            for (i, shade) in RAIN.iter().enumerate() {
+                layer(c, (i as f32 - 3.) * 1.13, 1.25, tint(*shade, 135))
+            }
+        } else {
+            let size = if rigid {
+                8.5
+            } else if id == 11 {
+                s.line_width as f32 * 0.64
+            } else {
+                3.8
+            };
+            layer(c, 0., size, tint(color, 142));
+            layer(c, -size * 0.13, (size * 0.48).max(1.), 0x7effffff);
+            if rigid {
+                for x in [r.w / 6, r.w - r.w / 6] {
+                    let t = y(x as f32 / r.w as f32);
+                    c.rounded(rect(x - 7, t - 6, 14, 12), 3, tint(color, 210));
+                    c.rounded(rect(x - 5, t - 4, 10, 3), 1, 0xa8fcf8f4);
+                    c.rounded(rect(x - 2, t, 4, 4), 2, 0xacaab4bd)
+                }
+            }
+        }
+        return;
+    }
+    if !miniature {
+        let size = if rigid || id == 7 {
+            16.
+        } else if id == 11 {
+            s.line_width as f32
+        } else {
+            7.
+        };
+        layer(c, 1.8, size + 4., 0x16102338);
+        layer(c, 1.1, size + 1.7, 0x21112738);
+        if s.rack().rods.len() > 1 {
+            layer(c, 0., size + 6., tint(ACCENT[id], 24));
+            layer(c, 0., size + 2.2, 0x6bfaffff)
+        }
     }
     if matches!(id, 8 | 9) {
         let glass = id == 8;
@@ -861,69 +1252,86 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: (f32, f32), 
         layer(c, 6.8, 0.9, 0x554947ad);
     } else {
         let (edge, base, light, size) = match id {
+            12 => (0xff674125, 0xffbd8247, 0xffffce88, 4.6),
+            13 => (0xff385d46, 0xff759c62, 0xffb6cc8d, 4.8),
+            14 => (0xff163e57, 0xff107b90, 0xff74d6da, 8.),
+            15 => (0xff2b295a, 0xff7265b5, 0xffcbbcff, 5.),
             11 => (
                 0xff000000 | ((s.line_color & 0x00fefefe) >> 1),
                 s.line_color,
                 0xff7f7f7f + ((s.line_color & 0x00fefefe) >> 1),
                 s.line_width as f32,
             ),
-            1 => (0xff7f512a, 0xffd49852, 0xffffdf9a, 7.5),
+            1 => (0xff865431, 0xffd89853, 0xffffd59b, 8.2),
             2 => (0xffa69882, 0xffe5d9c4, 0xfffffdf4, 6.5),
             3 => (0xff677b96, 0xff92aed0, 0xffdffbff, 5.5),
             4 => (0xff172535, 0xff435366, 0xff9baebf, 5.5),
             _ => (0xff4f657a, 0xffa9bccb, 0xfff5fbff, 4.8),
         };
-        if !miniature {
-            layer(c, 1.8, size + 1., 0x361b2632)
-        }
-        layer(c, 0., size + 0.7, tint(edge, alpha));
-        layer(c, -0.2, size - 1., tint(base, alpha));
-        layer(c, -size * 0.22, (size * 0.25).clamp(0.7, 1.6), tint(light, alpha));
-        if matches!(id, 1..=3) && (!miniature || id == 3) {
-            let stride = if miniature {
-                10
-            } else if id == 3 {
-                19
-            } else {
-                8
-            };
+        layer(c, 0., size + 0.6, edge);
+        layer(c, -0.1, size - 0.8, base);
+        layer(c, -size * 0.18, size * 0.54, tint(light, 138));
+        layer(c, -size * 0.29, (size * 0.15).clamp(0.65, 1.4), tint(light, 246));
+        layer(c, size * 0.29, (size * 0.18).max(0.7), tint(edge, 135));
+        if matches!(id, 1 | 2 | 14) {
+            braid(c, &path, id, size * k, miniature)
+        } else if id == 3 {
+            let stride = if miniature { 9 } else { 17 };
             for (i, x) in (0..r.w - 4).step_by(stride).enumerate() {
-                let t = y(x as f32 / r.w as f32);
-                let end = y((x + 4) as f32 / r.w as f32);
-                if id == 3 {
-                    let span = if miniature { 5 } else { 10 };
-                    let last = y((x + span) as f32 / r.w as f32);
-                    c.stroke(&[(r.x + x, t), (r.x + x + span, last)], 4. * k, tint(CLIPS[i % 6], alpha))
-                } else {
-                    c.stroke(&[(r.x + x, t - 2), (r.x + x + 4, end + 2)], 1.1, tint(edge, alpha / 2));
-                    c.stroke(&[(r.x + x + 2, t - 2), (r.x + x + 5, end + 1)], 1.05, tint(light, alpha * 2 / 3))
-                }
+                let end = (x + stride as i32 * 2 / 3).min(r.w);
+                c.stroke(
+                    &[(r.x + x, y(x as f32 / r.w as f32)), (r.x + end, y(end as f32 / r.w as f32))],
+                    size * k * 0.87,
+                    CLIPS[i % 6],
+                )
             }
+        } else if miniature && matches!(id, 12 | 13 | 15) {
+            ornaments(c, id, r, None, y)
         }
     }
 }
+/// 正面木夹、金属夹共用一个夹口，弹簧在横绳下方，窄夹仍压住照片上边。
 fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
-    let (edge, body, glint) = match id {
-        10 => (0xff452416, 0xff966644, 0xffe5b481),
-        8 | 9 | 11 => (0xff508b97, 0xffb2d7dd, WHITE),
-        1 | 5 => (0xff8d5124, 0xffe6a65c, 0xffffdf9c),
-        2 => (0xffad9c85, 0xfff0e6cc, WHITE),
-        3 | 7 => (0xff7b7382, CLIPS[index % 6], WHITE),
-        4 => (0xff233448, 0xff53677b, 0xffb9c7d0),
-        _ => (0xff475f72, 0xffaec7d9, 0xfff0fcff),
+    let (edge, body, light) = match id {
+        1 | 5 => (0xff87502c, 0xffe09952, 0xffffd99b),
+        2 => (0xffa18d72, 0xffe7dac1, 0xfffdf7e9),
+        3 | 7 => (0xff756987, CLIPS[index % 6], 0xfffff1da),
+        4 => (0xff263242, 0xff465a70, 0xffadbecc),
+        8 | 9 | 11 => (0xff437e88, 0xff9fcecf, 0xfff4fffd),
+        10 => (0xff512d20, 0xff955835, 0xffdb9a65),
+        12 => (0xff79401c, 0xffc9772f, 0xffffdb8c),
+        13 => (0xffa34360, 0xffe9889e, 0xffffd6df),
+        14 => (0xff164861, 0xff207d89, 0xff9ee9df),
+        15 => (0xff433375, 0xff7862b0, 0xffdfd5ff),
+        _ => (0xff485d70, 0xffa7bdce, 0xfff8fcff),
     };
-    let (w, h) = if small { (10, 23) } else { (14, 31) };
-    let r = rect(x - w / 2, y - if id >= 5 { 10 } else { 7 }, w, h);
-    c.rounded(r.shifted(1, 2), 4, 0x42303a43);
-    c.rounded(r, 4, edge);
-    c.rounded(r.inset(1), 3, body);
-    c.rounded(rect(r.x + 2, r.y + 2, 2, h - 5), 1, tint(glint, 195));
-    c.rounded(rect(r.x + w - 3, r.y + 3, 2, h - 5), 1, tint(edge, 92));
-    c.stroke(&[(r.x + 2, r.y + 2), (r.x + w - 3, r.y + 2)], 1., tint(glint, 170));
-    let pin = r.y + if small { 8 } else { 11 };
-    c.rounded(rect(r.x - 1, pin, w + 2, 4), 2, 0xff546675);
-    c.fill(rect(r.x, pin + 1, w, 1), 0xffe7eff7);
-    c.rounded(rect(x - 2, pin, 4, 4), 2, 0xff8298a7);
+    let (w, h) = if small { (10, 22) } else { (13, 29) };
+    let top = y - if matches!(id, 5..=11) { 10 } else { 7 };
+    let r = rect(x - w / 2, top, w, h);
+    c.rounded(r.shifted(1, 2), 3, 0x3d2b2130);
+    c.rounded(r, 3, edge);
+    c.rounded(r.inset(1), 2, body);
+    c.rounded(rect(r.x + 1, top + 1, w - 3, 3), 2, tint(light, 193));
+    c.rounded(rect(r.x + 2, top + 2, 2, h - 4), 1, tint(light, 197));
+    c.rounded(rect(r.x + w - 3, top + 2, 2, h - 4), 1, tint(edge, 96));
+    let mid = top + if small { 10 } else { 13 };
+    if !small && matches!(id, 1 | 5 | 10 | 12) {
+        c.stroke(&[(x - 1, top + 4), (x, mid - 3), (x - 1, top + h - 4)], 0.7, tint(edge, 98));
+        c.stroke(&[(x + 2, top + 6), (x + 1, mid + 3), (x + 2, top + h - 6)], 0.85, tint(light, 176))
+    }
+    let metal = if matches!(id, 1 | 5 | 10 | 12 | 15) { 0xff976538 } else { 0xff536274 };
+    let glint = if matches!(id, 1 | 5 | 10 | 12 | 15) { 0xffffebbf } else { 0xffdceaf0 };
+    for dx in [r.x - 1, r.x + w - 2] {
+        c.rounded(rect(dx, mid - 3, 3, 7), 1, metal);
+        c.fill(rect(dx + 1, mid - 2, 1, 4), glint)
+    }
+    c.rounded(rect(r.x, mid - 1, w, 3), 1, metal);
+    c.fill(rect(r.x + 1, mid - 1, w - 2, 1), glint);
+    if !small {
+        c.rounded(rect(x - 2, mid - 2, 5, 5), 2, metal);
+        c.rounded(rect(x - 1, mid - 1, 3, 3), 2, glint);
+        c.fill(rect(x, mid, 1, 1), edge);
+    }
 }
 impl Ui {
     pub fn reset_sprites(&mut self) {
@@ -943,6 +1351,9 @@ impl Ui {
         }
     }
     pub fn refresh(&mut self, state: &State) {
+        if self.page == Page::Search && matches!(self.hot, Act::Entry(_)) {
+            self.hot = Act::None;
+        }
         let focused = self.list.get(self.focus).filter(|_| self.page == Page::Texts).cloned();
         self.row = self.row.min(state.rack().rods.len() - 1);
         self.target = self.target.min(state.rack().rods.len() - 1);
@@ -1173,6 +1584,13 @@ impl Ui {
         }
     }
     pub fn row_at(&self, s: &State, x: i32, y: i32, w: i32) -> Option<usize> {
+        // 左侧杆名与右侧入口覆盖着穿过其后的多条曲线，悬停和点击必须指向同一目标。
+        let target = hit(&self.hits, x, y);
+        match target {
+            Act::Row(i) | Act::Remove(i, _) => return Some(i),
+            Act::Go(_) | Act::Add | Act::Newest | Act::Focus | Act::File => return None,
+            _ => {}
+        }
         let f = x as f32 / w.max(1) as f32;
         let near = (0..s.rack().rods.len())
             .map(|i| (i, (height(s.theme, i, f, 0.5, 0., s.spacing()) - y as f32).abs() as i32))
@@ -1180,8 +1598,8 @@ impl Ui {
         if let Some((i, 0..=11)) = near {
             return Some(i);
         }
-        match hit(&self.hits, x, y) {
-            Act::Row(r) | Act::Card(r, _) | Act::Clip(r, _) | Act::Remove(r, _) => Some(r),
+        match target {
+            Act::Card(r, _) | Act::Clip(r, _) => Some(r),
             _ => None,
         }
     }
@@ -1314,6 +1732,7 @@ impl Ui {
             _ => s.theme,
         };
         let rack = s.rack();
+        let accent = ACCENT[id];
         let active = self.row.min(rack.rods.len() - 1);
         self.hits.clear();
         c.clear(0x01000000);
@@ -1359,25 +1778,16 @@ impl Ui {
             }
         }
         let order = (0..rack.rods.len()).filter(|&i| i != active).chain([active]);
-        for row in order.clone() {
-            material(
-                c,
-                rect(0, 0, w, h),
-                id,
-                row,
-                (self.anchor, if row == active { self.pull } else { 0. }),
-                row == active,
-                s,
-            );
-        }
-        let left = if w >= 760 { 142 } else { 98 };
-        let right = if w >= 760 { 152 } else { 118 };
+        let (left, right) = rack_margins(s, w);
         let space = (w - left - right).max(70);
-        for ri in order {
+        for ri in order.clone() {
             let row = &rack.rods[ri];
             let compact = ri != active;
+            // 一杆一层，前景绳和装饰一起压在后排缩略图上。杆名最后绘制，避免下拉时被绳线穿过。
+            let pull = if compact { 0. } else { self.pull };
+            material(c, rect(0, 0, w, h), id, ri, Some((self.anchor, pull)), !compact, s);
             let n = row.items.len() as i32;
-            let width = (space / n.max(1) - 18).clamp(s.min, s.max);
+            let width = (space / n.max(1) - 18).clamp(s.min, s.max).min(space - 18);
             // 每排错开半个夹子间距，切换前景时同一个挂点不会左右跳动。
             let pitch = width + 18;
             let room = (space - pitch * n).max(0);
@@ -1389,7 +1799,13 @@ impl Ui {
                 self.offsets.insert((rack.id, ri), self.offset);
             }
             let offset = if compact { self.offsets.get(&(rack.id, ri)).copied().unwrap_or(0) } else { self.offset };
-            let start = left + room / 2 + stagger - limit.min(offset);
+            // 挂件少时尽量保持桌面居中，满架时再让出右侧入口。
+            let balance = ((right - left) / 2).clamp(-room / 2 - stagger, room / 2 - stagger);
+            let start = left + room / 2 + stagger + balance - limit.min(offset);
+            if !compact && matches!(id, 12 | 13 | 15) {
+                let y = |f: f32| height(id, ri, f, self.anchor, self.pull, s.spacing()).round() as i32;
+                ornaments(c, id, rect(0, 0, w, h), Some((start, pitch, n, right)), y);
+            }
             let hover = self.hovered;
             for i in (0..row.items.len())
                 .filter(|&i| hover != Some((ri, i)))
@@ -1400,12 +1816,12 @@ impl Ui {
                     continue;
                 }
                 let x = start + i as i32 * pitch + pitch / 2;
-                let y =
-                    height(id, ri, x as f32 / w as f32, self.anchor, if compact { 0. } else { self.pull }, s.spacing())
-                        as i32;
+                let y = height(id, ri, x as f32 / w as f32, self.anchor, pull, s.spacing()) as i32;
                 let mult =
                     if self.hovered == Some((ri, i)) && !compact { 1. + self.lift * s.zoom as f32 / 100. } else { 1. };
-                let cw = if compact { width.min(64) } else { (width as f32 * mult) as i32 };
+                // 滚动时边缘挂点会进入半张卡的宽度内。挂点保持不动，给右侧工具、信封和篮子留出点击区。
+                let clearance = (x - left).min(w - right - x).max(0) + 20;
+                let cw = if compact { width.min(64) } else { (width as f32 * mult) as i32 }.min(2 * clearance);
                 let ch = if compact { 40 } else { (cw * 2 / 3).clamp(42, 184) };
                 let r = rect(x - cw / 2, y + 8, cw, ch);
                 if x < left || x > w - right {
@@ -1461,8 +1877,9 @@ impl Ui {
                 } else {
                     let hot = !compact && self.hovered == Some((ri, i));
                     if hot {
-                        c.rounded(r.inset(-6).shifted(0, 3), 17, 0x364570a4);
-                        c.rounded(r.inset(-3), 14, 0xc644a2ef)
+                        c.rounded(r.inset(-6).shifted(0, 3), 17, tint(accent, 57));
+                        c.rounded(r.inset(-3), 14, tint(accent, 214));
+                        c.rounded(r.inset(-2), 13, 0xe8ffffff);
                     }
                     c.card(r);
                     self.thumb(c, it, r.inset(4), s);
@@ -1474,7 +1891,7 @@ impl Ui {
                     clip(c, id, i, x + tilt, y, compact);
                 }
                 if compact {
-                    c.rounded(r.inset(2), 8, 0x37e6edf6)
+                    c.rounded(r.inset(2), 8, 0x61f0f3f8)
                 }
                 if let Some(t) = rack.temporary.iter().find(|t| t.item == *it) {
                     let (u, v) = (r.x + 11, r.y + r.h - 11);
@@ -1507,10 +1924,17 @@ impl Ui {
                     }
                 }
             }
+        }
+        for ri in order {
+            let row = &rack.rods[ri];
             let ry = ri as i32 * s.rod_gap + 5;
             let label = rect(10, ry, left - 42, 24);
             let color = if ri == active { WHITE } else { INK };
-            c.rounded(label, 9, if ri == active { 0xf01a5b96 } else { 0xefffffff });
+            c.rounded(label.shifted(0, 1), 9, 0x26121d32);
+            c.rounded(label, 9, if ri == active { tint(accent, 249) } else { 0xe5f9fbff });
+            if ri == active && rack.rods.len() > 1 && !row.pull_locked && self.hot != Act::Row(ri) {
+                c.rounded(rect(label.x + 7, label.y + 10, 4, 4), 2, 0xcaffffff)
+            }
             let mut name = label.inset(2);
             if row.pull_locked {
                 c.outline(rect(label.x + 8, ry + 5, 6, 9), true, 1.4, color);
@@ -1549,26 +1973,34 @@ impl Ui {
         }
         if rack.rods.len() < MAX_ROPES {
             let r = rect(left - 27, 5 + (rack.default as i32) * s.rod_gap, 24, 24);
-            c.rounded(r, 10, WHITE);
-            c.text("+", r, 19, BLUE, true, true);
+            c.rounded(r.inset(-1), 13, tint(accent, 76));
+            c.rounded(r, 12, if self.hot == Act::Add { accent } else { WHITE });
+            let color = if self.hot == Act::Add { WHITE } else { accent };
+            c.stroke(&[(r.x + 7, r.y + 12), (r.x + 17, r.y + 12)], 2., color);
+            c.stroke(&[(r.x + 12, r.y + 7), (r.x + 12, r.y + 17)], 2., color);
             self.hits.push((r, Act::Add))
         }
         if rack.rods[active].items.is_empty() && self.burst.is_empty() {
             let r =
                 rect(w / 2 - 82, (height(id, active, 0.5, self.anchor, self.pull, s.spacing()) + 15.) as i32, 164, 43);
             c.card(r);
-            c.text("＋  添加挂件", r, 15, BLUE, true, true);
+            c.text("＋  添加挂件", r, 15, accent, true, true);
             self.hits.push((r, Act::File));
         }
-        for (n, (on, count, act)) in
-            [(s.basket, s.images.len(), Act::Go(Page::Images)), (s.envelope, s.texts.len(), Act::Go(Page::Texts))]
-                .into_iter()
-                .enumerate()
+        let mut dock_x = w - 37;
+        for (n, (on, count, act)) in [
+            (s.basket, s.images.len(), Act::Go(Page::Images)),
+            (s.envelope, s.texts.len(), Act::Go(Page::Texts)),
+            (s.toolbox, 0, Act::Go(Page::Tools)),
+        ]
+        .into_iter()
+        .enumerate()
         {
             if !on {
                 continue;
             }
-            let x = w - 37 - n as i32 * 61;
+            let x = dock_x;
+            dock_x -= 61;
             let y = height(
                 id,
                 rack.default,
@@ -1577,16 +2009,53 @@ impl Ui {
                 if rack.default == active { self.pull } else { 0. },
                 s.spacing(),
             ) as i32;
-            let key = format!("asset{n}-{id}");
+            if n == 2 {
+                // 金属提手挂在默认杆上，工具箱开合与图片篮子相互独立。
+                let hover = self.hot == act;
+                let t = y + if hover { 10 } else { 13 };
+                let area = rect(x - 28, y - 6, 56, if hover { 78 } else { 60 });
+                if hover {
+                    c.rounded(area, 13, tint(accent, 69));
+                }
+                c.stroke(&[(x - 9, t + 2), (x - 9, t - 6), (x + 9, t - 6), (x + 9, t + 2)], 4.5, 0xff374355);
+                c.stroke(&[(x - 8, t), (x - 8, t - 6), (x + 8, t - 6), (x + 8, t)], 1.9, 0xffe5e5d9);
+                c.rounded(rect(x - 5, y - 4, 10, 14), 4, 0xff6a492e);
+                c.rounded(rect(x - 4, y - 3, 8, 12), 3, 0xffedb361);
+                c.fill(rect(x - 2, y - 2, 2, 9), 0xffffe6b5);
+                c.rounded(rect(x - 23, t + 3, 49, 34), 7, 0x4a142535);
+                c.rounded(rect(x - 23, t, 46, 33), 6, 0xff24344a);
+                c.rounded(rect(x - 22, t + 1, 44, 30), 5, accent);
+                c.rounded(rect(x - 22, t + 2, 44, 27), 4, if hover { 0x58ffffff } else { 0x38ffffff });
+                c.rounded(rect(x - 24, t, 48, 15), 5, accent);
+                c.rounded(rect(x - 22, t + 1, 44, 12), 4, 0x55ffffff);
+                c.rounded(rect(x - 20, t + 2, 40, 2), 1, 0x99ffffff);
+                c.fill(rect(x - 22, t + 13, 44, 2), 0x8015293b);
+                for dx in [-14, 10] {
+                    c.rounded(rect(x + dx - 1, t + 10, 6, 9), 2, 0xbd1e3044);
+                    c.rounded(rect(x + dx, t + 10, 4, 7), 1, 0xffffcf77);
+                    c.fill(rect(x + dx, t + 11, 4, 2), 0xfffff8d2);
+                }
+                c.stroke(&[(x - 4, t + 19), (x + 4, t + 26)], 2.2, 0xfffff8dc);
+                c.stroke(&[(x + 3, t + 19), (x - 4, t + 26)], 2.1, WHITE);
+                c.stroke(&[(x + 2, t + 17), (x + 2, t + 20), (x + 5, t + 20)], 2., WHITE);
+                if hover {
+                    c.rounded(rect(x - 27, t + 39, 54, 21), 7, accent);
+                    c.text("工具箱", rect(x - 27, t + 38, 54, 22), 12, WHITE, true, true);
+                }
+                self.hits.push((area, act));
+                continue;
+            }
+            // 共用原有五套图标资源，同一配色仅解码一次。计数始终随默认杆移动。
+            let idx = match id {
+                5 | 10 | 12 => 1,
+                8 | 9 | 13 => 2,
+                7 | 11 | 14 => 3,
+                15 => 4,
+                6 => 0,
+                _ => id,
+            };
+            let key = format!("asset{n}-{idx}");
             if !self.cache.contains_key(&key) {
-                let idx = match id {
-                    5 | 10 => 1,
-                    8 | 9 => 2,
-                    11 => 3,
-                    6 => 0,
-                    7 => 3,
-                    _ => id,
-                };
                 let bytes: &[u8] = match (n, idx) {
                     (0, 1) => include_bytes!("../assets/basket-linen.png"),
                     (0, 2) => include_bytes!("../assets/basket-porcelain.png"),
@@ -1607,12 +2076,13 @@ impl Ui {
                 || self.arrival.as_ref().is_some_and(|(item, _)| n == 0 && matches!(item, Item::Image(_)));
             let r = if hot { rect(x - 31, y - 7, 62, 75) } else { rect(x - 29, y - 7, 58, 70) };
             if hot {
-                c.rounded(r.inset(-2), 14, 0x5962b8ff);
+                c.rounded(r.inset(-2), 14, tint(accent, 55));
             }
             if let Some(img) = self.cache.get(&key) {
-                // 篮子自带挂钩，五套图片顶部透明边距在当前显示尺寸下为 4–6 像素。
+                // 顶部透明边距因图片而异，按素材的 512 像素原始尺寸把挂钩压在中心线上。
                 let d = r.fit(img.w, img.h);
-                let top = if n == 0 { y - 7 } else { y - 4 };
+                let inset = if n == 0 { [39, 47, 46, 50, 42] } else { [33, 49, 83, 40, 33] };
+                let top = y - (d.h * inset[idx] + 256) / 512 + if n == 0 { -2 } else { 3 };
                 c.blit(img, rect(d.x, top, d.w, d.h));
             }
             if n == 1 {
@@ -1621,8 +2091,9 @@ impl Ui {
             if count > 0 {
                 let label = if count > 99999 { "99999+".to_owned() } else { count.to_string() };
                 let width = (label.len() as i32 * 7 + 12).max(25);
-                let badge = rect(x - width / 2, y + if n == 0 { 44 } else { 47 } + if hot { 4 } else { 0 }, width, 16);
-                c.rounded(badge, 7, INK);
+                let badge = rect(x - width / 2, y + if hot { 49 } else { 45 }, width, 16);
+                c.rounded(badge.inset(-1), 9, 0xf8ffffff);
+                c.rounded(badge, 8, accent);
                 c.text(&label, badge, 11, WHITE, true, true)
             }
             self.hits.push((r, act));
@@ -1644,12 +2115,13 @@ impl Ui {
                 }
             }
             let latest = rect(12, rack.rods.len() as i32 * s.rod_gap + if s.focused() { 70 } else { 40 }, 108, 26);
-            c.rounded(latest, 8, 0xf01a5b96);
+            c.rounded(latest, 8, tint(accent, 244));
             c.text("最新截图  →", latest, 12, WHITE, true, true);
             self.hits.push((latest, Act::Newest));
         }
         let home = rect(10, rack.rods.len() as i32 * s.rod_gap + 10, 124, 25);
-        c.rounded(home, 8, 0xf0ffffff);
+        c.rounded(home.inset(-1), 9, tint(accent, 42));
+        c.rounded(home, 8, if self.hot == Act::Go(Page::Home) { 0xfff0f5ff } else { 0xfaffffff });
         c.text(
             &format!(
                 "☰  {}",
@@ -1721,6 +2193,10 @@ impl Ui {
                     9 => 275.,
                     6 => 360.,
                     7 => 310.,
+                    12 => 250.,
+                    13 => 270.,
+                    14 => 320.,
+                    15 => 340.,
                     _ => 290.,
                 };
                 let vx = (i as f32 * 2.4 + 1.).cos() * spread;
@@ -1744,10 +2220,29 @@ impl Ui {
                         5 => [0xffb4743a, 0xffffbd66, 0xffe89251][j % 3],
                         6 => [WHITE, 0xff75d7ff, 0xff86a8d9][j % 3],
                         7 => RAIN[j % 7],
+                        12 => [0xffffb538, 0xffffe9a7, 0xfffff4df][j % 3],
+                        13 => [0xffef799e, 0xffffc7dd, 0xff78ac80][j % 3],
+                        14 => [0xff198291, 0xff57bfc3, 0xfff1dabc][j % 3],
+                        15 => [0xffffda88, 0xffaaa7ff, 0xffdacaff][j % 3],
                         _ => CLIPS[j % 6],
                     };
                     let color = tint(col, (255. * (1. - t / 0.6)).max(0.) as u32);
-                    if matches!(id, 8 | 9) {
+                    if id == 12 {
+                        c.rounded(rect(px - 5, py - 5, 10, 10), 5, tint(col, (color >> 24) / 3));
+                        c.rounded(rect(px - 2, py - 2, 4, 4), 2, color);
+                    } else if id == 13 {
+                        c.strand(
+                            &[
+                                PointF { X: px as f32, Y: py as f32 },
+                                PointF { X: px as f32 + 4. * ang.cos(), Y: py as f32 + 5. * ang.sin() },
+                            ],
+                            4.,
+                            color,
+                        );
+                    } else if id == 15 {
+                        c.stroke(&[(px, py - 4), (px, py + 4)], 1.5, color);
+                        c.stroke(&[(px - 3, py), (px + 3, py)], 1.5, color);
+                    } else if matches!(id, 8 | 9 | 14) {
                         c.outline(rect(px, py, 6, 6), true, 1.3, color)
                     } else if id == 6 {
                         c.stroke(&[(px, py), (px + (ang.cos() * 9.) as i32, py + (ang.sin() * 9.) as i32)], 1.4, color)
@@ -2122,7 +2617,8 @@ impl Ui {
             };
             let current = self.list[i].clone();
             let checked = self.selected.contains(&i);
-            let focused = i == self.focus;
+            let focused =
+                if p == Page::Search && matches!(hot, Act::Entry(_)) { hot == Act::Entry(i) } else { i == self.focus };
             let hover = matches!(hot, Act::Entry(k) | Act::Star(k) | Act::Select(k) | Act::EditNote(k) if k == i);
             let fav = s.favorites.contains(&current);
             let title = current.label(s);
@@ -2393,6 +2889,9 @@ impl Ui {
                 btn(Act::Next, rect(719, 462, 72, 30), "下一屏")
             }
         }
+        if selected == 0 && (img || text) {
+            btn(Act::Retention(img), rect(if img { 667 } else { 511 }, 505, 124, 34), "保留规则");
+        }
         if total == 0 {
             return;
         }
@@ -2412,7 +2911,25 @@ impl Ui {
                 } else {
                     "↑ ↓ 选择 · Enter 使用 · 中键固定"
                 };
-                c.text(hint, rect(301, 505, if text { 322 } else { 487 }, 34), 12, MUTED, false, false);
+                c.text(
+                    hint,
+                    rect(
+                        301,
+                        505,
+                        if text {
+                            203
+                        } else if img {
+                            361
+                        } else {
+                            487
+                        },
+                        34,
+                    ),
+                    12,
+                    MUTED,
+                    false,
+                    false,
+                );
             }
             return;
         }
@@ -2433,6 +2950,104 @@ impl Ui {
             self.hits.push((b, Act::Delete));
         }
     }
+    /// 信封、篮子和设置使用同一张规则卡，编辑时不让鼠标命中下层删除或挂载操作。
+    fn retention_dialog(&mut self, c: &mut Canvas, s: &State, images: bool, rule: Retention, count: usize) {
+        let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
+        self.hits.clear();
+        let en = crate::lang::english();
+        let (left, top) = (130 + shift / 2, 62);
+        let at = |x, y, w, h| rect(left + x, top + y, w, h);
+        c.rounded(rect(9 + shift, 9, 812 - shift, 549), 12, 0x56233955);
+        c.card(at(0, 0, 570, 444));
+        let total = if images { s.images.len() } else { s.texts.len() };
+        let title = if images { "图片篮子 · 保留规则" } else { "文字信封 · 保留规则" };
+        c.text(title, at(26, 13, 420, 40), 19, INK, true, false);
+        let close = at(512, 15, 36, 33);
+        let hot = self.hot;
+        if hot == Act::CancelRetention {
+            c.rounded(close, 8, PALE);
+        }
+        c.text("×", close, 20, MUTED, false, true);
+        self.hits.push((close, Act::CancelRetention));
+        let source = if images {
+            "包含手动图片、系统截图和本机截图，按加入时间计算。"
+        } else {
+            "按最近收集时间计算，重复收集同一条文字会重新计时。"
+        };
+        c.text(source, at(26, 52, 522, 24), 13, MUTED, false, false);
+        c.fill(at(26, 89, 518, 1), HAIR);
+        c.text("保留最近", at(26, 100, 140, 28), 14, INK, true, false);
+        let days = [0, 1, 3, 7, 30, 90, 180];
+        for (i, n) in days.into_iter().chain([u32::MAX]).enumerate() {
+            let custom = n == u32::MAX;
+            let selected = if custom { !days.contains(&rule.days) } else { rule.days == n };
+            let label = match n {
+                0 => crate::lang::label("关闭").into_owned(),
+                u32::MAX if !selected => if en { "Custom" } else { "自定义" }.to_owned(),
+                _ => format!("{}{}", if custom { rule.days } else { n }, if en { "d" } else { " 天" }),
+            };
+            button(
+                c,
+                &mut self.hits,
+                Act::KeepDays(n),
+                at(26 + i as i32 * 62, 134, if custom { 84 } else { 56 }, 34),
+                &label,
+                selected,
+                hot,
+            );
+        }
+        c.text("何时清理", at(26, 183, 136, 28), 14, INK, true, false);
+        c.text("按各自总数判断，仅移除超过保留期的记录。", at(132, 183, 414, 28), 12, MUTED, false, false);
+        let limits = [0, 100, 500, 1000];
+        for (i, n) in limits.into_iter().chain([usize::MAX]).enumerate() {
+            let custom = n == usize::MAX;
+            let selected = if custom { !limits.contains(&rule.threshold) } else { rule.threshold == n };
+            let label = match n {
+                0 => if en { "By age" } else { "只按天数" }.to_owned(),
+                usize::MAX if !selected => if en { "Custom" } else { "自定义" }.to_owned(),
+                _ => {
+                    let value = if custom { rule.threshold } else { n };
+                    if en {
+                        format!("Over {value}")
+                    } else {
+                        format!("超过 {value}")
+                    }
+                }
+            };
+            let slot = at(26 + i as i32 * 99, 217, if custom { 122 } else { 92 }, 34);
+            if rule.days == 0 {
+                c.rounded(slot, 8, 0xfff2f6fb);
+                c.text(&label, slot, 13, MUTED, false, true);
+            } else {
+                button(c, &mut self.hits, Act::KeepCount(n), slot, &label, selected, hot);
+            }
+        }
+        c.rounded(at(26, 271, 518, 69), 10, PALE);
+        let status = if en {
+            format!("{total} records    ·    {count} eligible for cleanup")
+        } else {
+            format!(
+                "当前共 {total} {}    ·    按此规则预计清理 {count} {}",
+                if images { "张" } else { "条" },
+                if images { "张" } else { "条" }
+            )
+        };
+        c.literal(&status, at(40, 278, 490, 24), 14, INK, true, false);
+        let detail = if rule.days == 0 {
+            "自动清理已关闭，所有记录都会保留。"
+        } else if total <= rule.threshold {
+            "尚未超过数量门槛，当前不会清理。"
+        } else if !images {
+            "窗口收起后定期清理过期文字，可从最近移除中找回。"
+        } else {
+            "保存后在窗口收起时定期检查，原始图片文件不会删除。"
+        };
+        c.text(detail, at(40, 305, 490, 24), 12, MUTED, false, false);
+        c.text("始终保留收藏、已挂载、置顶和固定贴图。", at(26, 346, 518, 25), 12, MUTED, false, false);
+        c.fill(at(26, 381, 518, 1), HAIR);
+        button(c, &mut self.hits, Act::CancelRetention, at(329, 394, 92, 34), "取消", false, hot);
+        button(c, &mut self.hits, Act::SaveRetention, at(430, 394, 114, 34), "保存规则", true, hot);
+    }
     pub fn panel(&mut self, c: &mut Canvas, s: &State, undo: bool, progress: Option<(usize, usize)>) {
         if self.quick_find {
             self.draw_panel(c, s, undo, progress);
@@ -2442,12 +3057,18 @@ impl Ui {
         // 绘图变换、命中和原生输入框共用折叠偏移。右侧沿用同一份布局。
         c.shift_x(-shift);
         self.draw_panel(c, s, undo, progress);
+        if let Some((images, rule, count)) = self.retention_edit {
+            self.retention_dialog(c, s, images, rule, count);
+        }
         if shift > 0 {
             for (area, _) in &mut self.hits {
                 area.x -= shift;
             }
         }
         c.scale(self.scale);
+        if self.retention_edit.is_some() {
+            return;
+        }
         let corner = rect(795 - shift, 531, 23, 23);
         for i in 0..3 {
             for j in 0..3 - i {
@@ -2484,7 +3105,7 @@ impl Ui {
             for i in self.index * 6..((self.index + 1) * 6).min(self.list.len()) {
                 let it = &self.list[i];
                 let r = rect(19, 60 + (i % 6) as i32 * 41, 507, 38);
-                let selected = i == self.focus || self.hot == Act::Entry(i);
+                let selected = if let Act::Entry(index) = self.hot { i == index } else { i == self.focus };
                 c.rounded(r, 7, if selected { PALE } else { 0xfff6f9fc });
                 let kind = match it {
                     Item::Note(_) => "文字",
@@ -2671,9 +3292,6 @@ impl Ui {
         c.stroke(&[(775, 51), (785, 41)], 1.7, close_color);
         self.hits.push((close, Act::Close));
         if p == Page::Settings {
-            let mut btn = |c: &mut Canvas, a: Act, r: Area, t: &str, primary: bool| {
-                button(c, &mut self.hits, a, r, t, primary, hot)
-            };
             let query = if self.searching {
                 ""
             } else if self.query.is_empty() {
@@ -2681,11 +3299,33 @@ impl Ui {
             } else {
                 self.query.as_str()
             };
-            btn(c, Act::Query, rect(357, 29, 245, 35), query, false);
-            if !self.query.is_empty() {
-                btn(c, Act::Preferences(self.preferences), rect(609, 29, 36, 35), "×", false);
+            let search = rect(348, 27, 282, 38);
+            c.rounded(search, 10, if self.searching || hot == Act::Query { active } else { HAIR });
+            c.rounded(search.inset(1), 9, if self.searching { 0xfffefefe } else { WHITE });
+            c.outline(rect(362, 39, 12, 12), true, 1.6, MUTED);
+            c.stroke(&[(372, 49), (377, 54)], 1.6, MUTED);
+            if self.query.is_empty() && !self.searching {
+                c.text("搜索设置", rect(386, 27, 140, 38), 14, MUTED, false, false);
+                c.rounded(rect(562, 35, 57, 22), 6, 0xffecf1f7);
+                c.text("Ctrl+F", rect(562, 34, 57, 23), 12, MUTED, false, true)
+            } else {
+                c.literal(query, rect(386, 27, 206, 38), 14, INK, false, false)
             }
-            btn(c, Act::CaptureKey, rect(650, 29, 101, 35), "截图键", false);
+            self.hits.push((search, Act::Query));
+            if !self.query.is_empty() {
+                let a = Act::Preferences(self.preferences);
+                c.text("×", rect(596, 27, 33, 38), 16, MUTED, false, true);
+                self.hits.push((rect(596, 27, 33, 38), a));
+            }
+            let key = rect(640, 27, 112, 38);
+            c.rounded(key, 10, if hot == Act::CaptureKey { PALE } else { 0xfff2f6fb });
+            c.outline(rect(654, 40, 18, 12), false, 1.4, active);
+            for x in [657, 661, 665, 669] {
+                c.fill(rect(x, 43, 2, 2), active);
+            }
+            c.fill(rect(658, 48, 10, 1), active);
+            c.text("截图键", rect(676, 27, 69, 38), 13, BLUE, true, true);
+            self.hits.push((key, Act::CaptureKey));
         } else if undo && self.comparison.is_none() && matches!(p, Page::Images | Page::Texts | Page::Search) {
             button(c, &mut self.hits, Act::Undo, rect(656, 29, 94, 34), "撤销", false, hot);
         } else if p == Page::Home {
@@ -2704,73 +3344,138 @@ impl Ui {
         c.fill(rect(204, 83, 592, 1), HAIR);
         match p {
             Page::Home => self.home(c, s, undo),
-            Page::Tools => self.tools(c),
             Page::Pins => self.pin_panel(c, s),
             Page::Themes => {
-                c.text("悬停试看，点击后应用到所有场景和挂杆。", rect(204, 88, 589, 34), 13, MUTED, false, false);
+                c.text("悬停试看，点击后应用到所有场景和挂杆。", rect(204, 87, 584, 31), 13, MUTED, false, false);
                 button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "线色与弧度…", false, hot);
                 button(c, &mut self.hits, Act::Animation, rect(615, 28, 135, 35), "动画设置…", false, hot);
-                for (i, (_, name)) in MATERIALS.iter().enumerate() {
-                    let r = rect(205 + (i % 3) as i32 * 199, 128 + (i / 3) as i32 * 105, 188, 95);
+                // 先展示四款新绳线，历史配置编号保持不变。每行四张，展开和折叠侧栏都不需要滚动。
+                for (slot, i) in [12, 13, 14, 15, 1, 2, 3, 7, 5, 10, 6, 4, 8, 9, 0, 11].into_iter().enumerate() {
+                    let r = rect(204 + (slot % 4) as i32 * 150, 124 + (slot / 4) as i32 * 107, 140, 97);
                     let a = Act::Theme(i);
-                    c.rounded(r, 12, if i == s.theme { BLUE } else { HAIR });
-                    c.rounded(r.inset(2), 10, if i == s.theme || hot == a { PALE } else { WHITE });
-                    material(c, rect(r.x + 12, r.y + 14, 164, 20), i, 0, (0.5, 0.), true, s);
-                    for (k, x) in [48, 94, 140].into_iter().enumerate() {
-                        let y = r.y
-                            + 14
-                            + (height(i, 0, (x - 12) as f32 / 164., 0., 0., s.spacing()) * 0.35).round() as i32;
-                        let card = rect(r.x + x - 14, y + 4, 28, 17);
-                        c.rounded(card.shifted(0, 1), 3, 0x31446487);
-                        c.rounded(card, 3, WHITE);
-                        c.rounded(card.inset(2), 2, [0xff8db9d8, 0xffe6b182, 0xff7bc7b7][k]);
-                        if k == 1 {
-                            for dy in [7, 10] {
-                                c.fill(rect(card.x + 6, card.y + dy, 16, 1), 0xcfffffff);
+                    let selected = s.theme == i;
+                    let hovering = hot == a;
+                    let accent = if i == 11 { s.line_color } else { ACCENT[i] };
+                    let dark = c.dark;
+                    c.rounded(
+                        r,
+                        11,
+                        if selected {
+                            active
+                        } else if hovering {
+                            0xff78acdf
+                        } else {
+                            HAIR
+                        },
+                    );
+                    c.rounded(
+                        r.inset(if selected || hovering { 2 } else { 1 }),
+                        10,
+                        if selected { PALE } else { WHITE },
+                    );
+                    // 样卡灯光与玻璃在深浅底色均保持原色。绘制和主题名使用独立的色彩上下文。
+                    c.dark = false;
+                    let swatch = rect(r.x + 5, r.y + 5, r.w - 10, 57);
+                    let paper = if dark {
+                        0xff273749
+                    } else {
+                        match i {
+                            1 | 5 | 10 => 0xfffaf1e4,
+                            2 | 8 | 9 => 0xffdce9f0,
+                            3 | 7 => 0xfff4edf9,
+                            12 => 0xff403540,
+                            13 => 0xffffedf0,
+                            14 => 0xffe3f2ef,
+                            15 => 0xff25294d,
+                            _ => 0xffe8eff5,
+                        }
+                    };
+                    c.rounded(
+                        swatch,
+                        8,
+                        if matches!(i, 12 | 15) && dark {
+                            if i == 12 {
+                                0xff48383c
+                            } else {
+                                0xff30365b
                             }
                         } else {
+                            paper
+                        },
+                    );
+                    let line = rect(r.x + 10, r.y + 14, r.w - 20, 20);
+                    material(c, line, i, 0, None, true, s);
+                    for (k, dx) in [43, 77].into_iter().enumerate() {
+                        let x = line.x + dx;
+                        let y = line.y
+                            + (height(i, 0, dx as f32 / line.w as f32, 0.5, 0., s.spacing()) * 0.35).round() as i32;
+                        let pic = rect(x - 13, y + 4, 26, 18);
+                        c.rounded(pic.shifted(0, 2), 3, 0x33465c72);
+                        c.rounded(pic, 3, WHITE);
+                        c.rounded(pic.inset(2), 2, if k == 0 { 0xff81b7cc } else { 0xffffe4bc });
+                        if k == 0 {
                             c.stroke(
-                                &[(card.x + 4, card.y + 13), (card.x + 11, card.y + 7), (card.x + 18, card.y + 13)],
-                                1.2,
+                                &[
+                                    (pic.x + 4, pic.y + 13),
+                                    (pic.x + 10, pic.y + 8),
+                                    (pic.x + 15, pic.y + 12),
+                                    (pic.x + 18, pic.y + 10),
+                                    (pic.x + 22, pic.y + 13),
+                                ],
+                                1.35,
                                 WHITE,
                             );
-                            c.rounded(rect(card.x + 18, card.y + 5, 3, 3), 2, WHITE);
-                        }
-                        let peg = if matches!(i, 3 | 7) {
-                            CLIPS[k]
-                        } else if i == 11 {
-                            s.line_color
+                            c.rounded(rect(pic.x + 17, pic.y + 5, 3, 3), 2, 0xffffedb4)
                         } else {
-                            COLORS[i]
-                        };
-                        c.rounded(rect(r.x + x - 2, y - 3, 5, 10), 2, peg);
+                            for n in 0..2 {
+                                c.rounded(rect(pic.x + 5, pic.y + 8 + n * 3, 16 - n * 4, 1), 1, 0xffb58b5a)
+                            }
+                        }
+                        let peg = if matches!(i, 3 | 7) { CLIPS[k] } else { accent };
+                        c.rounded(rect(x - 2, y - 3, 5, 10), 2, peg);
+                        c.fill(rect(x - 1, y - 2, 1, 8), 0x92ffffff);
                     }
-                    c.text(name, rect(r.x + 12, r.y + 59, 125, 27), 14, INK, true, false);
-                    if i == s.theme {
-                        c.text("已选", rect(r.x + 131, r.y + 59, 50, 27), 12, BLUE, true, true)
-                    } else if hot == a {
-                        c.text("预览中", rect(r.x + 122, r.y + 59, 60, 27), 12, BLUE, true, true)
+                    c.dark = dark;
+                    c.text(
+                        MATERIALS[i].1,
+                        rect(r.x + 10, r.y + 65, if selected { 102 } else { 121 }, 25),
+                        13,
+                        if selected { active } else { INK },
+                        true,
+                        false,
+                    );
+                    if selected {
+                        let x = r.x + r.w - 21;
+                        c.rounded(rect(x - 8, r.y + 69, 17, 17), 9, BLUE);
+                        c.stroke(&[(x - 4, r.y + 77), (x - 1, r.y + 80), (x + 4, r.y + 74)], 1.8, 0xfffefeff);
+                    } else if hovering {
+                        c.rounded(rect(r.x + 12, r.y + 90, 23, 2), 1, active)
                     }
                     self.hits.push((r, a))
                 }
             }
             Page::Settings => {
                 let tab = self.preferences.min(TABS.len() - 1);
-                let mut x = 203;
+                // 顶部分段导航固定在同一行，切换时不改变窗口几何。
+                c.rounded(rect(202, 89, 593, 40), 11, 0xfff2f6fb);
+                let mut x = 205;
                 for i in [0, 1, 9, 2, 3, 7, 4, 5, 8, 6] {
                     let w = if crate::lang::english() {
                         [52, 48, 66, 45, 48, 45, 53, 75, 65, 57][i]
                     } else {
                         match i {
-                            6 => 86,
+                            6 => 82,
                             4 | 7 => 66,
                             _ => 52,
                         }
                     };
                     let a = Act::Preferences(i);
-                    let r = rect(x, 91, w, 36);
-                    if hot == a {
-                        c.rounded(r, 7, PALE)
+                    let r = rect(x, 92, w, 34);
+                    if i == tab {
+                        c.rounded(r.shifted(0, 1), 9, 0x1a346ca2);
+                        c.rounded(r, 9, if c.dark { 0xff2b4966 } else { WHITE });
+                    } else if hot == a {
+                        c.rounded(r, 8, PALE)
                     }
                     c.text(
                         TABS[i],
@@ -2780,9 +3485,6 @@ impl Ui {
                         i == tab,
                         true,
                     );
-                    if i == tab {
-                        c.rounded(rect(x + 10, 126, w - 20, 3), 2, active)
-                    }
                     self.hits.push((r, a));
                     x += w + 1;
                 }
@@ -2801,7 +3503,8 @@ impl Ui {
                         c.text(label, rect(220, r.y, 251, 40), 14, INK, true, false);
                         let val = setting_value(s, self.startup && !self.startup_disabled, target);
                         c.text(&val, rect(474, r.y, 165, 40), 13, MUTED, false, true);
-                        c.text(&format!("{}   ›", TABS[section]), rect(643, r.y, 140, 40), 13, BLUE, false, true);
+                        let tab = crate::lang::label(TABS[section]);
+                        c.text(&format!("{tab}   ›"), rect(643, r.y, 140, 40), 13, BLUE, false, true);
                         self.hits.push((r, a));
                     }
                     c.text("Enter 定位设置   ·   Esc 清空搜索", rect(207, 493, 357, 36), 13, MUTED, false, false);
@@ -2822,7 +3525,7 @@ impl Ui {
                     5 => "完整迁移包含私人内容，请保存在可信目录。",
                     6 => "更新通过 GitHub 发布，安装前核对文件摘要。",
                     8 => "首页预览只影响显示，不改变自动收集设置。",
-                    9 => "只点右键仍打开菜单，拖出后按落点操作。",
+                    9 => "只点右键仍打开原菜单，拖出后按落点操作。",
                     _ => "自动收集仅保存在本机，专注期间暂停。",
                 };
                 let is_hot = |a: Act| hot == a || self.setting_focus == a;
@@ -2830,8 +3533,9 @@ impl Ui {
                 let mut defaults = State::default();
                 let (mut y, mut count) = (141, 0);
                 let dy = match tab {
-                    1 => 26,
-                    9 => 49,
+                    1 => 28,
+                    0 => 65,
+                    9 => 51,
                     2 => 51,
                     6 => 42,
                     5 => 50,
@@ -2860,19 +3564,31 @@ impl Ui {
                     let a = switch_action(i);
                     let r = rect(204 + count % 2 * 298, y + count / 2 * dy, 290, dy - 3);
                     let on = flags[i];
-                    if is_hot(a) {
-                        c.rounded(r, 7, PALE)
-                    } else if tab != 1 {
-                        c.rounded(r, 7, 0xfff6f9fc)
+                    if tab == 1 {
+                        c.rounded(r, 7, if is_hot(a) { PALE } else { 0xfff6f9fc });
+                    } else {
+                        c.rounded(r, 10, if is_hot(a) { active } else { HAIR });
+                        c.rounded(
+                            r.inset(1),
+                            9,
+                            if is_hot(a) {
+                                PALE
+                            } else if on {
+                                0xfff5f8fc
+                            } else {
+                                WHITE
+                            },
+                        );
+                        if on {
+                            c.rounded(rect(r.x + 1, r.y + 11, 3, r.h - 22), 2, active)
+                        }
                     }
                     if tab == 1 || tab == 6 {
                         c.text(label, rect(r.x + 9, r.y, 218, r.h), 13, INK, false, false);
-                        if tab == 1 && count < 10 {
-                            c.fill(rect(r.x + 7, r.y + r.h + 1, 276, 1), HAIR)
-                        }
                     } else {
-                        c.text(label, rect(r.x + 12, r.y + 3, 215, 22), 14, INK, true, false);
-                        c.text(info, rect(r.x + 12, r.y + 23, 224, 21), 11, MUTED, false, false);
+                        let row = r.y + (r.h - 42) / 2;
+                        c.text(label, rect(r.x + 14, row, 216, 22), 14, INK, true, false);
+                        c.text(info, rect(r.x + 14, row + 22, 222, 19), 11, MUTED, false, false);
                     }
                     if i != 15 && on != *defaults.flag(i) {
                         c.rounded(rect(r.x + 225, r.y + r.h / 2 - 3, 6, 6), 3, BLUE)
@@ -2888,6 +3604,8 @@ impl Ui {
                 }
                 y += ((count + 1) / 2) * dy + if count == 0 { 0 } else { 9 };
                 if tab == 1 {
+                    c.fill(rect(205, y - 6, 585, 1), HAIR);
+                    y += 2;
                     for (j, i) in [1, 2, 0, 7, 3, 4, 5, 6].into_iter().enumerate() {
                         let (label, info) = NUMBERS[i];
                         let x = 206 + (j % 2) as i32 * 298;
@@ -2905,7 +3623,9 @@ impl Ui {
                         if len > 0 {
                             c.rounded(rect(track.x, mid - 2, len, 4), 2, BLUE)
                         }
-                        c.rounded(rect(track.x + len - 6, mid - 6, 12, 12), 6, BLUE);
+                        c.rounded(rect(track.x + len - 7, mid - 6, 14, 14), 7, 0x26446598);
+                        c.rounded(rect(track.x + len - 7, mid - 7, 14, 14), 7, BLUE);
+                        c.rounded(rect(track.x + len - 4, mid - 4, 8, 8), 4, 0xfffefefe);
                         self.hits.push((track.inset(-4), Act::Range(i)));
                         let unit = if matches!(i, 0..=2 | 6) { "%" } else { "px" };
                         let editing = self.editing_number == Some(i);
@@ -2947,7 +3667,11 @@ impl Ui {
                             &mut self.hits,
                             Act::Conflicts,
                             rect(470, 138, 176, 31),
-                            &format!("定位冲突  ·  {} 项", self.conflicts.count_ones()),
+                            &if crate::lang::english() {
+                                format!("Conflicts ({})", self.conflicts.count_ones())
+                            } else {
+                                format!("定位冲突  ·  {} 项", self.conflicts.count_ones())
+                            },
                             false,
                             hot,
                         );
@@ -3002,59 +3726,79 @@ impl Ui {
                     }
                 } else {
                     let mut j = 0;
+                    let pitch = match tab {
+                        0 => 55,
+                        3 | 8 => 61,
+                        5 => 40,
+                        7 => 45,
+                        _ => 48,
+                    };
                     for &(section, a, label, info) in OPTIONS {
                         if section != tab {
                             continue;
                         }
-                        let pitch = match tab {
-                            0 => 53,
-                            3 | 8 => 61,
-                            5 => 45,
-                            _ => 48,
-                        };
                         let r = rect(204 + j % 2 * 298, y + j / 2 * pitch, 290, pitch - 7);
-                        let title = match a {
-                            Act::Language | Act::OcrCache => {
-                                format!("{label}    {}", setting_value(s, self.startup, a))
+                        let val = match a {
+                            Act::Changes => changed(s, self.startup).len().to_string(),
+                            Act::ClipPause if s.clip_pause_until > now() => {
+                                format!("{} min", s.clip_pause_until.saturating_sub(now()).div_ceil(60000))
                             }
-                            Act::Update if self.checking => {
-                                if self.update_percent.is_some() { "取消下载" } else { "取消检查" }.to_owned()
-                            }
-                            Act::Changes => format!("{label}   {}", changed(s, self.startup).len()),
-                            Act::ClipPause if s.clip_pause_until > now() => format!(
-                                "收集暂停 · 剩余 {} 分钟",
-                                (s.clip_pause_until.saturating_sub(now())).div_ceil(60000)
-                            ),
-                            Act::IgnoreWords => format!("不收集的字词    {} 条", s.ignore_phrases.len()),
-                            Act::ShotTime => format!("截图通知时长    {} 秒", s.shot_seconds),
-                            Act::DragAction(i) => format!("{label}   {}", DRAG_ACTIONS[s.drag_actions[i]]),
-                            Act::Appearance => format!("界面外观    {}", ["浅色", "深色", "跟随系统"][s.appearance]),
-                            Act::Speed => format!("滚动速度    {}", ["慢", "中", "快"][s.scroll_speed]),
-                            Act::Format => format!("取色格式    {}", ["HEX", "RGB", "HSL", "HSV"][s.pick_format]),
-                            Act::Backup => format!("每日备份    {}", if s.daily_backup { "开启" } else { "关闭" }),
-                            Act::Sensitive => {
-                                format!("敏感文字过滤    {}", if s.filter_sensitive { "开启" } else { "关闭" })
-                            }
-                            Act::Exclude => format!("排除应用    {} 个", s.clip_exclusions.len()),
-                            Act::Retention => {
-                                if s.retention_days == 0 {
-                                    "自动清理    关闭".into()
-                                } else {
-                                    format!("自动清理    {} 天", s.retention_days)
-                                }
-                            }
-                            _ => label.to_string(),
+                            Act::ClipPause
+                            | Act::HomeSetup
+                            | Act::Display
+                            | Act::Customize
+                            | Act::Separator
+                            | Act::Animation => String::new(),
+                            _ => setting_value(s, self.startup, a),
                         };
                         if a == Act::Update {
-                            button(c, &mut self.hits, a, r, &title, true, hot)
-                        } else {
-                            c.rounded(r, 8, if is_hot(a) { PALE } else { HAIR });
-                            c.rounded(r.inset(1), 7, if is_hot(a) { PALE } else { WHITE });
-                            if pitch >= 60 {
-                                c.text(&title, rect(r.x + 13, r.y + 5, 242, 23), 14, INK, true, false);
-                                c.text(info, rect(r.x + 13, r.y + 27, 249, 20), 11, MUTED, false, false)
+                            let title = if self.checking {
+                                if self.update_percent.is_some() {
+                                    "取消下载"
+                                } else {
+                                    "取消检查"
+                                }
                             } else {
-                                c.text(&title, rect(r.x + 13, r.y, 236, r.h), 14, INK, false, false)
+                                label
+                            };
+                            button(c, &mut self.hits, a, r, title, true, hot)
+                        } else {
+                            let hot_row = is_hot(a);
+                            let danger = a == Act::ResetAll;
+                            let ink = if danger { RED } else { INK };
+                            c.rounded(r, 9, if hot_row { active } else { HAIR });
+                            c.rounded(r.inset(1), 8, if hot_row { PALE } else { WHITE });
+                            let mut x = r.x + 13;
+                            let line = if pitch >= 60 { r.y + 5 } else { r.y };
+                            let line_h = if pitch >= 60 { 22 } else { r.h };
+                            if tab == 0 {
+                                setting_icon(c, a, r.x + 10, r.y + (r.h - 29) / 2);
+                                x += 35;
+                            }
+                            let badge = if val.is_empty() {
+                                0
+                            } else {
+                                let width = (crate::lang::label(&val)
+                                    .chars()
+                                    .map(|ch| if ch.is_ascii() { 7 } else { 12 })
+                                    .sum::<i32>()
+                                    + 15)
+                                    .clamp(34, 116);
+                                let badge = rect(r.x + r.w - 32 - width, line + (line_h - 22) / 2, width, 22);
+                                c.rounded(badge, 7, if hot_row { WHITE } else { 0xfff2f6fb });
+                                c.text(&val, badge, 12, BLUE, true, true);
+                                width + 4
+                            };
+                            c.text(
+                                label,
+                                rect(x, line, r.x + r.w - 33 - x - badge, line_h),
+                                13,
+                                ink,
+                                tab == 0 || pitch >= 60,
+                                false,
+                            );
+                            if pitch >= 60 {
+                                c.text(info, rect(r.x + 13, r.y + 27, 249, 20), 11, MUTED, false, false)
                             }
                             let (u, v) = (r.x + r.w - 20, r.y + r.h / 2);
                             c.stroke(
@@ -3091,15 +3835,7 @@ impl Ui {
                         }
                         _ => "恢复记录会保留当前编辑。原图缺失时请先从回收站还原。",
                     };
-                    let top = y
-                        + ((j + 1) / 2)
-                            * match tab {
-                                0 => 53,
-                                3 | 8 => 61,
-                                5 => 45,
-                                _ => 48,
-                            }
-                        + 6;
+                    let top = (y + ((j + 1) / 2) * pitch + 2).min(441);
                     c.text(
                         explain,
                         rect(211, top, 573, 36),
@@ -3118,7 +3854,9 @@ impl Ui {
                     }
                 }
                 c.fill(rect(204, 480, 590, 1), HAIR);
-                c.text(hint, rect(205, 490, if tab == 4 { 586 } else { 463 }, 41), 13, MUTED, false, false);
+                c.rounded(rect(205, 501, 18, 18), 9, PALE);
+                c.text("i", rect(205, 500, 18, 19), 12, BLUE, true, true);
+                c.text(hint, rect(231, 490, if tab == 4 { 558 } else { 431 }, 41), 12, MUTED, false, false);
                 if tab != 4 {
                     button(c, &mut self.hits, Act::ResetTab, rect(670, 492, 120, 34), "重置本页", false, hot);
                 }
@@ -3479,6 +4217,150 @@ mod tests {
             assert!(cancel.y >= 0 && cancel.y + cancel.h < limit && limit + 55 <= h)
         }
     }
+
+    #[test]
+    fn materials_are_searchable_by_display_name() {
+        for (_, label) in MATERIALS {
+            for query in [label, crate::lang::en(label)] {
+                let found = settings_matches(query);
+                assert!(found.iter().any(|(_, a, _)| *a == Act::Go(Page::Themes)), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_catalog_preserves_existing_ids_and_fits_window() {
+        let previous = [
+            "classic",
+            "linen",
+            "porcelain",
+            "color",
+            "graphite",
+            "wood",
+            "steel",
+            "rainbow",
+            "frost",
+            "acrylic",
+            "walnut",
+            "custom",
+        ];
+        assert!(MATERIALS.iter().take(previous.len()).map(|v| v.0).eq(previous));
+        assert!(MATERIALS.iter().skip(previous.len()).map(|v| v.0).eq(["lantern", "sakura", "marine", "starlight"]));
+        let _runtime = Runtime::start().unwrap();
+        for folded in [false, true] {
+            for dark in [false, true] {
+                let mut ui = Ui { page: Page::Themes, scale: 1., ..Default::default() };
+                let state = State { folded, ..Default::default() };
+                let mut canvas = Canvas::new(if folded { 830 - SIDEBAR_FOLD } else { 830 }, 568).unwrap();
+                canvas.dark = dark;
+                ui.panel(&mut canvas, &state, false, None);
+                let mut samples = HashSet::new();
+                for (i, (_, label)) in MATERIALS.iter().enumerate() {
+                    let a = Act::Theme(i);
+                    let r = ui.hits.iter().find(|(_, v)| *v == a).unwrap().0;
+                    assert!(r.y >= 112 && r.y + r.h <= 548 && r.x + r.w < canvas.w - 20, "{label}");
+                    assert_eq!(hit(&ui.hits, r.x + r.w / 2, r.y + r.h / 2), a);
+                    let sample = canvas.crop(rect(r.x + 6, r.y + 6, r.w - 12, 47)).unwrap();
+                    assert!(samples.insert(crate::records::fingerprint(&sample)), "主题样卡没有区分度 {label}");
+                    assert_ne!(crate::lang::en(label), *label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decorated_cords_share_fixed_anchors_and_drop_geometry() {
+        let _runtime = Runtime::start().unwrap();
+        let mut s = State::default();
+        for n in 0..2 {
+            s.rack_mut().rods.push(Rod {
+                name: format!("样本{n}"),
+                rule: String::new(),
+                items: vec![],
+                pull_locked: false,
+            })
+        }
+        for row in 0..3 {
+            let it = Item::Note(s.add_text(format!("合成便签{row}")).unwrap());
+            s.rack_mut().place(it, row, 0);
+        }
+        let mut ui = Ui { page: Page::Rack, scale: 1., ..Default::default() };
+        let mut canvas = Canvas::new(1220, 356).unwrap();
+        for id in [1, 12, 13, 14, 15] {
+            s.theme = id;
+            s.validate().unwrap();
+            let mut first = Vec::new();
+            for active in 0..3 {
+                ui.row = active;
+                ui.rack(&mut canvas, &s, 1220, 356);
+                let anchors: Vec<_> = (0..3)
+                    .map(|n| {
+                        let r = ui.hits.iter().find(|(_, a)| *a == Act::Card(n, 0)).unwrap().0;
+                        (r.x + r.w / 2, r.y - 8)
+                    })
+                    .collect();
+                if active == 0 {
+                    first = anchors.clone()
+                } else {
+                    assert_eq!(anchors, first)
+                }
+                for (i, &(x, y)) in anchors.iter().enumerate() {
+                    assert_eq!(drop_row(1220, 1., id, 3, x, y, s.spacing()), Some(i));
+                }
+                for action in [Act::Go(Page::Images), Act::Go(Page::Texts), Act::Go(Page::Tools)] {
+                    let r = ui.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+                    let x = r.x + r.w / 2;
+                    let y = height(id, s.rack().default, x as f32 / 1220., 0.5, 0., s.spacing()).round() as i32;
+                    assert!(r.hit(x, y), "挂钩与杆线错位");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rack_dock_stays_clear_of_cards_with_every_visibility_combination() {
+        let _rt = Runtime::start().unwrap();
+        let mut s = State { min: 126, max: 180, zoom: 50, ..Default::default() };
+        for n in 0..18 {
+            s.rack_mut().place(Item::Link(format!("https://example.invalid/{n}")), 0, n);
+        }
+        let mut ui = Ui { page: Page::Rack, scale: 1., lift: 1., ..Default::default() };
+        let mut frame = Canvas::new(1280, 330).unwrap();
+        for w in [460, 640, 760, 1280] {
+            for mask in 0..8 {
+                s.basket = mask & 1 != 0;
+                s.envelope = mask & 2 != 0;
+                s.toolbox = mask & 4 != 0;
+                for offset in [0, 58, 127, 365, 10000] {
+                    ui.offset = offset;
+                    ui.hovered = Some((0, 3));
+                    ui.rack(&mut frame, &s, w, 330);
+                    for (on, page) in [(s.basket, Page::Images), (s.envelope, Page::Texts), (s.toolbox, Page::Tools)] {
+                        let a = Act::Go(page);
+                        let icons: Vec<_> = ui.hits.iter().filter(|(_, act)| *act == a).collect();
+                        assert_eq!(icons.len(), on as usize);
+                        if let Some((r, _)) = icons.first() {
+                            assert!(r.x >= 0 && r.x + r.w <= w);
+                            assert_eq!(hit(&ui.hits, r.x + r.w / 2, r.y + r.h / 2), a);
+                            for (b, item) in &ui.hits {
+                                if b.h > 0 && matches!(item, Act::Card(..)) {
+                                    assert!(
+                                        b.x + b.w <= r.x,
+                                        "宽 {w} 组合 {mask} 偏移 {offset} 挂件 {b:?} 遮挡 {a:?} {r:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    assert!(
+                        ui.hits.iter().any(|(r, a)| r.h > 0 && matches!(a, Act::Card(..))),
+                        "窗口过窄时没有可见挂件"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn drop_position_is_physical() {
         for (x, dpi) in [(640, 1.), (960, 1.5), (1280, 2.)] {

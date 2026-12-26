@@ -18,7 +18,7 @@ mod update;
 mod verify;
 use desk::{hit, Act, Page, Ui};
 use editor::Editor;
-use model::{now, stretch, wide, Item, Rod, Scene, State, CAPACITY, MATERIALS, MAX_ROPES, SHORTCUTS};
+use model::{now, stretch, wide, Item, Retention, Rod, Scene, State, CAPACITY, MATERIALS, MAX_ROPES, SHORTCUTS};
 use native::*;
 use paint::{rect, Area, Canvas, INK, WHITE};
 use pin::{release_mouse, Pin};
@@ -131,8 +131,18 @@ fn run() -> io::Result<()> {
         let ico = icon();
         init(ico)?;
         let mut app = App::new(root, ico)?;
+        let stamped = app.s.stamp_images(now());
         if app.s.expire_mounts(now()) > 0 || !app.root.join("state.json").exists() {
             app.save()?
+        } else if stamped > 0 {
+            // 补时间失败不能阻断旧配置启动。保留原文件和本次内存中的时间，下次正常保存时重试。
+            if let Err(e) = records::save(&app.root, &app.s) {
+                records::log(&app.root, &format!("图片加入时间暂未写回 数量={stamped} 原因={e}"));
+                app.flash("图片加入时间未保存，请检查本地存储空间");
+            }
+        }
+        if stamped > 0 {
+            records::log(&app.root, &format!("补齐图片加入时间 数量={stamped}"));
         }
         if !tray(app.h, ico, true) {
             return Err(io::Error::other("托盘图标创建失败"));
@@ -368,6 +378,15 @@ fn preview_slot(work: Area, panel: Area, height: i32, dpi: f32) -> Area {
 fn pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) < 0 }
 }
+fn track_leave(h: HWND) -> bool {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: h,
+        dwHoverTime: 0,
+    };
+    unsafe { TrackMouseEvent(&mut track) != 0 }
+}
 fn ask_number(title: &str, n: i32, min: i32, max: i32) -> Option<i32> {
     let text = input(&format!("{title}（{min}～{max}）"), &n.to_string(), false)?;
     let v = text.trim().parse::<i32>().ok().filter(|&v| v >= min && v <= max);
@@ -438,11 +457,15 @@ struct App {
     tip: HWND,
     /// 材质页独立展示真实挂架，不抢焦点，不接收点击和拖放。
     theme_rack: Option<HWND>,
+    /// 工具箱只在第一次打开时分配，独立于托盘和截图面板的生命周期。
+    toolbox: Option<tools::Toolbox>,
     ico: HICON,
     root: PathBuf,
     s: State,
     ui: Ui,
     frame: Option<Canvas>,
+    // 最小化时不把任务栏图标坐标写入窗口位置，收到还原通知后只补绘一次。
+    panel_minimized: bool,
     area: Area,
     dpi: f32,
     editor_dpi: f32,
@@ -536,6 +559,7 @@ struct App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        self.toolbox = None;
         if let Some(job) = self.updates.take() {
             job.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -612,11 +636,13 @@ impl App {
             h,
             tip,
             theme_rack: None,
+            toolbox: None,
             ico,
             root,
             s,
             ui,
             frame: None,
+            panel_minimized: false,
             area: Area::default(),
             dpi: 1.,
             editor_dpi: 1.,
@@ -852,7 +878,21 @@ impl App {
             }
         }
         self.ui.reset_sprites();
+        // 新收集内容可改变相同下标的含义，写入时就丢弃未完成的预览任务。
+        if self.ui.page == Page::Search {
+            self.stop_hover();
+        }
         self.ui.refresh(&self.s);
+        if let Some((images, rule, _)) = self.ui.retention_edit {
+            self.preview_retention(images, rule);
+        }
+        // 跨过数量门槛后提前安排下一轮检查。批量导入和规则变更仍由常规定时器覆盖。
+        if [(false, self.s.texts.len()), (true, self.s.images.len())].into_iter().any(|(images, total)| {
+            let rule = self.s.retention(images);
+            rule.days > 0 && rule.threshold > 0 && total == rule.threshold + 1
+        }) {
+            self.timer(CLEAN, 60000);
+        }
         Ok(())
     }
     fn invalidate_undo(&mut self) {
@@ -863,7 +903,7 @@ impl App {
     fn remember(&mut self, before: State) {
         let bytes =
             before.texts.iter().map(|n| n.content.len() + n.category.len() + n.title.len() + 160).sum::<usize>()
-                + before.images.iter().map(|p| p.len() * 3 + 96).sum::<usize>();
+                + before.images.iter().map(|p| p.len() * 4 + 136).sum::<usize>();
         let limit = (24 * 1024 * 1024 / bytes.max(1)).clamp(1, 12);
         self.redo.clear();
         if self.undo.len() >= limit {
@@ -886,6 +926,7 @@ impl App {
         saved.rack_mut().basket_target = s.rack().basket_target;
         std::mem::swap(&mut saved.scenes, &mut s.scenes);
         std::mem::swap(&mut saved.images, &mut s.images);
+        std::mem::swap(&mut saved.image_added, &mut s.image_added);
         std::mem::swap(&mut saved.texts, &mut s.texts);
         std::mem::swap(&mut saved.labels, &mut s.labels);
         std::mem::swap(&mut saved.tags, &mut s.tags);
@@ -1068,6 +1109,7 @@ impl App {
         self.ui.pin_cards.clear();
         self.ui.chosen_pins.clear();
         self.ui.pin_count = 0;
+        self.ui.retention_edit = None;
         self.ui.month.clear();
         self.ui.pick_month = false;
         self.ui.comparison = None;
@@ -1115,6 +1157,10 @@ impl App {
         release_mouse();
         if !keep_panel {
             hide(self.h);
+            self.panel_minimized = false;
+            if let Err(e) = panel_taskbar(self.h, false) {
+                records::log(&self.root, &format!("退出主面板时重置任务栏样式失败 {e}"));
+            }
             self.frame = None;
         }
         self.end_search();
@@ -1246,6 +1292,9 @@ impl App {
         if self.s.presenting {
             return Ok(());
         }
+        if page == Page::Tools {
+            return self.open_tools();
+        }
         if page == Page::Hidden {
             self.close();
             return Ok(());
@@ -1253,6 +1302,9 @@ impl App {
         let animate = page == Page::Rack && self.ui.page != Page::Rack && self.drop_strip.is_none();
         let keep_panel = self.ui.page.is_panel() && page.is_panel() && !self.ui.quick_find;
         self.leave_page(keep_panel);
+        if page.is_panel() && !keep_panel {
+            panel_taskbar(self.h, true)?;
+        }
         topmost(self.h, page == Page::Rack)?;
         if page == Page::Settings {
             self.ui.startup = startup(None)?;
@@ -1372,6 +1424,9 @@ impl App {
     // 在设置控件之间移动时，保留上方挂架图层及正在解码的缩略图请求。
     fn paint_frame(&mut self, keep_rack: bool) -> io::Result<()> {
         lang::set(self.s.language);
+        if let Some(win) = self.toolbox.as_mut() {
+            win.sync_preferences(&self.s)?;
+        }
         // 重选、移动或缩小选区时立即丢弃旧区域，不能让防抖间隔保留选区外的像素。
         if self.draft_active
             && !self.draft_recovered
@@ -1383,8 +1438,14 @@ impl App {
         }
         let a = self.area;
         let page = self.ui.page;
-        if page == Page::Hidden {
+        if page == Page::Hidden || page.is_panel() && unsafe { IsIconic(self.h) != 0 } {
             return Ok(());
+        }
+        if page == Page::Search
+            && !matches!(self.ui.hot, Act::Entry(_))
+            && (self.preview_wanted.is_some() || self.pins.iter().any(|p| p.side.is_some()))
+        {
+            self.stop_hover();
         }
         if self.ui.loading_dates && self.date_reader.is_none() {
             let unknown: Vec<_> = self.s.images.iter().filter(|p| !self.ui.dates.contains_key(*p)).cloned().collect();
@@ -1800,11 +1861,17 @@ impl App {
                 9 => (27., 39.),
                 6 => (36., 56.),
                 7 => (12., 30.),
+                12 => (21., 34.),
+                13 => (17., 30.),
+                14 => (15., 36.),
+                15 => (18., 39.),
                 0 | 4 => (22., 41.),
                 _ => (14., 33.),
             };
-            self.ui.pull = peak * (-x * damping).exp() * (x * omega).cos();
-            if x > 0.6 {
+            // 拖回取消后，在摆幅包络低于 0.15 个物理像素时停止重绘。按包络而非当帧位移判断，避免经过平衡点时提前停住。
+            let amplitude = peak * (-x * damping).exp();
+            self.ui.pull = amplitude * (x * omega).cos();
+            if x > 0.6 || self.ui.burst.is_empty() && amplitude.abs() * self.dpi < 0.15 {
                 self.release = None;
                 self.ui.burst.clear();
                 self.ui.pull = 0.;
@@ -1998,8 +2065,10 @@ impl App {
             }
             let (mx, my) = (((x - self.area.x) as f32 / self.dpi) as i32, ((y - self.area.y) as f32 / self.dpi) as i32);
             let w = (self.area.w as f32 / self.dpi) as i32;
-            let (left, right) = if w >= 760 { (142, 152) } else { (98, 118) };
-            let dir = if mx >= left - 36 && mx <= left + 12 {
+            let (left, right) = desk::rack_margins(&self.s, w);
+            let dir = if matches!(hit(&self.ui.hits, mx, my), Act::Go(_) | Act::Add | Act::Row(_)) {
+                0
+            } else if mx >= left - 36 && mx <= left + 12 {
                 -1
             } else if mx >= w - right - 12 && mx <= w - right + 36 {
                 1
@@ -2040,7 +2109,16 @@ impl App {
             self.close();
             return Ok(());
         }
-        if matches!(self.ui.page, Page::Images | Page::Search | Page::Home) {
+        if self.ui.page == Page::Search && (self.preview_wanted.is_some() || self.pins.iter().any(|p| p.side.is_some()))
+        {
+            // 离开消息可能在切屏、切换输入法或激活其他应用时丢失。
+            if !self.over_search_preview(x, y) || first && !inside && !in_pin || !self.search_active() {
+                self.stop_hover();
+                self.ui.hot = Act::None;
+                self.paint()?;
+            }
+        }
+        if matches!(self.ui.page, Page::Images | Page::Home) {
             if in_pin {
                 self.hovered_since = Instant::now()
             }
@@ -2513,7 +2591,8 @@ impl App {
     fn pin(&mut self, img: Canvas, label: Option<String>, item: Option<Item>, preview: bool) -> io::Result<()> {
         self.pins.retain(|p| !p.preview);
         self.pin_capacity(&img, self.group, None, false)?;
-        let mut pin = Pin::new(img, label, preview, self.s.preview, self.group)?;
+        let side = if preview && self.ui.page == Page::Search { self.search_slot() } else { None };
+        let mut pin = Pin::new(img, label, preview, self.s.preview, self.group, side)?;
         if let Some(Item::Image(p)) = &item {
             pin.gif = paint::Gif::read(p);
             if let Some(g) = &pin.gif {
@@ -2719,6 +2798,62 @@ impl App {
         self.dirty_pins();
         self.used(&item)
     }
+    /// 原生搜索框是主窗拥有的独立窗口，输入期间仍属于当前搜索会话。
+    fn search_active(&self) -> bool {
+        let active = unsafe { GetActiveWindow() };
+        unsafe { IsIconic(self.h) == 0 && (active == self.h || self.search_field.is_some_and(|(h, _)| h == active)) }
+    }
+    /// 定时器触发时复核实际命中行，避免滚轮或快速经过时弹出前一个目标。
+    fn list_hover(&mut self, x: i32, y: i32) -> io::Result<()> {
+        if self.down.is_some() || !self.s.hover || self.ui.retention_edit.is_some() || !self.area.hit(x, y) {
+            return Ok(());
+        }
+        if self.ui.page == Page::Search && !(self.search_active() && self.search_row().is_some_and(|r| r.hit(x, y))) {
+            return Ok(());
+        }
+        if let Act::Entry(i) = self.ui.hot {
+            if let Some(it @ Item::Image(_)) = self.ui.list.get(i).cloned() {
+                self.preview_image(it)?;
+            }
+        }
+        Ok(())
+    }
+    /// 从当页真实命中区定位，兼容侧栏折叠、快速搜索和窗口缩放。坐标均转换为屏幕物理像素。
+    fn search_row(&self) -> Option<Area> {
+        let Act::Entry(i) = self.ui.hot else { return None };
+        if !matches!(self.ui.list.get(i), Some(Item::Image(_))) {
+            return None;
+        }
+        let &(r, _) = self.ui.hits.iter().find(|(_, a)| *a == self.ui.hot)?;
+        let px = |v: i32| (v as f32 * self.dpi).ceil() as i32;
+        Some(rect(self.area.x + px(r.x), self.area.y + px(r.y), px(r.x + r.w) - px(r.x), px(r.y + r.h) - px(r.y)))
+    }
+    fn search_slot(&self) -> Option<Area> {
+        let row = self.search_row()?;
+        let (work, dpi) = screen(self.area.x + self.area.w / 2, self.area.y + self.area.h / 2, true);
+        pin::side_preview(work, self.area, row, dpi)
+    }
+    /// 沿当前行到预览保留一条通路。左侧预览还需要横穿导航栏，其他结果行不能延续上一次悬停。
+    fn over_search_preview(&self, x: i32, y: i32) -> bool {
+        let Some(row) = self.search_row() else { return false };
+        if row.hit(x, y) {
+            return true;
+        }
+        let Some(p) = self.pins.iter().find(|p| p.side.is_some()) else { return false };
+        let card = pos(p.hwnd);
+        if card.hit(x, y) {
+            return true;
+        }
+        let bridge = if card.x >= self.area.x + self.area.w {
+            rect(row.x + row.w, row.y, card.x - row.x - row.w, row.h)
+        } else if card.x + card.w <= self.area.x {
+            rect(card.x + card.w, row.y, row.x - card.x - card.w, row.h)
+        } else {
+            return false;
+        };
+        // 穿越侧栏只在移动中短暂连通；停在侧栏或边框时不能一直保留图片。
+        bridge.hit(x, y) && self.hovered_since.elapsed() < Duration::from_millis(130)
+    }
     /// 悬停只保留最后一个解码请求，任务过期时直接丢弃像素，避免快速掠过时闪烁。
     fn preview_image(&mut self, it: Item) -> io::Result<()> {
         if self.pin_batch.is_some() || self.ui.comparison.is_some() || self.file_job.is_some() || self.s.focused() {
@@ -2739,9 +2874,18 @@ impl App {
         self.preview_wanted = Some(it);
         if self.preview_task.is_none() {
             // 仅将悬停所需尺寸送到主线程，GIF 动画保持原有帧尺寸。
-            let work = monitor(true).0;
-            let limit =
-                if path.to_ascii_lowercase().ends_with(".gif") { 32768 } else { work.w.max(work.h).clamp(1280, 4800) };
+            let limit = if path.to_ascii_lowercase().ends_with(".gif") {
+                32768
+            } else if self.ui.page == Page::Search {
+                let Some(slot) = self.search_slot() else {
+                    self.preview_wanted = None;
+                    return Ok(());
+                };
+                slot.w.max(slot.h)
+            } else {
+                let work = monitor(true).0;
+                work.w.max(work.h).clamp(1280, 4800)
+            };
             self.preview_task = Some(std::thread::Builder::new().name("preview-image".into()).spawn(move || {
                 let result = decode_image(path.clone(), limit);
                 (path, result)
@@ -2759,6 +2903,14 @@ impl App {
         let (requested, result) = job.join().map_err(|_| io::Error::other("预览线程异常"))?;
         let Some(it) = self.preview_wanted.take() else { return Ok(()) };
         if !matches!(self.ui.page, Page::Rack | Page::Images | Page::Search | Page::Home) || self.down.is_some() {
+            return Ok(());
+        }
+        if self.ui.page == Page::Search
+            && (self.search_slot().is_none()
+                || !self.search_active()
+                || !self.pins.iter().any(|p| p.side.is_some())
+                    && !matches!(self.ui.hot, Act::Entry(i) if self.ui.list.get(i) == Some(&it)))
+        {
             return Ok(());
         }
         // 无论成功或失败，先核对任务目标。前一个坏图不能吞掉最新请求。
@@ -3808,6 +3960,7 @@ impl App {
             }
             Act::Entry(i) | Act::Select(i) => self.menu_item(self.ui.list[i].clone())?,
             Act::Row(r) => self.row_menu(r)?,
+            Act::Go(Page::Tools) => return self.rack_tools(),
             Act::Scene(i) | Act::SceneMenu(i) => {
                 match popup(
                     self.h,
@@ -3960,7 +4113,7 @@ impl App {
                 Act::Speed => self.s.scroll_speed = defaults.scroll_speed,
                 Act::Sensitive => self.s.filter_sensitive = defaults.filter_sensitive,
                 Act::Exclude => self.s.clip_exclusions.clear(),
-                Act::Retention => self.s.retention_days = 0,
+                Act::Retention(images) => self.s.set_retention(images, Retention::default()),
                 Act::Backup => self.s.daily_backup = false,
                 _ => continue,
             }
@@ -4150,6 +4303,78 @@ impl App {
         records::log(&self.root, &format!("首页配置 操作={a:?}"));
         self.change()
     }
+    /// 新增记录可能恰好超过门槛，保存资料或编辑条件时更新预计数量，普通鼠标移动不用重复扫描。
+    fn preview_retention(&mut self, images: bool, rule: Retention) {
+        let mut expired = self.s.expired_for(now(), images, Some(rule));
+        self.exclude_pins(&mut expired);
+        self.ui.retention_edit = Some((images, rule, expired.len()));
+    }
+    /// 先在面板内试算，再由保存动作提交。保存本身不移除任何记录。
+    fn edit_retention(&mut self, action: Act) -> io::Result<()> {
+        let (images, mut rule) = if let Act::Retention(images) = action {
+            self.stop_hover();
+            self.end_search();
+            (images, self.s.retention(images))
+        } else if let Some((images, rule, _)) = self.ui.retention_edit {
+            (images, rule)
+        } else {
+            return Ok(());
+        };
+        match action {
+            Act::CancelRetention => {
+                self.ui.retention_edit = None;
+                self.ui.hot = Act::None;
+                return self.paint();
+            }
+            Act::SaveRetention => {
+                self.s.set_retention(images, rule);
+                self.ui.retention_edit = None;
+                self.ui.hot = Act::None;
+                self.save()?;
+                self.timer(
+                    CLEAN,
+                    if self.s.retention(true).days == 0 && self.s.retention(false).days == 0 { 0 } else { 60000 },
+                );
+                records::log(
+                    &self.root,
+                    &format!("保留规则已保存 图片={images} 天数={} 门槛={}", rule.days, rule.threshold),
+                );
+                self.flash("保留规则已保存");
+                return self.paint();
+            }
+            Act::KeepDays(days) => {
+                rule.days = if days == u32::MAX {
+                    let title = if lang::english() { "Days to keep" } else { "保留天数" };
+                    let Some(n) = ask_number(title, rule.days.max(1) as i32, 1, Retention::MAX_DAYS as i32) else {
+                        return Ok(());
+                    };
+                    n as u32
+                } else {
+                    days
+                };
+                if rule.days == 0 {
+                    rule.threshold = 0;
+                }
+            }
+            Act::KeepCount(n) if rule.days > 0 => {
+                rule.threshold = if n == usize::MAX {
+                    let title =
+                        if lang::english() { "Only above this count" } else { "总数超过多少时才清理" };
+                    let Some(v) = ask_number(title, rule.threshold.max(1) as i32, 1, Retention::MAX_COUNT as i32)
+                    else {
+                        return Ok(());
+                    };
+                    v as usize
+                } else {
+                    n
+                };
+            }
+            Act::Retention(_) => {}
+            _ => return Ok(()),
+        }
+        self.preview_retention(images, rule);
+        self.paint()
+    }
     fn action(&mut self, a: Act) -> io::Result<()> {
         let p = self.ui.page;
         if self.s.presenting && !matches!(a, Act::Presentation | Act::Quit) {
@@ -4185,6 +4410,11 @@ impl App {
         if p == Page::Long {
             return self.scroll_action(a);
         }
+        if (self.ui.retention_edit.is_some() && !matches!(a, Act::Quit | Act::Presentation | Act::Go(_)))
+            || matches!(a, Act::Retention(_))
+        {
+            return self.edit_retention(a);
+        }
         if matches!(
             a,
             Act::Add | Act::Note | Act::Link | Act::Theme(_) | Act::Switch(_) | Act::Number(_) | Act::Key | Act::Focus
@@ -4219,11 +4449,6 @@ impl App {
                     self.s.language = k as usize - 1;
                     self.change()?
                 }
-            }
-            Act::ToolTab(i) => {
-                self.ui.tools_tab = i;
-                self.ui.hot = Act::None;
-                self.paint()?
             }
             Act::Utility(i) => return self.utility(i),
             Act::ImageTools => return self.image_tools(),
@@ -4443,7 +4668,7 @@ impl App {
                 self.change()?
             }
             Act::Theme(i) if i < MATERIALS.len() => {
-                records::log(&self.root, &format!("切换全局材质 {} → {}", self.s.theme, i));
+                records::log(&self.root, &format!("切换全局材质 {} → {}", MATERIALS[self.s.theme].0, MATERIALS[i].0));
                 self.s.theme = i;
                 self.change()?
             }
@@ -4738,29 +4963,6 @@ impl App {
                     }
                 }
             }
-            Act::Retention => {
-                let choice = popup(
-                    self.h,
-                    &[
-                        (1, "关闭自动清理", self.s.retention_days == 0),
-                        (2, "保留 7 天", false),
-                        (3, "保留 30 天", false),
-                        (4, "保留 90 天", false),
-                        (5, "保留 180 天", false),
-                    ],
-                );
-                if choice > 0 {
-                    let days = [0, 7, 30, 90, 180][choice as usize - 1];
-                    if days == 0
-                        || confirm(&format!("自动移除超过 {days} 天的未挂载文字和本机截图记录？收藏与图片文件保留。"))
-                    {
-                        self.s.retention_days = days;
-                        self.invalidate_undo();
-                        self.change()?;
-                        self.timer(CLEAN, 60000)
-                    }
-                }
-            }
             Act::Speed => self.choose_speed()?,
             Act::Customize => self.customize_tools()?,
             Act::ShotTime | Act::HoverTime | Act::HideTime => {
@@ -4848,9 +5050,11 @@ impl App {
                     self.ui.row = r;
                     self.ui.target = r;
                     let w = (self.area.w as f32 / self.dpi) as i32;
-                    let room = w - if w >= 760 { 294 } else { 216 };
-                    let width =
-                        (room / self.s.rack().rods[r].items.len().max(1) as i32 - 18).clamp(self.s.min, self.s.max);
+                    let (left, right) = desk::rack_margins(&self.s, w);
+                    let room = (w - left - right).max(70);
+                    let width = (room / self.s.rack().rods[r].items.len().max(1) as i32 - 18)
+                        .clamp(self.s.min, self.s.max)
+                        .min(room - 18);
                     self.ui.offset = ((i as i32) * (width + 18) - room / 2 + width / 2).max(0);
                     self.paint()?;
                 } else {
@@ -5119,7 +5323,7 @@ impl App {
                         (27., 22., 450.)
                     } else {
                         match p {
-                            Page::Settings => (365., 35., 229.),
+                            Page::Settings => (386., 35., 204.),
                             Page::Images => (238., 105., 155.),
                             Page::Texts => (238., 105., 130.),
                             _ => (238., 105., 395.),
@@ -5902,25 +6106,55 @@ impl App {
         }
         Ok(())
     }
+    /// 贴图可以跨场景隐藏或暂时延迟恢复，这些状态不表示用户已关闭贴图。
+    fn exclude_pins(&self, entries: &mut Vec<Item>) {
+        if entries.is_empty() || self.pins.is_empty() && self.deferred_pins.is_empty() {
+            return;
+        }
+        let pinned: std::collections::HashSet<_> = self
+            .pins
+            .iter()
+            .filter(|p| !p.preview)
+            .filter_map(|p| p.item.as_ref())
+            .chain(self.deferred_pins.iter().filter_map(|p| p.source.as_ref()))
+            .collect();
+        entries.retain(|it| !pinned.contains(it));
+    }
     fn clean_history(&mut self) -> io::Result<()> {
         if self.s.presenting {
             return Ok(());
         }
-        if self.s.retention_days == 0 {
+        if self.s.retention(false).days == 0 && self.s.retention(true).days == 0 {
             self.timer(CLEAN, 0);
             return Ok(());
         }
-        if self.ui.page != Page::Hidden || self.captured || self.recycling.is_some() || self.ocr_task.is_some() {
+        if self.ui.page != Page::Hidden
+            || self.captured
+            || self.recycling.is_some()
+            || self.ocr_task.is_some()
+            || self.file_job.is_some()
+            || self.pin_batch.is_some()
+        {
+            self.timer(CLEAN, 60000);
             return Ok(());
         }
         self.timer(CLEAN, 3600000);
         let mut expired = self.s.expired(now());
-        expired.retain(|it| !self.pins.iter().any(|pin| pin.item.as_ref() == Some(it)));
+        self.exclude_pins(&mut expired);
         if !expired.is_empty() {
+            let images = expired.iter().filter(|it| matches!(it, Item::Image(_))).count();
             self.remember(self.s.clone());
             self.s.forget(&expired);
             self.save()?;
-            records::log(&self.root, &format!("自动清理过期记录 条数={}", expired.len()))
+            for it in &expired {
+                if let Item::Image(path) = it {
+                    self.ui.remove_thumb(path);
+                }
+            }
+            records::log(
+                &self.root,
+                &format!("自动清理过期记录 图片={images} 文字={} 原图保留", expired.len() - images),
+            )
         }
         Ok(())
     }
@@ -6064,6 +6298,11 @@ impl App {
                     self.pending_update = Some((path, release));
                     self.flash("已安排退出时安装，可在检查更新中取消");
                 } else if choice == IDYES {
+                    if self.toolbox.as_ref().is_some_and(|w| w.has_input()) {
+                        self.ui.update_status = "请先保存工具箱中的内容并关闭工具箱，再安装更新".into();
+                        self.paint()?;
+                        return Ok(());
+                    }
                     self.save_pins();
                     if self.pins_dirty {
                         return Ok(());
@@ -7709,6 +7948,9 @@ impl App {
     }
     fn key(&mut self, k: usize) -> io::Result<()> {
         self.cancel_copy();
+        if self.ui.retention_edit.is_some() {
+            return if k == 27 { self.edit_retention(Act::CancelRetention) } else { Ok(()) };
+        }
         if self.ui.file_progress.is_some() {
             if k == 27 {
                 return self.action(Act::CancelFiles);
@@ -8240,6 +8482,29 @@ impl App {
         self.paint()
     }
     fn mouse(&mut self, m: &MSG, x: i32, y: i32) -> io::Result<()> {
+        if self.ui.retention_edit.is_some() {
+            let a = hit(&self.ui.hits, x, y);
+            match m.message {
+                WM_MOUSEMOVE if a != self.ui.hot => {
+                    self.ui.hot = a;
+                    self.paint()?;
+                }
+                WM_LBUTTONDOWN => {
+                    self.down = Some((a, x, y, Instant::now()));
+                    unsafe {
+                        SetCapture(self.h);
+                    }
+                }
+                WM_LBUTTONUP => {
+                    release_mouse();
+                    if self.down.take().is_some_and(|(start, ..)| start == a) {
+                        self.edit_retention(a)?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         if self.ui.page == Page::Pins && m.message == WM_MOUSEWHEEL {
             return self.pin_panel_action(Act::PinOp(if (m.wParam >> 16) as i16 > 0 { 5 } else { 6 }));
         }
@@ -8268,6 +8533,10 @@ impl App {
             }
         }
         let a = hit(&self.ui.hits, x, y);
+        if page == Page::Search && matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_RBUTTONUP) {
+            self.stop_hover();
+            self.ui.hot = Act::None;
+        }
         if page == Page::Rack {
             if m.message == WM_RBUTTONDOWN {
                 self.cancel_right = false
@@ -8440,7 +8709,7 @@ impl App {
                         | Act::HideTime
                         | Act::DragAction(_)
                         | Act::Format
-                        | Act::Retention
+                        | Act::Retention(_)
                         | Act::Speed
                         | Act::Display
                         | Act::Exclude
@@ -8736,6 +9005,9 @@ impl App {
                 }
             }
             WM_MOUSEMOVE => {
+                if page == Page::Search && matches!(self.ui.hot, Act::Entry(_)) {
+                    self.hovered_since = Instant::now();
+                }
                 if let Some((dx, dy)) = self.moving {
                     let (mx, my) = cursor();
                     self.area.x = mx - dx;
@@ -8782,11 +9054,24 @@ impl App {
                     }
                 }
 
-                let row = if page == Page::Rack {
-                    self.ui.row_at(&self.s, x, y, (self.area.w as f32 / self.dpi) as i32)
-                } else {
-                    None
+                // 悬停优先选中看得见的挂件。拖拽时仍由 row_at 按绳线找目标杆，允许穿过前景图投放。
+                let row = match (page, a) {
+                    (Page::Rack, Act::Card(r, _) | Act::Clip(r, _)) => Some(r),
+                    (Page::Rack, _) => self.ui.row_at(&self.s, x, y, (self.area.w as f32 / self.dpi) as i32),
+                    _ => None,
                 };
+                if page == Page::Search && self.ui.hot != a {
+                    if self.pins.iter().any(|p| p.side.is_some())
+                        && self.over_search_preview(
+                            self.area.x + (x as f32 * self.dpi).round() as i32,
+                            self.area.y + (y as f32 * self.dpi).round() as i32,
+                        )
+                        && !matches!(a, Act::Entry(_))
+                    {
+                        return Ok(());
+                    }
+                    self.stop_hover();
+                }
                 if self.ui.hot != a || row.is_some_and(|i| i != self.ui.row) {
                     let keep_rack = self.theme_rack.is_some()
                         && !matches!(self.ui.hot, Act::Theme(_))
@@ -8797,19 +9082,17 @@ impl App {
                         self.preview_wanted = None;
                         self.timer(
                             HOVER,
-                            if self.s.hover && matches!(a, Act::Entry(_)) { self.s.hover_delay.max(1) } else { 0 },
+                            if self.s.hover
+                                && matches!(a, Act::Entry(i) if matches!(self.ui.list.get(i), Some(Item::Image(_))))
+                            {
+                                self.s.hover_delay.max(1)
+                            } else {
+                                0
+                            },
                         );
                     }
                     if (page == Page::Long || page.is_panel()) && a != Act::None {
-                        let mut track = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: self.h,
-                            dwHoverTime: 0,
-                        };
-                        unsafe {
-                            TrackMouseEvent(&mut track);
-                        }
+                        track_leave(self.h);
                     }
                     if page == Page::Rack {
                         if let Some(i) = row {
@@ -9038,13 +9321,7 @@ impl App {
         if let Some((h, path, hits)) = self.shot.as_ref().filter(|(h, _, _)| *h == m.hwnd) {
             // 悬停期间没有截止时间。定时器消息可能已经入队，仍要核对当前期限。
             if msg == WM_MOUSEMOVE && self.shot_until.is_some() {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: *h,
-                    dwHoverTime: 0,
-                };
-                if unsafe { TrackMouseEvent(&mut track) } != 0 {
+                if track_leave(*h) {
                     self.shot_until = None;
                     self.timer(SHOT, 0);
                 }
@@ -9079,6 +9356,9 @@ impl App {
                 }
             }
             return Ok(true);
+        }
+        if self.toolbox.as_ref().is_some_and(|win| win.owns(m.hwnd)) {
+            return self.tool_event(m);
         }
         if self.search_field.is_some_and(|(h, _)| h == m.hwnd) {
             if self.ui.editing_number.is_some() {
@@ -9125,6 +9405,20 @@ impl App {
             if let Some(i) = self.pins.iter().position(|p| p.hwnd == m.hwnd) {
                 if self.s.presenting {
                     return Ok(true);
+                }
+                if self.pins[i].side.is_some() {
+                    if msg == WM_MOUSEMOVE {
+                        self.hovered_since = Instant::now();
+                        track_leave(m.hwnd);
+                    } else if msg == windows_sys::Win32::UI::Controls::WM_MOUSELEAVE {
+                        let (x, y) = cursor();
+                        if !self.over_search_preview(x, y) {
+                            self.stop_hover();
+                            self.ui.hot = Act::None;
+                            self.paint()?;
+                        }
+                        return Ok(true);
+                    }
                 }
                 if self.captured
                     && matches!(
@@ -9372,18 +9666,9 @@ impl App {
                 }
                 HOVER => {
                     self.timer(HOVER, 0);
-                    if matches!(self.ui.page, Page::Images | Page::Search | Page::Home)
-                        && self.down.is_none()
-                        && self.s.hover
-                    {
-                        if let Act::Entry(i) = self.ui.hot {
-                            if let Some(it @ Item::Image(_)) = self.ui.list.get(i).cloned() {
-                                let (px, py) = cursor();
-                                if self.area.hit(px, py) {
-                                    self.preview_image(it)?
-                                }
-                            }
-                        }
+                    if matches!(self.ui.page, Page::Images | Page::Search | Page::Home) {
+                        let (x, y) = cursor();
+                        self.list_hover(x, y)?;
                     }
                     if self.ui.page == Page::Rack && self.down.is_none() && self.s.hover {
                         if let Act::Card(r, i) | Act::Clip(r, i) = self.ui.hot {
@@ -9453,6 +9738,13 @@ impl App {
             windows_sys::Win32::UI::Controls::WM_MOUSELEAVE
                 if (self.ui.page == Page::Long || self.ui.page.is_panel()) && self.ui.hot != Act::None =>
             {
+                if self.ui.page == Page::Search {
+                    let (x, y) = cursor();
+                    if self.pins.iter().any(|p| p.side.is_some()) && self.over_search_preview(x, y) {
+                        return Ok(true);
+                    }
+                    self.stop_hover();
+                }
                 self.ui.hot = Act::None;
                 self.paint()?
             }
@@ -9536,11 +9828,35 @@ impl App {
                     self.timer(DEFER, 120)
                 }
             }
+            PANEL_DEACTIVATED if self.ui.page == Page::Search => {
+                if self.search_field.is_none_or(|(h, _)| h as isize != m.lParam) {
+                    self.ui.hot = Act::None;
+                    self.stop_hover();
+                    self.paint()?;
+                }
+            }
+            PANEL_SIZE if self.ui.page.is_panel() && !self.ui.quick_find => {
+                if m.wParam == SIZE_MINIMIZED as usize {
+                    self.panel_minimized = true;
+                    self.stop_hover();
+                    self.ui.hot = Act::None;
+                    if let Some(h) = self.theme_rack {
+                        hide(h);
+                    }
+                } else if self.panel_minimized && unsafe { IsIconic(self.h) == 0 } {
+                    self.panel_minimized = false;
+                    self.paint()?;
+                }
+            }
             NEWTRAY => {
                 tray(self.h, self.ico, true);
             }
             CHANGE => {
                 self.last_outside = None;
+                if self.ui.page == Page::Search {
+                    self.ui.hot = Act::None;
+                    self.stop_hover();
+                }
                 if matches!(m.wParam as u32, WM_THEMECHANGED | WM_SETTINGCHANGE) {
                     if self.ui.page == Page::Settings {
                         self.ui.startup = startup(None)?;
@@ -9604,7 +9920,12 @@ impl App {
             SHUT => self.close(),
             id if id == WM_APP + 13 => {
                 // 安装器只可请求正常退出。编辑、回收或贴图保存失败时保留当前进程。
-                if !self.captured && self.ed.is_none() && self.recycling.is_none() && self.file_job.is_none() {
+                if !self.captured
+                    && self.ed.is_none()
+                    && self.recycling.is_none()
+                    && self.file_job.is_none()
+                    && !self.toolbox.as_ref().is_some_and(|w| w.has_input())
+                {
                     if self.pins_dirty {
                         self.save_pins();
                     }

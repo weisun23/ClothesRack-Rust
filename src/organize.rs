@@ -304,6 +304,9 @@ impl App {
             self.ocr_reader = None;
             hide(self.tip);
             self.timer(LATER, 0);
+            if let Some(win) = &self.toolbox {
+                win.hide_for_presentation()
+            }
             self.s.presenting = true;
             self.presentation_pins =
                 self.pins.iter().filter(|p| unsafe { IsWindowVisible(p.hwnd) != 0 }).map(|p| p.hwnd).collect();

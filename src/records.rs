@@ -70,6 +70,9 @@ pub fn copy_legacy_images(source: &Path, archive: &Path, state: &mut State) -> i
         }
     }
     for (old, new) in &mapped {
+        if let Some(stamp) = state.image_added.remove(old) {
+            state.image_added.insert(new.clone(), stamp);
+        }
         if state.screenshots.remove(old) {
             state.screenshots.insert(new.clone());
         }
@@ -502,6 +505,8 @@ pub fn restore_records(current: &mut State, old: State) -> (usize, usize, usize)
         if let Some(tag) = old.tags.get(&path) {
             current.tags.insert(path.clone(), tag.clone());
         }
+        // 从备份主动找回视作重新加入，避免过期策略在下一轮立即清掉恢复项。
+        current.image_added.insert(path.clone(), now());
         current.images.push(path);
         pics += 1;
     }

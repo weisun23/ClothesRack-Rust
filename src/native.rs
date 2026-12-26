@@ -32,6 +32,8 @@ pub const DROP: u32 = WM_APP + 7;
 pub const CANCEL_DRAG: u32 = WM_APP + 8;
 pub const PANEL_CLASS: *const u16 = w!("ClothesRack.Rust.2");
 pub const OUTSIDE_SHOT: u32 = WM_APP + 35;
+pub const PANEL_DEACTIVATED: u32 = WM_APP + 36;
+pub const PANEL_SIZE: u32 = WM_APP + 37;
 
 /// 卡片存活期间只接收鼠标按下事件，既不拦截输入也不记录按键和轨迹。
 pub fn shot_input(hwnd: HWND, on: bool) -> io::Result<()> {
@@ -368,6 +370,14 @@ pub fn icon() -> HICON {
     }
 }
 unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    // 分层主窗与挂架复用 HWND，任务栏切换和失焦消息由主循环处理，保留系统的焦点及最小化行为。
+    if matches!(m, WM_ACTIVATE | WM_SIZE) && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW != 0 {
+        if m == WM_SIZE {
+            PostMessageW(h, PANEL_SIZE, a, 0);
+        } else if a as u16 == WA_INACTIVE as u16 {
+            PostMessageW(h, PANEL_DEACTIVATED, 0, b);
+        }
+    }
     let event = match m {
         WM_INPUT => {
             use windows_sys::Win32::UI::Input::*;
@@ -462,6 +472,35 @@ pub fn window(title: &str, extra: u32) -> io::Result<HWND> {
         Ok(h)
     }
 }
+/// 只在主窗隐藏时切换任务栏归属，避免侧栏切页时注销并重建按钮。挂架和截图继续使用工具窗。
+pub fn panel_taskbar(h: HWND, panel: bool) -> io::Result<()> {
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let target =
+            if panel { (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW } else { (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW };
+        let system = WS_SYSMENU | WS_MINIMIZEBOX;
+        let next = if panel { style | system } else { style & !(system | WS_MINIMIZE) };
+        if ex == target && style == next {
+            return Ok(());
+        }
+        if ex != target && SetWindowLongPtrW(h, GWL_EXSTYLE, target as isize) == 0
+            || style != next && SetWindowLongPtrW(h, GWL_STYLE, next as isize) == 0
+            || SetWindowPos(
+                h,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 /// 主窗口复用于挂架、截图和普通面板。切换页面前同步 Z 序，避免设置压住别的应用。
 pub fn topmost(h: HWND, on: bool) -> io::Result<()> {
     unsafe {
@@ -485,7 +524,16 @@ pub fn topmost(h: HWND, on: bool) -> io::Result<()> {
 }
 pub fn show(h: HWND, active: bool) {
     unsafe {
-        ShowWindow(h, if active { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        ShowWindow(
+            h,
+            if active && IsIconic(h) != 0 {
+                SW_RESTORE
+            } else if active {
+                SW_SHOW
+            } else {
+                SW_SHOWNOACTIVATE
+            },
+        );
         if active {
             SetForegroundWindow(h);
             SetFocus(h);
@@ -697,6 +745,13 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
         let filter = wide(match ext {
             "json" => "配置文件\0*.json\0",
             "txt" => "文本文件\0*.txt\0",
+            "csv" => "CSV 表格\0*.csv\0",
+            "tsv" => "制表符分隔\0*.tsv\0",
+            "md" => "Markdown 文档\0*.md\0",
+            "xml" => "XML 文件\0*.xml\0",
+            "sql" => "SQL 文件\0*.sql\0",
+            "ts" => "TypeScript 文件\0*.ts\0",
+            "java" => "Java 源文件\0*.java\0",
             "pdf"=>"PDF 文档\0*.pdf\0",
             "png" => "PNG 图片（保留透明）\0*.png\0JPEG 图片（白底）\0*.jpg;*.jpeg\0BMP 图片（白底）\0*.bmp\0无损 WebP\0*.webp\0",
             _ => "所有文件\0*.*\0",
