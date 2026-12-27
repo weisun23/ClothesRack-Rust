@@ -376,6 +376,24 @@ impl Canvas {
     }
     fn ui_color(&self, col: u32) -> u32 {
         if self.accent != 0 {
+            // 联动色来自完整的挂架色板，手选强调色仍保留原来的中性背景。
+            if self.accent >> 24 == 255 {
+                match col {
+                    // 深色主题在深底上提亮背景，白字仍需保留清晰对比。
+                    BLUE | 0xff2165db if self.dark => return self.tint_accent(0xffadbbcc, 86),
+                    0xfff2f6fb => {
+                        return if self.dark { self.tint_accent(0xff101925, 21) } else { self.tint_accent(WHITE, 6) }
+                    }
+                    0xffe2eaf2 | HAIR => {
+                        return if self.dark { self.tint_accent(0xff3b475b, 29) } else { self.tint_accent(WHITE, 16) }
+                    }
+                    0xfff0f4f8 | 0xfff3f7fb | 0xfff6f9fc | 0xfff7f9fc | 0xfff6f8fb | 0xfff4f7fb | 0xfff5f8fc
+                    | 0xfff0f5fa => {
+                        return if self.dark { self.tint_accent(0xff202c3b, 16) } else { self.tint_accent(WHITE, 5) }
+                    }
+                    _ => (),
+                }
+            }
             match col {
                 BLUE | 0xff2165db => return 0xff000000 | self.accent,
                 0xff1356c1 | 0xff1459ab => return self.tint_accent(0xff101828, 80),
@@ -950,6 +968,27 @@ impl Canvas {
             GdipSetClipRectI(self.g, view.x, view.y, view.w, view.h, CombineModeReplace);
             GdipDrawImageRectI(self.g, img.image.cast(), dst.x, dst.y, dst.w, dst.h);
             GdipResetClip(self.g);
+        }
+    }
+    /// 从预乘透明图集中直接绘制指定像素矩形，保留窗口的当前缩放。
+    pub fn blit_part(&mut self, img: &Self, src: Area, dst: Area) {
+        unsafe {
+            GdipDrawImageRectRectI(
+                self.g,
+                img.image.cast(),
+                dst.x,
+                dst.y,
+                dst.w,
+                dst.h,
+                src.x,
+                src.y,
+                src.w,
+                src.h,
+                UnitPixel,
+                null(),
+                0,
+                null_mut(),
+            );
         }
     }
     pub fn blit(&mut self, img: &Self, r: Area) {

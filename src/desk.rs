@@ -129,6 +129,9 @@ pub enum Act {
     Clip(usize, usize),
     Remove(usize, usize),
     Theme(usize),
+    Series(usize, usize),
+    CurrentTheme,
+    ThemeLink,
     LineStyle,
     LineChoice(usize),
     Animation,
@@ -417,7 +420,7 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
         Act::DragAction(i) => DRAG_ACTIONS[s.drag_actions[i]].to_owned(),
         Act::HoverTime => format!("{} ms", s.hover_delay),
         Act::HideTime => format!("{} ms", s.hide_delay),
-        Act::Go(Page::Themes) => MATERIALS[s.theme].1.into(),
+        Act::Go(Page::Themes) => MATERIALS[s.theme].name.into(),
         Act::Format => ["HEX", "RGB", "HSL", "HSV"][s.pick_format].into(),
         Act::Appearance => ["浅色", "深色", "跟随系统"][s.appearance].into(),
         Act::Language => ["简体中文", "English"][s.language].into(),
@@ -432,7 +435,7 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
             }
         }
         Act::Visual => {
-            if s.accent == 0 && s.font_scale == 100 && !s.compact_panel {
+            if s.accent == 0 && s.linked() && s.font_scale == 100 && !s.compact_panel {
                 "默认".into()
             } else {
                 "自定义".into()
@@ -547,7 +550,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::DragAction(_) => "左键 右键 拖拽 拖动 拖出 贴图 复制 取消",
             Act::Autostart => "自启 登录启动 开机自启 开机自动启动",
             Act::Appearance => "暗色 夜间模式 深色主题 日间 亮色",
-            Act::Visual => "强调色 字体 大小 缩放 主题色 界面 紧凑 密度",
+            Act::Visual => "强调色 字体 大小 缩放 主题色 界面 紧凑 密度 跟随挂架",
             Act::Customize => "自定义图标 排序 截图按钮 扫码 二维码 识别 序号",
             Act::Format => "颜色 rgb hsl hsv hex 拾色 吸色",
             Act::Switch(31) => "tools toolbox 右侧 常驻 挂架 工具",
@@ -557,7 +560,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::Number(5) => "多杆行距 绳子间隔 紧凑",
             Act::Number(6) => "透明度",
             Act::Go(Page::Themes) => {
-                "绳子 晾衣杆 主题 颜色 粗细 弧度 星星 夹子 纹理 编织 光面 春节 过年 红绳 灯笼 福字 新年 lantern"
+                "绳子 晾衣杆 主题 颜色 粗细 弧度 星星 夹子 纹理 编织 光面 春节 过年 红绳 灯笼 福字 新年 lantern 生肖 节气 十二属相 设置联动 面板配色 follow theme"
             }
             Act::Switch(25) | Act::RecoverDraft => "崩溃 恢复截图 草稿 隐私",
             Act::Switch(26 | 27) => "隐藏 快捷操作 隐私 首页预览",
@@ -585,9 +588,11 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
         .replace("剪切板", "剪贴板");
         // 按样卡上的完整名称查找，避免“暖光灯串”等词被拆开后搜不到。
         if act == Act::Go(Page::Themes) && !q.is_empty() {
-            for (_, name) in MATERIALS {
+            for name in MATERIALS.iter().map(|m| m.name).chain(SERIES.iter().map(|v| v.0)) {
                 phrase.push(' ');
                 phrase.push_str(name);
+                phrase.push(' ');
+                phrase.push_str(&name.replace('·', ""));
                 phrase.push(' ');
                 phrase.push_str(&crate::lang::en(name).to_ascii_lowercase());
             }
@@ -677,8 +682,10 @@ pub struct Ui {
     pub editing_number: Option<usize>,
     /// 当前规则只在点保存时生效。最后一项为按当前设置预计移除的记录数。
     pub retention_edit: Option<(bool, Retention, usize)>,
-    pub visual_edit: Option<(u32, i32, bool)>,
+    pub visual_edit: Option<(u32, i32, bool, bool)>,
     pub line_edit: Option<LineEdit>,
+    /// 浏览位置仅在本次打开时有效，切换系列不写偏好。
+    pub series: usize,
     pub category: String,
     pub quick_find: bool,
     pub launcher: Option<crate::launcher::Launcher>,
@@ -731,6 +738,7 @@ pub struct Ui {
     pub cache: HashMap<String, Canvas>,
     pub thumbs: usize,
     logo: Option<Canvas>,
+    charms: Option<Canvas>,
     pub requests: Vec<(String, bool)>,
     pub visible_images: HashSet<String>,
     pub unreadable: HashSet<String>,
@@ -758,11 +766,61 @@ pub struct Ui {
     pub frame_times: std::collections::VecDeque<u32>,
     pub scale: f32,
 }
-/// 每套样式的深色用于杆名与计数，浅色只作为细节强调，浅色桌面也保留文字对比度。
-const ACCENT: [u32; MATERIALS.len()] = [
-    0xff385577, 0xff855229, 0xff785847, 0xff656097, 0xff324050, 0xff7a462c, 0xff3e5f78, 0xff6553a1, 0xff316484,
-    0xff206d6a, 0xff5c3829, 0xff32596d, 0xff895021, 0xff944361, 0xff126071, 0xff4f4387, 0xffb51d2d,
+/// 编号只决定升级兼容性，列表与翻页按这里的顺序展示。
+pub const SERIES: &[(&str, &[usize])] = &[
+    ("基础材质", &[12, 13, 14, 15, 1, 2, 3, 7, 5, 10, 6, 4, 8, 9, 0, 11]),
+    ("新春特辑", &[16, 17, 18, 19]),
+    ("十二生肖", &[20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]),
+    ("二十四节气", &[32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55]),
+    ("节日庆典", &[56, 57, 58, 59]),
+    ("国漫经典", &[60, 61, 62, 63]),
+    ("日漫物语", &[64, 65, 66, 67]),
+    ("环球动画", &[68, 69, 70, 71]),
+    ("经典游戏", &[72, 73, 74, 75]),
+    ("电影光影", &[76, 77, 78, 79]),
+    ("绘画风格", &[80, 81, 82, 83]),
+    ("材质质感", &[84, 85, 86, 87]),
+    ("经典配色", &[88, 89, 90, 91]),
 ];
+pub const ALL_SERIES: usize = SERIES.len();
+/// 二十四节气分春夏、秋冬两页，其余系列整页显示。
+pub const SOLAR_TERMS: usize = 3;
+const PAGE_SIZE: usize = 12;
+
+/// 从当前主题返回对应系列和页码，原版十六个材质保持单页。
+pub fn theme_location(id: usize) -> (usize, usize) {
+    for (group, (_, ids)) in SERIES.iter().enumerate() {
+        if let Some(index) = ids.iter().position(|&i| i == id) {
+            return (group, if group == SOLAR_TERMS { index / PAGE_SIZE } else { 0 });
+        }
+    }
+    (ALL_SERIES, 0)
+}
+
+/// 从偏好搜索直达命中的主题页，通用词只打开总览。
+pub fn find_series(query: &str) -> (usize, usize) {
+    let q = query.trim().to_lowercase().replace('·', "");
+    if q.is_empty() || q.chars().count() < 2 && q.is_ascii() {
+        return (ALL_SERIES, 0);
+    }
+    if matches!(q.as_str(), "春节" | "新年" | "灯笼" | "过年" | "红绳" | "福字") {
+        return theme_location(SPRING);
+    }
+    let matches = |name: &str| name.replace('·', "").contains(&q) || crate::lang::en(name).to_lowercase().contains(&q);
+    // 优先完全相同的样卡名，避免短英文名被更早的系列或长名称截走。
+    if let Some(i) =
+        MATERIALS.iter().position(|m| m.name.replace('·', "") == q || crate::lang::en(m.name).eq_ignore_ascii_case(&q))
+    {
+        return theme_location(i);
+    }
+    if let Some(i) = SERIES.iter().position(|(name, _)| matches(name)) {
+        return (i, 0);
+    }
+    if let Some(i) = MATERIALS.iter().position(|m| matches(m.name)) {
+        return theme_location(i);
+    }
+    (ALL_SERIES, 0)
+}
 const CLIPS: [u32; 6] = [0xffd9938f, 0xffedc76f, 0xff9ab997, 0xff8aaaca, 0xffc0a4ce, 0xffdea677];
 const RAIN: [u32; 7] = [0xfffc637a, 0xffff965a, 0xffffd458, 0xff65cf9b, 0xff4bbdee, 0xff687aec, 0xffb38aee];
 /// 首页、快捷键设置使用同一套按键名称。
@@ -813,8 +871,9 @@ fn search_box(c: &mut Canvas, hits: &mut Hits, r: Area, editing: bool, value: &s
     hits.push((r, Act::Query))
 }
 /// 常规设置用线条和色块标示用途，与左侧导航共享色板。
-fn setting_icon(c: &mut Canvas, a: Act, x: i32, y: i32) {
+fn setting_icon(c: &mut Canvas, a: Act, x: i32, y: i32, linked: bool) {
     let (ink, bg) = match a {
+        _ if linked && a != Act::ResetAll => (if c.dark { 0xff92ceff } else { BLUE }, PALE),
         Act::Language | Act::Display => (if c.dark { 0xff9cccff } else { BLUE }, PALE),
         Act::Changes | Act::HomeSetup => (if c.dark { 0xff79decd } else { 0xff107664 }, 0xffd1f0ea),
         Act::ResetAll => (if c.dark { 0xffff938a } else { RED }, 0xffffefec),
@@ -1081,14 +1140,92 @@ fn spring_knot(c: &mut Canvas, x: i32, hook: i32, size: i32) {
     c.rounded(rect(x - 1, y + size + 8, 3, 6), 1, 0xffce1429);
 }
 
+/// 按需解码一次内置矢量图，关闭后随缩略图回收。禁止为图集读取本机字体和外部图片。
+fn charm_sheet() -> io::Result<Canvas> {
+    use resvg::{tiny_skia, usvg};
+    let svg = include_str!("../assets/charms.svg");
+    let resources = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _, _| None),
+            resolve_data: Box::new(|_, _, _, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resources)
+        .map_err(|e| io::Error::other(format!("挂饰图集解析失败 {e}")))?;
+    let mut map = tiny_skia::Pixmap::new(960, 768).ok_or_else(|| io::Error::other("挂饰图集内存不足"))?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(1.5, 1.5), &mut map.as_mut());
+    let mut sheet = Canvas::new(960, 768)?;
+    for (px, rgba) in sheet.data().iter_mut().zip(map.data().as_chunks::<4>().0) {
+        *px = u32::from_le_bytes([rgba[2], rgba[1], rgba[0], rgba[3]]);
+    }
+    Ok(sheet)
+}
+
+/// 新款按编号在图集中每行排十个。绘制时只取当前格，拖动不裁剪或复制整张图。
+fn charm(c: &mut Canvas, sheet: Option<&Canvas>, id: usize, dst: Area) {
+    // 缩到二十像素以下时细节难以辨认，改用同系列的铃铛、嫩叶、像素星、胶片或玉坠。
+    let cell = if dst.w < 20 {
+        let bead = match id {
+            17..=31 | 56..=59 => 0,
+            32..=55 => 1,
+            68..=75 => 2,
+            76..=79 => 3,
+            _ => 4,
+        };
+        MATERIALS.len() - SPRING - 1 + bead
+    } else {
+        id - SPRING - 1
+    } as i32;
+    if let Some(img) = sheet {
+        c.blit_part(img, rect(cell % 10 * 96, cell / 10 * 96, 96, 96), dst);
+    }
+}
+
+fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    let channel =
+        |shift: u32| ((((a >> shift) & 255) * (100 - percent) + ((b >> shift) & 255) * percent) / 100) << shift;
+    0xff000000 | channel(16) | channel(8) | channel(0)
+}
+
+/// 主坠和配珠在同一个挂点上摆动，窄缝只用小结。图片与命中框不跟着装饰位移。
+fn pendant(c: &mut Canvas, sheet: Option<&Canvas>, id: usize, x: i32, y: i32, size: i32, sway: i32) {
+    let m = MATERIALS[id];
+    let cx = x + sway;
+    let offset = if size == 19 { 10 } else { (size / 5).max(6) };
+    let thickness = if size >= 40 { 2.2 } else { 1.4 };
+    let y0 = y + offset;
+    c.stroke(&[(x, y), (cx, y0 + size / 3)], thickness + 1.1, tint(m.ink, 225));
+    c.stroke(&[(x, y), (cx, y0 + size / 3)], thickness, m.trim);
+    let k = if size >= 38 { 4 } else { 3 };
+    c.rounded(rect(x - k, y - k, k * 2, k * 2 + 2), k, m.ink);
+    c.rounded(rect(x - k + 1, y - k + 1, k * 2 - 2, k * 2), k - 1, m.trim);
+    c.fill(rect(x - 1, y - k + 2, 1, k), 0xbaffffff);
+    if size <= 10 {
+        let d = size / 2;
+        c.rounded(rect(cx - d, y0 + 4, d * 2, d * 2), d, m.ink);
+        c.rounded(rect(cx - d + 1, y0 + 5, d * 2 - 2, d * 2 - 2), d - 1, m.trim);
+        c.rounded(rect(cx - 1, y0 + 5, 2, 2), 1, WHITE);
+        return;
+    }
+    if size > 34 {
+        let jewel = rect(cx - 4, y0 - 2, 8, 8);
+        c.rounded(jewel, 4, m.ink);
+        c.rounded(jewel.inset(1), 3, m.cord);
+        c.rounded(rect(cx - 2, y0, 3, 2), 1, 0xceffffff);
+    }
+    charm(c, sheet, id, rect(cx - size / 2, y0, size, size));
+}
+
 /// 先缩小到各排挂件共同空出的两端，中间的小挂饰再逐个避开后排露出的卡片。
-fn spring_ornaments(
+fn hanging_charms(
     c: &mut Canvas,
     w: i32,
     slots: (i32, i32, i32, i32),
     rear: &Hits,
     y: impl Fn(f32) -> i32,
     pull: f32,
+    (id, sheet): (usize, Option<&Canvas>),
 ) {
     let (start, pitch, n, right) = slots;
     let hang = |x: i32| y(x as f32 / w as f32);
@@ -1108,7 +1245,11 @@ fn spring_ornaments(
         }
         if room < 70 {
             let x = edge + dir * room / 2;
-            spring_knot(c, x, hang(x), 8);
+            if id == SPRING {
+                spring_knot(c, x, hang(x), 8);
+            } else {
+                pendant(c, sheet, id, x, hang(x), (room - 8).min(42), 0);
+            }
             continue;
         }
         // 两侧都能容纳灯笼时保持成对。窄屏若只空出一侧，则可独立挂一盏。
@@ -1122,7 +1263,16 @@ fn spring_ornaments(
         };
         for j in 0..count {
             let x = edge + dir * (2 * j + 1) * room / (2 * count);
-            if j % 2 == 1 {
+            if id > SPRING {
+                let sway = -(dir as f32) * (pull * 0.062).clamp(-6., 6.);
+                // 配珠和主坠交错。两侧最多各三枚大图，避免多杆时形成第二排挂件。
+                let size = match j % 4 {
+                    0 => 55,
+                    2 => 44,
+                    _ => 19,
+                };
+                pendant(c, sheet, id, x, hang(x), size, sway.round() as i32);
+            } else if j % 2 == 1 {
                 spring_knot(c, x, hang(x), 13);
             } else {
                 let big = j % 4 == 0;
@@ -1142,7 +1292,11 @@ fn spring_ornaments(
         {
             continue;
         }
-        if i % 2 == 0 {
+        if id > SPRING {
+            if i % 2 == 0 {
+                pendant(c, sheet, id, x, hang(x), 10, 0);
+            }
+        } else if i % 2 == 0 {
             spring_lantern(c, x, hang(x), 0.27, false, 0.);
         } else {
             spring_knot(c, x, hang(x), 5);
@@ -1393,7 +1547,7 @@ fn material(
         c.strand(&band, (thickness * k).max(0.75), color)
     };
     if !miniature && s.minimal_rack && trial.is_none() {
-        let ink = s.rack().rods[row].marker.unwrap_or(ACCENT[id]);
+        let ink = s.rack().rods[row].marker.unwrap_or(MATERIALS[id].ink);
         layer(c, 1., if active { 3.2 } else { 2. }, 0x47ffffff);
         layer(c, 0., if active { 2.2 } else { 1.4 }, tint(ink, if active { 230 } else { 124 }));
         return;
@@ -1405,7 +1559,7 @@ fn material(
             13 => 0xff527757,
             14 => 0xff107b90,
             15 => 0xff7761af,
-            _ => ACCENT[id],
+            _ => MATERIALS[id].ink,
         };
         if id == 7 {
             for (i, shade) in RAIN.iter().enumerate() {
@@ -1443,7 +1597,7 @@ fn material(
         layer(c, 1.8, size + 4., 0x16102338);
         layer(c, 1.1, size + 1.7, 0x21112738);
         if s.rack().rods.len() > 1 {
-            layer(c, 0., size + 6., tint(ACCENT[id], 24));
+            layer(c, 0., size + 6., tint(MATERIALS[id].ink, 24));
             layer(c, 0., size + 2.2, 0x6bfaffff)
         }
     }
@@ -1573,6 +1727,15 @@ fn material(
             14 => (0xff163e57, 0xff107b90, 0xff74d6da, 8.),
             15 => (0xff2b295a, 0xff7265b5, 0xffcbbcff, 5.),
             SPRING => (0xff790d21, 0xffd7212f, 0xffff8650, 7.4),
+            17.. => {
+                let m = MATERIALS[id];
+                let size = match id {
+                    32..=55 | 64..=67 => 4.8,
+                    72..=79 | 84..=87 => 8.,
+                    _ => 6.4,
+                };
+                (mix(m.ink, 0xff101522, 24), m.cord, mix(m.cord, WHITE, 53), size)
+            }
             11 => (
                 0xff000000 | ((line.color & 0x00fefefe) >> 1),
                 line.color,
@@ -1590,15 +1753,71 @@ fn material(
         layer(c, -size * 0.18, size * 0.54, tint(light, 138));
         layer(c, -size * 0.29, (size * 0.15).clamp(0.65, 1.4), tint(light, 246));
         layer(c, size * 0.29, (size * 0.18).max(0.7), tint(edge, 135));
-        if matches!(id, 1 | 2 | 14 | SPRING) || id == 11 && line.braid {
+        if id > SPRING {
+            let m = MATERIALS[id];
+            let step = if miniature { 13 } else { 32 };
+            for (i, x) in (4..r.w).step_by(step).enumerate() {
+                let u = r.x + x;
+                let v = y(x as f32 / r.w as f32);
+                let half = (size * k * 0.46).round() as i32;
+                match id {
+                    17..=31 | 56..=63 => {
+                        let gold = if i % 3 == 1 { m.trim } else { tint(m.ink, 149) };
+                        c.stroke(&[(u - half, v - half), (u + half, v + half)], if miniature { 0.9 } else { 2. }, gold);
+                        if !miniature && i % 3 == 1 {
+                            c.stroke(&[(u - half + 4, v - half), (u + half + 4, v + half)], 1.15, m.trim);
+                        }
+                    }
+                    32..=55 | 64..=71 => {
+                        let r = if miniature {
+                            1
+                        } else if i % 3 == 0 {
+                            3
+                        } else {
+                            2
+                        };
+                        c.rounded(rect(u - r, v - r, 2 * r, 2 * r), r, m.trim);
+                        if !miniature {
+                            c.rounded(rect(u - 1, v - 2, 2, 2), 1, 0xc6ffffff);
+                        }
+                    }
+                    72..=79 => {
+                        let r = if miniature { 1 } else { 2 };
+                        for dx in [0, 3 * r] {
+                            c.fill(rect(u + dx, v - r, r * 2, r * 2), m.trim);
+                        }
+                    }
+                    80..=87 => {
+                        let n = if miniature { 2 } else { 6 };
+                        c.stroke(&[(u - n, v - half), (u, v + half), (u + n, v - half)], 1.4, tint(m.trim, 212));
+                    }
+                    _ => {
+                        let end = (x + step as i32 / 2).min(r.w);
+                        c.stroke(&[(u, v), (r.x + end, y(end as f32 / r.w as f32))], (size * k * 0.69).max(1.), m.trim);
+                    }
+                }
+            }
+        } else if matches!(id, 1 | 2 | 14 | SPRING) || id == 11 && line.braid {
             braid(c, &path, id, size * k, miniature);
             if miniature && id == SPRING {
+                let large = r.h > 90;
                 for (i, dx) in [0.13, 0.32, 0.5, 0.68, 0.87].into_iter().enumerate() {
                     let x = r.x + (r.w as f32 * dx) as i32;
                     if i % 2 == 0 {
-                        spring_lantern(c, x, y(dx), if i == 2 { 0.47 } else { 0.58 }, false, 0.);
+                        let scale = if large {
+                            if i == 2 {
+                                1.12
+                            } else {
+                                0.87
+                            }
+                        } else if i == 2 {
+                            0.47
+                        } else {
+                            0.58
+                        };
+                        spring_lantern(c, x, y(dx), scale, large, 0.);
                     } else {
-                        spring_knot(c, x, y(dx), 7);
+                        spring_knot(c, x, y(dx), if large { 13 } else { 7 });
                     }
                 }
             }
@@ -1631,6 +1850,10 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
         14 => (0xff164861, 0xff207d89, 0xff9ee9df),
         15 => (0xff433375, 0xff7862b0, 0xffdfd5ff),
         SPRING => (0xff870e1e, 0xffdb2731, 0xffffbc73),
+        17.. => {
+            let m = MATERIALS[id];
+            (m.ink, if index % 3 == 1 { mix(m.cord, m.trim, 62) } else { m.cord }, mix(m.trim, WHITE, 52))
+        }
         _ => (0xff485d70, 0xffa7bdce, 0xfff8fcff),
     };
     let (w, h) = if small {
@@ -1667,6 +1890,13 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
         c.rounded(rect(x - 3, mid - 3, 6, 6), 3, 0xffffdb73);
         c.fill(rect(x - 1, mid - 1, 2, 2), 0xffb12022);
         c.rounded(rect(r.x + 2, top + h - 5, w - 4, 2), 1, 0xffffd479);
+        return;
+    }
+    if id > SPRING {
+        c.rounded(rect(x - 3, mid - 3, 7, 7), 3, edge);
+        c.rounded(rect(x - 2, mid - 2, 5, 5), 2, MATERIALS[id].trim);
+        c.fill(rect(x - 1, mid - 2, 2, 1), 0xebffffff);
+        c.rounded(rect(r.x + 2, top + h - 5, w - 4, 2), 1, MATERIALS[id].trim);
         return;
     }
     c.rounded(rect(r.x + 3, r.y + h - 4, w - 6, 2), 1, tint(edge, 135));
@@ -1986,6 +2216,7 @@ impl Ui {
     }
     pub fn clear_thumbs(&mut self) {
         self.cache.clear();
+        self.charms = None;
         self.thumbs = 0;
         self.reset_sprites();
     }
@@ -2182,19 +2413,27 @@ impl Ui {
             self.hits.push((b, a));
         }
     }
-    pub fn rack(&mut self, c: &mut Canvas, s: &State, w: i32, h: i32) {
-        // 材质页的悬停值只用于本帧绘制，不修改持久化的材质。
-        let id = match (self.page, self.hot) {
+    /// 面板和置顶预览取同一临时值。鼠标离开后恢复已保存的材质。
+    pub fn shown_theme(&self, s: &State) -> usize {
+        match (self.page, self.hot) {
             (Page::Themes, _) if self.line_edit.is_some() => 11,
-            (Page::Themes, Act::Theme(i)) => i,
+            (Page::Themes, Act::Theme(i)) if i < MATERIALS.len() => i,
             _ => s.theme,
-        };
+        }
+    }
+
+    /// 展开时才加载选中主题需要的挂饰，解码失败上报给当前窗口。
+    pub fn rack(&mut self, c: &mut Canvas, s: &State, w: i32, h: i32) -> io::Result<()> {
+        let id = self.shown_theme(s);
         let rack = s.rack();
         let custom = self.line_edit.unwrap_or_else(|| LineEdit::from_state(s));
         let spacing = (s.rod_gap, custom.curve);
         let peg = if id == 11 { custom.peg() } else { id };
         let minimal = s.minimal_rack && self.line_edit.is_none();
-        let accent = ACCENT[id];
+        let accent = MATERIALS[id].ink;
+        if id > SPRING && !minimal && self.charms.is_none() {
+            self.charms = Some(charm_sheet()?);
+        }
         let active = self.row.min(rack.rods.len() - 1);
         self.order_x.clear();
         self.fan = None;
@@ -2318,12 +2557,12 @@ impl Ui {
             // 挂件少时尽量保持桌面居中，满架时再让出右侧入口。
             let balance = ((right - left) / 2).clamp(-room / 2 - stagger, room / 2 - stagger);
             let start = left + room / 2 + stagger + balance - limit.min(offset);
-            if !s.minimal_rack && !compact && matches!(id, 12 | 13 | 15 | SPRING) {
+            if !s.minimal_rack && !compact && matches!(id, 12 | 13 | 15..) {
                 let y = |f: f32| height(id, ri, f, self.anchor, self.pull, spacing).round() as i32;
                 let slots = (start, pitch, n, right);
-                if id == SPRING {
+                if id >= SPRING {
                     let motion = if s.reduce_motion { 0. } else { self.pull };
-                    spring_ornaments(c, w, slots, &self.hits, y, motion);
+                    hanging_charms(c, w, slots, &self.hits, y, motion, (id, self.charms.as_ref()));
                 } else {
                     ornaments(c, id, rect(0, 0, w, h), Some(slots), y);
                 }
@@ -2534,8 +2773,8 @@ impl Ui {
             let color = if ri == active { WHITE } else { INK };
             c.rounded(label.shifted(0, 1), 9, 0x26121d32);
             c.rounded(label, 9, if ri == active { tint(accent, 249) } else { 0xe5f9fbff });
-            if id == SPRING && !minimal && ri == active {
-                c.rounded(label.inset(2), 7, 0x99ffcc66);
+            if id >= SPRING && !minimal && ri == active {
+                c.rounded(label.inset(2), 7, if id == SPRING { 0x99ffcc66 } else { tint(MATERIALS[id].trim, 147) });
                 c.rounded(label.inset(3), 6, accent);
             }
             if ri == active && rack.rods.len() > 1 && !row.pull_locked && self.hot != Act::Row(ri) {
@@ -2704,7 +2943,11 @@ impl Ui {
                 7 | 11 | 14 => 3,
                 15 => 4,
                 6 => 0,
-                _ => id,
+                0..=4 => id,
+                17..=31 | 60..=63 | 76..=79 => 1,
+                32..=55 | 64..=67 | 84..=87 => 2,
+                72..=75 | 89 => 4,
+                _ => 3,
             };
             let key = format!("asset{n}-{idx}");
             if !self.cache.contains_key(&key) {
@@ -2761,6 +3004,18 @@ impl Ui {
                 c.stroke(&band, 3.3, 0xffd5252e);
                 c.rounded(rect(x - 4, dy - 1, 8, 8), 4, 0xffba1629);
                 c.rounded(rect(x - 2, dy + 1, 4, 4), 2, 0xffffdf8b);
+            }
+            if id > SPRING {
+                let m = MATERIALS[id];
+                let dy = y + if hot { 31 } else { 29 };
+                if n == 0 {
+                    let band = [(x - 24, dy), (x, dy + 3), (x + 24, dy)];
+                    c.stroke(&band, 4.8, m.ink);
+                    c.stroke(&band, 2.8, m.cord);
+                }
+                c.rounded(rect(x - 6, dy - 2, 12, 12), 6, m.ink);
+                c.rounded(rect(x - 4, dy, 8, 8), 4, m.trim);
+                c.rounded(rect(x - 2, dy + 1, 3, 2), 1, 0xe3ffffff);
             }
             if count > 0 {
                 let label = if count > 99999 { "99999+".to_owned() } else { count.to_string() };
@@ -2968,10 +3223,14 @@ impl Ui {
                         14 => [0xff198291, 0xff57bfc3, 0xfff1dabc][j % 3],
                         15 => [0xffffda88, 0xffaaa7ff, 0xffdacaff][j % 3],
                         SPRING => [0xffffd568, 0xffeb2532, 0xffff8c38, 0xffffec9e][(i + j) % 4],
+                        17.. => {
+                            let m = MATERIALS[id];
+                            [m.cord, m.trim, mix(m.cord, WHITE, 58)][(i + j) % 3]
+                        }
                         _ => CLIPS[j % 6],
                     };
                     let color = tint(col, (255. * (1. - t / 0.6)).max(0.) as u32);
-                    if id == SPRING {
+                    if matches!(id, SPRING..=31 | 56..=59 | 72..=79) {
                         // 红纸和金箔沿已有爆发轨迹翻转、淡出，不启动额外动画时钟。
                         let phase = ang + 12. * t;
                         let (sin, cos) = phase.sin_cos();
@@ -3014,6 +3273,7 @@ impl Ui {
             c.rounded(r, 13, 0xf01a3045);
             c.text(text, r, 14, WHITE, false, true)
         }
+        Ok(())
     }
     /// 首页只从已授权的会话列表读取内容。关闭预览时保留常用操作，绝不请求私有图片。
     fn home(&mut self, c: &mut Canvas, s: &State, undo: bool) {
@@ -3760,6 +4020,327 @@ impl Ui {
             self.hits.push((b, Act::Delete));
         }
     }
+    /// 系列封面、主题卡片和当前材质横幅共用真正的绳线与挂饰。
+    fn sample_line(&self, c: &mut Canvas, s: &State, i: usize, area: Area) {
+        let dark = c.dark;
+        let m = MATERIALS[i];
+        let accent = if i == 11 { s.line_color } else { m.ink };
+        let paper = match i {
+            12 => {
+                if dark {
+                    0xff48383c
+                } else {
+                    0xff403540
+                }
+            }
+            15 => {
+                if dark {
+                    0xff30365b
+                } else {
+                    0xff25294d
+                }
+            }
+            SPRING => {
+                if dark {
+                    0xff4d2030
+                } else {
+                    0xffffedda
+                }
+            }
+            17.. => {
+                if dark {
+                    mix(0xff18202f, m.ink, 40)
+                } else {
+                    mix(WHITE, m.cord, 12)
+                }
+            }
+            _ if dark => 0xff273749,
+            1 | 5 | 10 => 0xfffaf1e4,
+            2 | 8 | 9 => 0xffdce9f0,
+            3 | 7 => 0xfff4edf9,
+            13 => 0xffffedf0,
+            14 => 0xffe3f2ef,
+            _ => 0xffe8eff5,
+        };
+        c.dark = false;
+        c.style(0, 100);
+        c.rounded(area, 8, paper);
+        let large = area.h > 90;
+        let top = if large {
+            10
+        } else if area.w > 185 {
+            7
+        } else {
+            4
+        };
+        let line = rect(area.x + 5, area.y + top, area.w - 10, area.h);
+        material(c, line, i, 0, None, true, (s, None, false));
+        if i > SPRING {
+            let side = ((area.h - 21) * 5 / 6).clamp(24, 78);
+            let mid = line.x + line.w / 2;
+            let y = |f| line.y + (height(i, 0, f, 0.5, 0., s.spacing()) * 0.35).round() as i32;
+            pendant(c, self.charms.as_ref(), i, mid, y(0.5), side, 0);
+            for u in [0.16, 0.84] {
+                let x = line.x + (line.w as f32 * u) as i32;
+                pendant(c, self.charms.as_ref(), i, x, y(u), if large { 19 } else { 16 }, 0);
+                if large {
+                    let v = if u < 0.5 { 0.28 } else { 0.72 };
+                    pendant(c, self.charms.as_ref(), i, line.x + (line.w as f32 * v) as i32, y(v), 41, 0);
+                }
+            }
+        } else if i < SPRING {
+            let center = line.w / 2;
+            for (k, dx) in [center - 17, center + 17].into_iter().enumerate() {
+                let x = line.x + dx;
+                let y = line.y + (height(i, 0, dx as f32 / line.w as f32, 0.5, 0., s.spacing()) * 0.35).round() as i32;
+                let pic = rect(x - 13, y + 4, 26, 18);
+                c.rounded(pic.shifted(0, 2), 3, 0x33465c72);
+                c.rounded(pic, 3, WHITE);
+                c.rounded(pic.inset(2), 2, if k == 0 { 0xff81b7cc } else { 0xffffe4bc });
+                if k == 0 {
+                    c.stroke(
+                        &[
+                            (pic.x + 4, pic.y + 13),
+                            (pic.x + 10, pic.y + 8),
+                            (pic.x + 15, pic.y + 12),
+                            (pic.x + 18, pic.y + 10),
+                            (pic.x + 22, pic.y + 13),
+                        ],
+                        1.35,
+                        WHITE,
+                    );
+                    c.rounded(rect(pic.x + 17, pic.y + 5, 3, 3), 2, 0xffffedb4)
+                } else {
+                    for n in 0..2 {
+                        c.rounded(rect(pic.x + 5, pic.y + 8 + n * 3, 16 - n * 4, 1), 1, 0xffb58b5a)
+                    }
+                }
+                let peg = match (i, s.line_clip) {
+                    (3 | 7, _) | (11, 2) => CLIPS[k],
+                    (11, 1) => 0xffc58142,
+                    (11, 3) => 0xff435366,
+                    (11, _) => 0xff59898c,
+                    _ => accent,
+                };
+                c.rounded(rect(x - 2, y - 3, 5, 10), 2, peg);
+                c.fill(rect(x - 1, y - 2, 1, 8), 0x92ffffff);
+            }
+        }
+        c.dark = dark;
+        c.style(s.panel_ink(self.shown_theme(s)), s.font_scale);
+    }
+
+    /// 总览保留当前材质的入口，系列页只为可见卡片生成命中框。
+    fn theme_gallery(&mut self, c: &mut Canvas, s: &State) {
+        let hot = self.hot;
+        let en = crate::lang::english();
+        let active = if c.dark { 0xff92ceff } else { BLUE };
+        let ink = if c.dark { 0xffeef3fb } else { INK };
+        let shown = self.shown_theme(s);
+        let overview = self.series == ALL_SERIES;
+        let (current, selected_page) = theme_location(s.theme);
+        button(
+            c,
+            &mut self.hits,
+            Act::MinimalRack,
+            rect(348, 28, 106, 35),
+            if s.minimal_rack { "✓ 极简" } else { "极简模式" },
+            s.minimal_rack,
+            hot,
+        );
+        button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "自定义绳线…", false, hot);
+        button(c, &mut self.hits, Act::Animation, rect(615, 28, 135, 35), "动画设置…", false, hot);
+        let link = rect(657, if overview { 113 } else { 93 }, 136, 36);
+        if hot == Act::ThemeLink {
+            c.rounded(link, 9, PALE);
+        }
+        c.text("设置联动", rect(link.x, link.y, 91, 36), if en { 12 } else { 14 }, ink, true, true);
+        toggle(c, link.x + 94, link.y + 18, s.linked());
+        self.hits.push((link, Act::ThemeLink));
+
+        if overview {
+            let jump = Act::CurrentTheme;
+            let featured = rect(204, 94, 431, 73);
+            let m = MATERIALS[s.theme];
+            let paper = if c.dark { mix(0xff172334, m.ink, 40) } else { mix(WHITE, m.cord, 10) };
+            c.rounded(featured, 11, if hot == jump { active } else { paper });
+            c.rounded(featured.inset(2), 9, paper);
+            c.text("已应用", rect(219, 101, 136, 21), 12, active, true, false);
+            c.text(m.name, rect(218, 121, 159, 34), if en { 15 } else { 18 }, ink, true, false);
+            self.sample_line(c, s, s.theme, rect(373, 100, 220, 61));
+            c.stroke(&[(610, 125), (615, 131), (610, 137)], 1.9, active);
+            self.hits.push((featured, jump));
+            c.text("系列精选", rect(205, 174, 169, 33), 16, INK, true, false);
+            if s.minimal_rack {
+                c.text("极简模式已隐藏挂饰", rect(365, 174, 266, 33), 12, MUTED, false, true);
+            }
+            let link = rect(633, 175, 160, 31);
+            let basics = Act::Series(0, 0);
+            if hot == basics {
+                c.rounded(link, 8, PALE);
+            }
+            c.text("基础材质  16  ›", link, 13, active, true, true);
+            self.hits.push((link, basics));
+            for (slot, &(name, ids)) in SERIES.iter().skip(1).enumerate() {
+                let group = slot + 1;
+                let r = rect(204 + (slot % 4) as i32 * 150, 213 + (slot / 4) as i32 * 112, 140, 104);
+                let focus = current == group;
+                let act = Act::Series(group, if focus { selected_page } else { 0 });
+                let over = hot == act;
+                c.rounded(r, 11, if over || focus { active } else { HAIR });
+                c.rounded(r.inset(if over || focus { 2 } else { 1 }), 10, if over { PALE } else { WHITE });
+                // 封面优先用当前选择，其余展示该系列有辨识度的代表款。
+                let cover = match group {
+                    2 => 2,
+                    3 => 10,
+                    4 | 9 | 10 | 12 => 1,
+                    5 => 3,
+                    _ => 0,
+                };
+                let id = if focus { s.theme } else { ids[cover] };
+                self.sample_line(c, s, id, rect(r.x + 5, r.y + 5, 130, 64));
+                c.text(
+                    name,
+                    rect(r.x + 9, r.y + 70, 100, 30),
+                    if en && s.font_scale > 105 {
+                        11
+                    } else if en {
+                        12
+                    } else {
+                        14
+                    },
+                    if focus { active } else { INK },
+                    true,
+                    false,
+                );
+                let count = rect(r.x + 104, r.y + 75, 27, 20);
+                c.rounded(count, 7, if focus { BLUE } else { 0xfff0f4f8 });
+                c.text(&ids.len().to_string(), count, 12, if focus { WHITE } else { MUTED }, true, true);
+                self.hits.push((r, act));
+            }
+            return;
+        }
+        let (name, ids) = SERIES[self.series];
+        let back = Act::Series(ALL_SERIES, 0);
+        let previous = rect(204, 94, 110, 33);
+        c.rounded(previous, 8, if hot == back { PALE } else { 0xfff0f4f8 });
+        c.stroke(&[(220, 105), (215, 110), (220, 115)], 1.8, active);
+        c.text("全部系列", previous.shifted(7, 0), 13, active, true, true);
+        self.hits.push((previous, back));
+        // 节气标签以右侧分季按钮的真实起点为边界，中文最大字号仍可完整显示五个字。
+        let title_end = if self.series != SOLAR_TERMS {
+            link.x
+        } else if en {
+            431
+        } else {
+            456
+        };
+        c.text(name, rect(324, 91, title_end - 324, 38), if en { 15 } else { 17 }, INK, true, false);
+        let per_page = if self.series == SOLAR_TERMS { PAGE_SIZE } else { ids.len() };
+        if ids.len() > per_page {
+            for (page, title) in ["春夏", "秋冬"].into_iter().enumerate() {
+                let a = Act::Series(self.series, page);
+                let r = if en {
+                    if page == 0 {
+                        rect(431, 94, 126, 33)
+                    } else {
+                        rect(562, 94, 93, 33)
+                    }
+                } else {
+                    rect(456 + page as i32 * 92, 94, 87, 33)
+                };
+                c.rounded(
+                    r,
+                    8,
+                    if page == self.index {
+                        BLUE
+                    } else if hot == a {
+                        PALE
+                    } else {
+                        0xfff0f4f8
+                    },
+                );
+                let px = if en && s.font_scale > 105 {
+                    10
+                } else if en {
+                    11
+                } else {
+                    13
+                };
+                c.text(title, r, px, if page == self.index { WHITE } else { INK }, true, true);
+                self.hits.push((r, a));
+            }
+        }
+        let hint = if s.minimal_rack { "极简模式已隐藏挂饰" } else { "悬停预览，点击应用" };
+        c.text(hint, rect(205, 132, 340, 26), 13, MUTED, false, false);
+        let status = if shown == s.theme { "已应用" } else { "预览中" };
+        let value = format!("{}  ·  {}", crate::lang::label(status), crate::lang::label(MATERIALS[shown].name));
+        c.literal(&value, rect(548, 132, 245, 26), 12, active, true, true);
+        let big = ids.len() == 4;
+        // 四款系列保留大图，生肖和节气按四列等宽展示。
+        let (cols, dx, dy) = if big {
+            (2, 300, 194)
+        } else if self.series == 0 {
+            (4, 150, 96)
+        } else {
+            (4, 150, 128)
+        };
+        for (slot, &i) in ids.iter().skip(self.index * per_page).take(per_page).enumerate() {
+            let slot = slot as i32;
+            let r = rect(204 + slot % cols * dx, 165 + slot / cols * dy, dx - 10, dy - 9);
+            let a = Act::Theme(i);
+            let selected = s.theme == i;
+            let over = hot == a;
+            c.rounded(r, 11, if selected || over { active } else { HAIR });
+            c.rounded(r.inset(if selected || over { 2 } else { 1 }), 10, if selected { PALE } else { WHITE });
+            let caption = if big { 51 } else { 31 };
+            let area = rect(r.x + 5, r.y + 5, r.w - 10, r.h - caption - 6);
+            self.sample_line(c, s, i, area);
+            let m = MATERIALS[i];
+            let cy = area.y + area.h + caption / 2;
+            c.text(
+                m.name,
+                rect(
+                    r.x + if big { 16 } else { 9 },
+                    cy - 14,
+                    if big {
+                        156
+                    } else if selected {
+                        105
+                    } else {
+                        124
+                    },
+                    28,
+                ),
+                if en && big {
+                    14
+                } else if big {
+                    17
+                } else if en || s.font_scale > 105 {
+                    12
+                } else {
+                    13
+                },
+                if selected { active } else { INK },
+                true,
+                false,
+            );
+            if big {
+                for (k, color) in [m.ink, m.cord, m.trim].into_iter().enumerate() {
+                    c.rounded(rect(r.x + r.w - 112 + k as i32 * 21, cy - 7, 14, 14), 7, color);
+                }
+            }
+            if selected {
+                let x = r.x + r.w - 19;
+                c.rounded(rect(x - 9, cy - 9, 18, 18), 9, BLUE);
+                c.stroke(&[(x - 4, cy), (x - 1, cy + 3), (x + 4, cy - 3)], 1.8, 0xfffefeff);
+            } else if over {
+                c.rounded(rect(r.x + 12, r.y + r.h - 4, 23, 2), 1, active);
+            }
+            self.hits.push((r, a))
+        }
+    }
+
     fn line_dialog(&mut self, c: &mut Canvas, s: &State, trial: LineEdit) {
         self.hits.clear();
         let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
@@ -3886,7 +4467,7 @@ impl Ui {
         }
     }
     /// 面板内预览使用正在试选的配色与字体，保存前不修改常用偏好。
-    fn visual_dialog(&mut self, c: &mut Canvas, s: &State, trial: (u32, i32, bool)) {
+    fn visual_dialog(&mut self, c: &mut Canvas, s: &State, trial: (u32, i32, bool, bool)) {
         self.hits.clear();
         let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
         let at = |x, y, w, h| rect(142 + shift / 2 + x, 75 + y, w, h);
@@ -3895,20 +4476,28 @@ impl Ui {
         c.text("配色、字号与密度", at(26, 13, 434, 41), 20, INK, true, false);
         c.text("主面板与工具箱共用，截图和贴图保持原样", at(27, 53, 485, 26), 13, MUTED, false, false);
         let hot = self.hot;
-        let (color, font, compact) = trial;
+        let (color, font, compact, linked) = trial;
+        let link = at(346, 14, 172, 36);
+        if hot == Act::VisualChoice(6) {
+            c.rounded(link, 9, PALE);
+        }
+        c.text("跟随挂架", at(349, 14, 119, 36), 13, INK, true, true);
+        toggle(c, link.x + 129, link.y + 18, linked);
+        self.hits.push((link, Act::VisualChoice(6)));
         c.text("强调色", at(28, 86, 88, 52), 14, INK, true, false);
         for (i, &(name, ink)) in ACCENTS.iter().enumerate() {
             let a = Act::VisualChoice(i);
+            let selected = !linked && ink == color;
             let b = at(116 + i as i32 * 68, 84, 64, 72);
-            if ink == color || hot == a {
-                c.rounded(b, 9, if color == ink { PALE } else { 0xfff0f4f8 })
+            if selected || hot == a {
+                c.rounded(b, 9, if selected { PALE } else { 0xfff0f4f8 })
             }
             let (x, y) = (b.x + 32, b.y + 23);
             c.rounded(rect(x - 14, y - 14, 28, 28), 14, if i == 0 { 0xff1667bf } else { ink | 0xff000000 });
-            if ink == color {
+            if selected {
                 c.stroke(&[(x - 6, y), (x - 2, y + 5), (x + 7, y - 5)], 2.3, 0xfffefefe)
             }
-            c.text(name, rect(b.x, b.y + 40, b.w, 26), 12, if ink == color { BLUE } else { MUTED }, ink == color, true);
+            c.text(name, rect(b.x, b.y + 40, b.w, 26), 12, if selected { BLUE } else { MUTED }, selected, true);
             self.hits.push((b, a));
         }
         c.text("文字大小", at(28, 170, 88, 38), 14, INK, true, false);
@@ -3935,14 +4524,14 @@ impl Ui {
                 hot,
             )
         }
-        c.style(color, font);
+        c.style(if linked { s.theme_ink(s.theme) } else { color }, font);
         c.rounded(at(26, 275, 495, 73), 11, 0xfff2f6fb);
         let y = if compact { 284 } else { 278 };
         c.text("预览效果", at(42, y, 220, 35), 15, INK, true, false);
         c.text("今天的截图与文字", at(42, y + if compact { 25 } else { 32 }, 280, 29), 13, MUTED, false, false);
         c.rounded(at(399, 294, 105, 35), 9, BLUE);
         c.text("打开", at(399, 294, 105, 35), 14, WHITE, true, true);
-        c.style(s.accent, s.font_scale);
+        c.style(s.panel_ink(s.theme), s.font_scale);
         button(c, &mut self.hits, Act::VisualChoice(30), at(26, 363, 116, 36), "恢复默认", false, hot);
         button(c, &mut self.hits, Act::VisualChoice(31), at(307, 363, 100, 36), "取消", false, hot);
         button(c, &mut self.hits, Act::VisualChoice(32), at(418, 363, 102, 36), "应用", true, hot);
@@ -4045,10 +4634,16 @@ impl Ui {
         button(c, &mut self.hits, Act::CancelRetention, at(329, 394, 92, 34), "取消", false, hot);
         button(c, &mut self.hits, Act::SaveRetention, at(430, 394, 114, 34), "保存规则", true, hot);
     }
-    pub fn panel(&mut self, c: &mut Canvas, s: &State, undo: bool, progress: Option<(usize, usize)>) {
+    /// 主题总览使用整张图集，其他面板仅在联动挂饰可见时解码。
+    pub fn panel(&mut self, c: &mut Canvas, s: &State, undo: bool, progress: Option<(usize, usize)>) -> io::Result<()> {
+        let id = self.shown_theme(s);
+        c.style(s.panel_ink(id), s.font_scale);
         if self.quick_find {
             self.draw_panel(c, s, undo, progress);
-            return;
+            return Ok(());
+        }
+        if self.charms.is_none() && (self.page == Page::Themes || s.linked() && id > SPRING) {
+            self.charms = Some(charm_sheet()?);
         }
         let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
         // 绘图变换、命中和原生输入框共用折叠偏移。右侧沿用同一份布局。
@@ -4070,7 +4665,7 @@ impl Ui {
         }
         c.scale(self.scale);
         if self.retention_edit.is_some() || self.visual_edit.is_some() || self.line_edit.is_some() {
-            return;
+            return Ok(());
         }
         let corner = rect(795 - shift, 531, 23, 23);
         for i in 0..3 {
@@ -4083,6 +4678,7 @@ impl Ui {
             }
         }
         self.hits.push((corner, Act::ResizePanel));
+        Ok(())
     }
     fn draw_panel(&mut self, c: &mut Canvas, s: &State, undo: bool, progress: Option<(usize, usize)>) {
         self.hits.clear();
@@ -4161,7 +4757,7 @@ impl Ui {
         }
         if !s.folded {
             if crate::lang::english() {
-                c.text("ClothesRack", rect(55, 25, 85, 26), 13, INK, true, false);
+                c.text("ClothesRack", rect(55, 25, 87, 26), if s.font_scale > 105 { 11 } else { 13 }, INK, true, false);
                 c.text(concat!("v", env!("CARGO_PKG_VERSION")), rect(55, 49, 82, 18), 11, MUTED, false, false)
             } else {
                 c.text("晾衣架", rect(68, 24, 75, 29), 18, INK, true, false);
@@ -4178,7 +4774,20 @@ impl Ui {
         let (u, v) = if s.folded { (x + 10, x + 13) } else { (x + 13, x + 10) };
         c.stroke(&[(u, 43), (v, 46), (u, 49)], 1.6, MUTED);
         self.hits.push((fold, Act::Sidebar));
-        c.fill(rect(25 + shift, 83, 137 - shift, 1), HAIR);
+        let linked = s.linked();
+        let style_id = self.shown_theme(s);
+        let m = MATERIALS[style_id];
+        if linked && !s.folded {
+            // 品牌图标不换色。用一段弧线和挂扣把侧栏与上方绳线连起来。
+            let cord = if style_id == 11 { s.line_color } else { m.cord };
+            c.stroke(&[(22, 76), (56, 81), (92, 83), (129, 81), (166, 76)], 2., tint(cord, 177));
+            for (x, y) in [(55, 81), (129, 81)] {
+                c.rounded(rect(x - 3, y - 3, 6, 6), 3, m.ink);
+                c.rounded(rect(x - 2, y - 2, 4, 4), 2, m.trim);
+            }
+        } else {
+            c.fill(rect(25 + shift, 83, 137 - shift, 1), HAIR);
+        }
         let mut tip = "";
 
         for (i, (page, name)) in [
@@ -4207,12 +4816,28 @@ impl Ui {
                 c.text(name, rect(201, 29, 394, 38), 22, INK, true, false)
             }
             if page == p || hot == Act::Go(page) {
-                c.rounded(r, 9, if page == p { 0xffdbeafe } else { WHITE });
-                if page == p {
+                c.rounded(
+                    r,
+                    9,
+                    if page != p {
+                        WHITE
+                    } else if linked {
+                        BLUE
+                    } else {
+                        0xffdbeafe
+                    },
+                );
+                if page == p && !linked {
                     c.rounded(rect(r.x + 2, r.y + 9, 3, 20), 1, active)
                 }
             }
-            let color = if page == p { active } else { MUTED };
+            let color = if page != p {
+                MUTED
+            } else if linked {
+                0xfffefefe
+            } else {
+                active
+            };
             let x = r.x + 14;
             let y = r.y + 11;
             let line = |c: &mut Canvas, coords: &[(i32, i32)]| {
@@ -4249,6 +4874,13 @@ impl Ui {
                     line(c, &[(0, 9), (17, 9)]);
                     c.rounded(rect(x + 7, y + 8, 4, 4), 1, color)
                 }
+                Page::Themes if linked && style_id >= SPRING => {
+                    if style_id == SPRING {
+                        spring_lantern(c, x + 8, y - 8, 0.43, false, 0.);
+                    } else {
+                        charm(c, self.charms.as_ref(), style_id, rect(x - 6, y - 6, 29, 29));
+                    }
+                }
                 Page::Themes => {
                     c.outline(rect(x, y, 17, 17), true, 1.6, color);
                     c.rounded(rect(x + 3, y + 5, 5, 5), 2, color);
@@ -4263,7 +4895,7 @@ impl Ui {
                 }
             }
             if !s.folded {
-                c.text(name, rect(r.x + 44, r.y, 101, r.h), 14, if page == p { BLUE } else { INK }, page == p, false);
+                c.text(name, rect(r.x + 44, r.y, 101, r.h), 14, if page == p { color } else { INK }, page == p, false);
                 if page == Page::Tools {
                     // 独立工具窗口使用外开箭头，整行仍是同一个点击目标。
                     let (x, y) = (r.x + r.w - 23, r.y + r.h / 2 - 5);
@@ -4372,186 +5004,15 @@ impl Ui {
             self.hits.push((search, Act::Find));
         }
         c.fill(rect(204, 83, 592, 1), HAIR);
+        if linked {
+            c.rounded(rect(204, 82, 48, 3), 1, active);
+            c.rounded(rect(255, 82, 13, 3), 1, m.trim);
+        }
         match p {
             Page::Home => self.home(c, s, undo),
             Page::Pins => self.pin_panel(c, s),
             Page::Storage => self.draw_storage(c, s),
-            Page::Themes => {
-                c.text("悬停试看，点击后应用到所有场景和挂杆。", rect(204, 87, 584, 31), 13, MUTED, false, false);
-                button(
-                    c,
-                    &mut self.hits,
-                    Act::MinimalRack,
-                    rect(348, 28, 106, 35),
-                    if s.minimal_rack { "✓ 极简" } else { "极简模式" },
-                    s.minimal_rack,
-                    hot,
-                );
-                button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "自定义绳线…", false, hot);
-                button(c, &mut self.hits, Act::Animation, rect(615, 28, 135, 35), "动画设置…", false, hot);
-                // 节日横卡使用与挂架相同的红绳、灯笼和结饰，原来的十六张样卡仍可一页选完。
-                let banner = rect(204, 118, 590, 66);
-                let selected = s.theme == SPRING;
-                let over = hot == Act::Theme(SPRING);
-                let dark = c.dark;
-                let red = if dark { 0xffffd88b } else { 0xffaa1424 };
-                let gold = if dark { 0xff92513a } else { 0xffefbd85 };
-                c.rounded(banner, 11, if selected || over { red } else { gold });
-                let paper = match (dark, over) {
-                    (true, true) => 0xff642331,
-                    (true, false) => 0xff481e29,
-                    (false, true) => 0xffffe6cf,
-                    _ => 0xfffff2df,
-                };
-                c.rounded(banner.inset(if selected || over { 2 } else { 1 }), 10, paper);
-                c.text(MATERIALS[SPRING].1, rect(222, 125, 183, 27), 19, red, true, false);
-                c.text(
-                    "朱红金绳  ·  福字灯笼",
-                    rect(222, 151, 182, 23),
-                    12,
-                    if dark { 0xfff7c3a4 } else { 0xff86422e },
-                    false,
-                    false,
-                );
-                c.dark = false;
-                material(c, rect(406, 126, 258, 46), SPRING, 0, None, true, (s, None, false));
-                c.dark = dark;
-                let badge = rect(682, 135, 96, 32);
-                c.rounded(badge, 16, if selected || over { red } else { gold });
-                if !selected && !over {
-                    c.rounded(badge.inset(1), 15, paper);
-                }
-                let ink = if selected || over {
-                    if dark {
-                        0xff671626
-                    } else {
-                        0xfffff2cd
-                    }
-                } else {
-                    red
-                };
-                if selected {
-                    c.stroke(&[(695, 151), (699, 155), (706, 147)], 1.8, ink);
-                }
-                c.text(
-                    if selected { "已应用" } else { "应用主题" },
-                    if selected { badge.shifted(7, 0) } else { badge },
-                    13,
-                    ink,
-                    true,
-                    true,
-                );
-                self.hits.push((banner, Act::Theme(SPRING)));
-                for (slot, i) in [12, 13, 14, 15, 1, 2, 3, 7, 5, 10, 6, 4, 8, 9, 0, 11].into_iter().enumerate() {
-                    let r = rect(204 + (slot % 4) as i32 * 150, 193 + (slot / 4) as i32 * 90, 140, 82);
-                    let a = Act::Theme(i);
-                    let selected = s.theme == i;
-                    let hovering = hot == a;
-                    let accent = if i == 11 { s.line_color } else { ACCENT[i] };
-                    let dark = c.dark;
-                    c.rounded(
-                        r,
-                        11,
-                        if selected {
-                            active
-                        } else if hovering {
-                            0xff78acdf
-                        } else {
-                            HAIR
-                        },
-                    );
-                    c.rounded(
-                        r.inset(if selected || hovering { 2 } else { 1 }),
-                        10,
-                        if selected { PALE } else { WHITE },
-                    );
-                    // 样卡灯光与玻璃在深浅底色均保持原色。绘制和主题名使用独立的色彩上下文。
-                    c.dark = false;
-                    let swatch = rect(r.x + 5, r.y + 5, r.w - 10, 47);
-                    let paper = if dark {
-                        0xff273749
-                    } else {
-                        match i {
-                            1 | 5 | 10 => 0xfffaf1e4,
-                            2 | 8 | 9 => 0xffdce9f0,
-                            3 | 7 => 0xfff4edf9,
-                            12 => 0xff403540,
-                            13 => 0xffffedf0,
-                            14 => 0xffe3f2ef,
-                            15 => 0xff25294d,
-                            _ => 0xffe8eff5,
-                        }
-                    };
-                    c.rounded(
-                        swatch,
-                        8,
-                        if matches!(i, 12 | 15) && dark {
-                            if i == 12 {
-                                0xff48383c
-                            } else {
-                                0xff30365b
-                            }
-                        } else {
-                            paper
-                        },
-                    );
-                    let line = rect(r.x + 10, r.y + 9, r.w - 20, 20);
-                    material(c, line, i, 0, None, true, (s, None, false));
-                    for (k, dx) in [43, 77].into_iter().enumerate() {
-                        let x = line.x + dx;
-                        let y = line.y
-                            + (height(i, 0, dx as f32 / line.w as f32, 0.5, 0., s.spacing()) * 0.35).round() as i32;
-                        let pic = rect(x - 13, y + 4, 26, 18);
-                        c.rounded(pic.shifted(0, 2), 3, 0x33465c72);
-                        c.rounded(pic, 3, WHITE);
-                        c.rounded(pic.inset(2), 2, if k == 0 { 0xff81b7cc } else { 0xffffe4bc });
-                        if k == 0 {
-                            c.stroke(
-                                &[
-                                    (pic.x + 4, pic.y + 13),
-                                    (pic.x + 10, pic.y + 8),
-                                    (pic.x + 15, pic.y + 12),
-                                    (pic.x + 18, pic.y + 10),
-                                    (pic.x + 22, pic.y + 13),
-                                ],
-                                1.35,
-                                WHITE,
-                            );
-                            c.rounded(rect(pic.x + 17, pic.y + 5, 3, 3), 2, 0xffffedb4)
-                        } else {
-                            for n in 0..2 {
-                                c.rounded(rect(pic.x + 5, pic.y + 8 + n * 3, 16 - n * 4, 1), 1, 0xffb58b5a)
-                            }
-                        }
-                        let peg = match (i, s.line_clip) {
-                            (3 | 7, _) | (11, 2) => CLIPS[k],
-                            (11, 1) => 0xffc58142,
-                            (11, 3) => 0xff435366,
-                            (11, _) => 0xff59898c,
-                            _ => accent,
-                        };
-                        c.rounded(rect(x - 2, y - 3, 5, 10), 2, peg);
-                        c.fill(rect(x - 1, y - 2, 1, 8), 0x92ffffff);
-                    }
-                    c.dark = dark;
-                    c.text(
-                        MATERIALS[i].1,
-                        rect(r.x + 10, r.y + 53, if selected { 102 } else { 121 }, 25),
-                        13,
-                        if selected { active } else { INK },
-                        true,
-                        false,
-                    );
-                    if selected {
-                        let x = r.x + r.w - 21;
-                        c.rounded(rect(x - 8, r.y + 57, 17, 17), 9, BLUE);
-                        c.stroke(&[(x - 4, r.y + 65), (x - 1, r.y + 68), (x + 4, r.y + 62)], 1.8, 0xfffefeff);
-                    } else if hovering {
-                        c.rounded(rect(r.x + 12, r.y + 78, 23, 2), 1, active)
-                    }
-                    self.hits.push((r, a))
-                }
-            }
+            Page::Themes => self.theme_gallery(c, s),
             Page::Settings => {
                 let tab = self.preferences.min(TABS.len() - 1);
                 // 顶部分段导航固定在同一行，切换时不改变窗口几何。
@@ -4571,7 +5032,7 @@ impl Ui {
                     let r = rect(x, 92, w, 34);
                     if i == tab {
                         c.rounded(r.shifted(0, 1), 9, 0x1a346ca2);
-                        c.rounded(r, 9, if c.dark { 0xff2b4966 } else { WHITE });
+                        c.rounded(r, 9, if c.dark && !linked { 0xff2b4966 } else { WHITE });
                     } else if hot == a {
                         c.rounded(r, 8, PALE)
                     }
@@ -4883,7 +5344,7 @@ impl Ui {
                             let line = if pitch >= 60 { r.y + 5 } else { r.y };
                             let line_h = if pitch >= 60 { 22 } else { r.h };
                             if tab == 0 {
-                                setting_icon(c, a, r.x + 10, r.y + (r.h - 29) / 2);
+                                setting_icon(c, a, r.x + 10, r.y + (r.h - 29) / 2, linked);
                                 x += 35;
                             }
                             let badge = if val.is_empty() {
@@ -5279,11 +5740,11 @@ mod tests {
             let mut frame = Canvas::new(x, y).unwrap();
             frame.scale(scale);
             let mut ui = Ui { page: Page::Rack, scale, anchor: 0.3, pull: 35., ..Default::default() };
-            ui.rack(&mut frame, &state, w, h);
+            ui.rack(&mut frame, &state, w, h).unwrap();
             // 同次下拉后排已成为静止画面。失效重画时才需要逐个重建后排小图。
             ui.sprites.retain(|key, _| !key.5);
             ui.pull = 91.;
-            ui.rack(&mut frame, &state, w, h);
+            ui.rack(&mut frame, &state, w, h).unwrap();
             if x == 5000 {
                 assert_eq!(ui.rear_pixels.capacity(), 0, "超过 8 MiB 的超宽屏不应额外分配背景");
             } else {
@@ -5291,7 +5752,15 @@ mod tests {
             }
             let mut direct = Canvas::new(x, y).unwrap();
             direct.scale(scale);
-            for (row, theme, pinned) in [(0, 7, false), (1, 7, false), (1, 14, false), (2, 1, true), (0, 6, false)] {
+            for (row, theme, pinned) in [
+                (0, 7, false),
+                (1, 7, false),
+                (1, 14, false),
+                (2, 1, true),
+                (0, 6, false),
+                (1, 24, false),
+                (2, 48, true),
+            ] {
                 let mut clean = Ui {
                     page: Page::Rack,
                     scale,
@@ -5304,20 +5773,20 @@ mod tests {
                 ui.row = row;
                 ui.stay_open = pinned;
                 state.theme = theme;
-                clean.rack(&mut direct, &state, w, h);
-                ui.rack(&mut frame, &state, w, h);
+                clean.rack(&mut direct, &state, w, h).unwrap();
+                ui.rack(&mut frame, &state, w, h).unwrap();
                 assert!(frame.pixels() == direct.pixels(), "后排画面不一致 {row} {theme}");
                 assert_eq!(ui.hits, clean.hits);
                 assert_eq!(ui.order_x, clean.order_x);
             }
             state.theme = 7;
             ui.reset_sprites();
-            ui.rack(&mut frame, &state, w, h);
+            ui.rack(&mut frame, &state, w, h).unwrap();
             if x != 5000 {
                 assert!(!ui.rear_pixels.is_empty());
             }
             ui.pull = 0.;
-            ui.rack(&mut frame, &state, w, h);
+            ui.rack(&mut frame, &state, w, h).unwrap();
             assert!(ui.sprites.is_empty() && ui.rear_pixels.capacity() == 0);
         }
     }
@@ -5331,7 +5800,7 @@ mod tests {
         let mut ui = Ui { page: Page::Rack, scale: 1., ..Default::default() };
         let mut frame = Canvas::new(1400, 345).unwrap();
         let mut read = |ui: &mut Ui, state: &State| {
-            ui.rack(&mut frame, state, 1400, 345);
+            ui.rack(&mut frame, state, 1400, 345).unwrap();
             (0..5).map(|i| ui.hits.iter().find(|(_, a)| *a == Act::Card(0, i)).unwrap().0).collect::<Vec<_>>()
         };
         let normal = read(&mut ui, &state);
@@ -5354,7 +5823,7 @@ mod tests {
             state.rack_mut().place(Item::Link(format!("https://example.org/{i}")), 0, i);
         }
         let mut frame = Canvas::new(1100, 360).unwrap();
-        ui.rack(&mut frame, &state, 1100, 360);
+        ui.rack(&mut frame, &state, 1100, 360).unwrap();
         assert_eq!(ui.offsets[&(state.rack().id, 0)], 650);
         assert!(ui.hits.iter().any(|(r, a)| matches!(a, Act::Card(0, _)) && r.h == 0));
         assert!(ui.hits.iter().any(|(_, a)| *a == Act::Newest));
@@ -5442,7 +5911,12 @@ mod tests {
     }
     #[test]
     fn materials_are_searchable_by_display_name() {
-        for (_, label) in MATERIALS {
+        for (id, m) in MATERIALS.iter().enumerate() {
+            for query in [m.name, crate::lang::en(m.name)] {
+                assert_eq!(find_series(query), theme_location(id), "主题定位错误 {query}");
+            }
+        }
+        for label in MATERIALS.iter().map(|m| m.name).chain(SERIES.iter().map(|v| v.0)) {
             for query in [label, crate::lang::en(label)] {
                 let found = settings_matches(query);
                 assert!(found.iter().any(|(_, a, _)| *a == Act::Go(Page::Themes)), "{query}");
@@ -5466,25 +5940,55 @@ mod tests {
             "walnut",
             "custom",
         ];
-        assert!(MATERIALS.iter().take(previous.len()).map(|v| v.0).eq(previous));
-        assert!(MATERIALS.iter().skip(previous.len()).map(|v| v.0).eq([
+        assert!(MATERIALS.iter().take(previous.len()).map(|v| v.key).eq(previous));
+        assert!(MATERIALS.iter().skip(previous.len()).take(5).map(|v| v.key).eq([
             "lantern",
             "sakura",
             "marine",
             "starlight",
             "spring"
         ]));
+        let mut ids = HashSet::new();
+        let mut keys = HashSet::new();
+        assert_eq!(SERIES.len(), 13);
+        for (group, &(name, themes)) in SERIES.iter().enumerate() {
+            assert_eq!(
+                themes.len(),
+                match group {
+                    0 => 16,
+                    2 => 12,
+                    3 => 24,
+                    _ => 4,
+                },
+                "{name}"
+            );
+            assert!(crate::lang::en(name).is_ascii());
+            for &id in themes {
+                assert!(ids.insert(id) && keys.insert(MATERIALS[id].key), "重复主题 {id}");
+                assert_eq!(theme_location(id).0, group);
+            }
+        }
+        assert_eq!(ids.len(), MATERIALS.len());
         let _runtime = Runtime::start().unwrap();
         for folded in [false, true] {
             for dark in [false, true] {
-                let mut ui = Ui { page: Page::Themes, scale: 1., ..Default::default() };
+                let mut ui = Ui { page: Page::Themes, series: ALL_SERIES, scale: 1., ..Default::default() };
                 let state = State { folded, ..Default::default() };
                 let mut canvas = Canvas::new(if folded { 830 - SIDEBAR_FOLD } else { 830 }, 568).unwrap();
                 canvas.dark = dark;
-                ui.panel(&mut canvas, &state, false, None);
+                ui.panel(&mut canvas, &state, false, None).unwrap();
+                for group in 0..SERIES.len() {
+                    assert!(ui.hits.iter().any(|(_, a)| *a == Act::Series(group, 0)));
+                }
                 let mut samples = HashSet::new();
                 let mut cards: Vec<Area> = Vec::new();
-                for (i, (_, label)) in MATERIALS.iter().enumerate() {
+                for (i, label) in MATERIALS.iter().map(|m| &m.name).enumerate() {
+                    let (group, page) = theme_location(i);
+                    if (ui.series, ui.index) != (group, page) {
+                        (ui.series, ui.index) = (group, page);
+                        ui.panel(&mut canvas, &state, false, None).unwrap();
+                        cards.clear();
+                    }
                     let a = Act::Theme(i);
                     let r = ui.hits.iter().find(|(_, v)| *v == a).unwrap().0;
                     assert!(r.y >= 112 && r.y + r.h <= 548 && r.x + r.w < canvas.w - 20, "{label}");
@@ -5497,10 +6001,104 @@ mod tests {
                     cards.push(r);
                     assert_eq!(ui.hits.iter().filter(|(_, v)| *v == a).count(), 1);
                     assert_eq!(hit(&ui.hits, r.x + r.w / 2, r.y + r.h / 2), a);
-                    let sample = canvas.crop(rect(r.x + 6, r.y + 6, r.w - 12, 47)).unwrap();
+                    let sample = canvas.crop(rect(r.x + 6, r.y + 6, r.w - 12, r.h - 39)).unwrap();
                     assert!(samples.insert(crate::records::fingerprint(&sample)), "主题样卡没有区分度 {label}");
                     assert_ne!(crate::lang::en(label), *label);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn solar_terms_title_is_visible_at_largest_font() {
+        let _runtime = Runtime::start().unwrap();
+        let mut ui = Ui { page: Page::Themes, series: SOLAR_TERMS, scale: 1., ..Default::default() };
+        let state = State { font_scale: 115, ..Default::default() };
+        let mut page = Canvas::new(830, 568).unwrap();
+        let mut reference = Canvas::new(830, 568).unwrap();
+        // 与同坐标的宽标签比较像素，截成“二十四…”时即使命中区正常也不能通过。
+        for dark in [false, true] {
+            page.dark = dark;
+            ui.panel(&mut page, &state, false, None).unwrap();
+            reference.dark = dark;
+            reference.style(state.panel_ink(state.theme), state.font_scale);
+            let title = rect(324, 91, 129, 38);
+            // 参考底色延伸到裁剪区外，避免矩形边缘抗锯齿被误判成文本差异。
+            reference.fill(title.inset(-3), WHITE);
+            reference.text("二十四节气", rect(324, 91, 260, 38), 17, INK, true, false);
+            assert!(page.crop(title).unwrap().pixels() == reference.crop(title).unwrap().pixels(), "节气标题显示不全");
+        }
+    }
+
+    #[test]
+    fn charm_sheet_covers_each_added_theme_without_bleeding() {
+        let _runtime = Runtime::start().unwrap();
+        let sheet = charm_sheet().unwrap();
+        let mut stamps = HashSet::new();
+        // SVG 的填色和图案共享标识空间。重复标识会令渐变悄悄变成透明。
+        let svg = include_str!("../assets/charms.svg");
+        let mut ids = HashSet::new();
+        for id in svg.split(" id=\"").skip(1).filter_map(|s| s.split('"').next()) {
+            assert!(ids.insert(id), "挂饰标识重复 {id}");
+        }
+        // 每款通过素材名和编号双重校对，避免图集重排后预览显示了相邻属相。
+        let names: Vec<_> = svg
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("<g id=\"").and_then(|v| v.split('"').next()))
+            .collect();
+        assert_eq!(names.len(), MATERIALS.len() - SPRING - 1 + 5);
+        assert_eq!(&names[names.len() - 5..], &["bell", "leaf", "pixel-star", "film-strip", "gem"]);
+        for (offset, name) in names.into_iter().enumerate() {
+            let mut preview = Canvas::new(96, 96).unwrap();
+            let i = SPRING + 1 + offset;
+            if let Some(material) = MATERIALS.get(i) {
+                assert_eq!(name, material.key);
+                charm(&mut preview, Some(&sheet), i, rect(0, 0, 96, 96));
+            } else {
+                let cell = offset as i32;
+                preview = sheet.crop(rect(cell % 10 * 96, cell / 10 * 96, 96, 96)).unwrap();
+            }
+            let opaque = preview.pixels().iter().filter(|&&px| px >> 24 > 100).count();
+            assert!(opaque > 1250, "{name} 的挂饰不完整 {opaque}");
+            assert!(stamps.insert(crate::records::fingerprint(&preview)), "重复图案 {name}");
+            assert!(
+                preview
+                    .pixels()
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &p)| { (1..95).contains(&(i % 96)) && (1..95).contains(&(i / 96)) || p == 0 }),
+                "图形越过相邻格 {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn searches_land_on_the_right_page_and_ink_keeps_contrast() {
+        assert_eq!(find_series("春节"), (1, 0));
+        assert_eq!(find_series("十二生肖"), (2, 0));
+        assert_eq!(find_series("大雪"), (3, 1));
+        assert_eq!(find_series("春分纸鸢"), (3, 0));
+        assert_eq!(find_series("Snowman"), (3, 1));
+        assert_eq!(find_series("光面"), (ALL_SERIES, 0));
+        assert_eq!(theme_location(SPRING), (1, 0));
+        let _runtime = Runtime::start().unwrap();
+        let mut sample = Canvas::new(12, 12).unwrap();
+        for m in MATERIALS {
+            for dark in [false, true] {
+                sample.dark = dark;
+                sample.style(m.ink, 100);
+                sample.fill(rect(0, 0, 12, 12), BLUE);
+                let surface = sample.pixels()[78];
+                let l = |shift: u32| {
+                    let x = ((surface >> shift) & 255) as f32 / 255.;
+                    if x <= 0.04045 {
+                        x / 12.92
+                    } else {
+                        ((x + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let contrast = 1.05 / (0.05 + l(16) * 0.2126 + l(8) * 0.7152 + l(0) * 0.0722);
+                assert!(contrast >= 4.5, "{} 深色={dark} 白字对比度 {contrast}", m.name);
             }
         }
     }
@@ -5522,13 +6120,15 @@ mod tests {
             s.rack_mut().rods[0].items = all[..n].to_vec();
             let mut frame = Canvas::new(w, 350).unwrap();
             s.theme = 1;
-            ui.rack(&mut frame, &s, w, 350);
+            ui.rack(&mut frame, &s, w, 350).unwrap();
             let standard = ui.hits.clone();
             let slots = ui.order_x.clone();
-            s.theme = SPRING;
-            ui.rack(&mut frame, &s, w, 350);
-            assert_eq!(ui.hits, standard, "装饰改变了点击区 {w} {n}");
-            assert_eq!(ui.order_x, slots, "装饰改变了排序位置");
+            for id in [18, 20, 24, 32, 55, 65, 72, 87, 91, SPRING] {
+                s.theme = id;
+                ui.rack(&mut frame, &s, w, 350).unwrap();
+                assert_eq!(ui.hits, standard, "装饰改变了点击区 {w} {n} {id}");
+                assert_eq!(ui.order_x, slots, "装饰改变了排序位置");
+            }
             if n == 2 && w == 1280 {
                 let red = |p: u32| p >> 24 > 200 && (p >> 16) & 255 > 175 && (p >> 8) & 255 < 90 && p & 255 < 90;
                 let count = |frame: &Canvas| {
@@ -5542,7 +6142,7 @@ mod tests {
                 };
                 assert!(count(&frame) > 150, "空位应展示红色挂饰");
                 s.minimal_rack = true;
-                ui.rack(&mut frame, &s, w, 350);
+                ui.rack(&mut frame, &s, w, 350).unwrap();
                 assert_eq!(count(&frame), 0, "极简模式不显示灯笼");
                 s.minimal_rack = false;
             }
@@ -5562,7 +6162,7 @@ mod tests {
         }
         let mut ui = Ui { page: Page::Rack, row: 1, scale: 1., ..Default::default() };
         let mut frame = Canvas::new(1280, 360).unwrap();
-        ui.rack(&mut frame, &s, 1280, 360);
+        ui.rack(&mut frame, &s, 1280, 360).unwrap();
         let mut checked = 0;
         let pixels = frame.pixels();
         // 只检查露出的缩略图内部。三排交错后，后排最后一张会出现在前排右端以外。
@@ -5607,13 +6207,13 @@ mod tests {
         }
         let mut ui = Ui { page: Page::Rack, scale: 1., ..Default::default() };
         let mut canvas = Canvas::new(1220, 356).unwrap();
-        for id in [1, 12, 13, 14, 15, SPRING] {
+        for id in [1, 12, 13, 14, 15, SPRING, 19, 20, 31, 32, 50, 63, 70, 74, 78, 86, 91] {
             s.theme = id;
             s.validate().unwrap();
             let mut first = Vec::new();
             for active in 0..3 {
                 ui.row = active;
-                ui.rack(&mut canvas, &s, 1220, 356);
+                ui.rack(&mut canvas, &s, 1220, 356).unwrap();
                 let anchors: Vec<_> = (0..3)
                     .map(|n| {
                         let r = ui.hits.iter().find(|(_, a)| *a == Act::Card(n, 0)).unwrap().0;
@@ -5655,7 +6255,7 @@ mod tests {
                 for offset in [0, 58, 127, 365, 10000] {
                     ui.offset = offset;
                     ui.hovered = Some((0, 3));
-                    ui.rack(&mut frame, &s, w, 330);
+                    ui.rack(&mut frame, &s, w, 330).unwrap();
                     for (on, page) in [(s.basket, Page::Images), (s.envelope, Page::Texts), (s.toolbox, Page::Tools)] {
                         let a = Act::Go(page);
                         let icons: Vec<_> = ui.hits.iter().filter(|(_, act)| *act == a).collect();

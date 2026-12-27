@@ -84,7 +84,7 @@ fn rack_gallery(app: &mut App) -> io::Result<()> {
             let tone = if id == 15 { 0xffedf6ff } else { INK };
             c.literal(caption, rect(32, 165, 710, 31), 17, tone, true, false);
             c.literal(
-                if minimal { "极简模式" } else { MATERIALS[id].1 },
+                if minimal { "极简模式" } else { MATERIALS[id].name },
                 rect(760, 165, 172, 31),
                 15,
                 tone,
@@ -157,7 +157,7 @@ fn rack_actions(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         let mut sample = Canvas::new((1060. * scale) as i32, (340. * scale) as i32)?;
         sample.scale(scale);
         ui.scale = scale;
-        ui.rack(&mut sample, &app.s, 1060, 340);
+        ui.rack(&mut sample, &app.s, 1060, 340)?;
         let alpha =
             |row: i32| sample.pixels()[(row as f32 * scale) as usize * sample.w as usize + sample.w as usize / 2] >> 24;
         assert_ok(alpha(3) == 0 && alpha(target - 11) > 0, &format!("挂架透明区与投放区缩放异常 {scale}"))?;
@@ -435,9 +435,16 @@ fn visuals(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     }
     let updated = records::load(&app.root)?;
     assert_ok(
-        updated.accent == desk::ACCENTS[1].1 && updated.font_scale == 110 && updated.compact_panel,
+        !updated.linked() && updated.accent == desk::ACCENTS[1].1 && updated.font_scale == 110 && updated.compact_panel,
         "界面试选没有保存",
     )?;
+    for follow in [true, false] {
+        click(app, Act::Visual)?;
+        click(app, Act::VisualChoice(6))?;
+        click(app, Act::VisualChoice(32))?;
+        let saved = records::load(&app.root)?;
+        assert_ok(saved.linked() == follow && saved.accent == updated.accent, "切换界面联动覆盖了手选强调色")?;
+    }
     app.open(Page::Themes)?;
     let old = (app.s.theme, app.s.line_width, app.s.line_curve);
     let state = fs::read(app.root.join("state.json"))?;

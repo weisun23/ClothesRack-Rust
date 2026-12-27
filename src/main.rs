@@ -1438,6 +1438,7 @@ impl App {
             self.theme_rack = Some(window("晾衣架 · 材质预览", WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)?);
         }
         self.ui.page = page;
+        self.ui.series = desk::ALL_SERIES;
         self.ui.index = 0;
         if page == Page::Pins {
             self.update_pin_panel()?
@@ -1639,9 +1640,7 @@ impl App {
         let c = self.frame.as_mut().unwrap();
         c.scale(if page == Page::Editor { 1. } else { self.dpi });
         c.dark = !matches!(page, Page::Editor | Page::Rack) && dark_mode(self.s.appearance);
-        if page.is_panel() {
-            c.style(self.s.accent, self.s.font_scale)
-        } else {
+        if !page.is_panel() {
             c.style(0, 100)
         }
         self.ui.scale = self.dpi;
@@ -1654,7 +1653,7 @@ impl App {
                 let scale = self.dpi.min(slot.h as f32 / theme_height as f32).min(slot.w as f32 / 460.);
                 let mut preview = Canvas::new(slot.w, slot.h)?;
                 preview.scale(scale);
-                self.ui.rack(&mut preview, &self.s, (slot.w as f32 / scale).round() as i32, theme_height);
+                self.ui.rack(&mut preview, &self.s, (slot.w as f32 / scale).round() as i32, theme_height)?;
                 preview.present(h, slot.x, slot.y, rack_alpha)?;
                 show(h, false);
             }
@@ -1663,7 +1662,7 @@ impl App {
             Page::Rack => {
                 let w = (a.w as f32 / self.dpi).round() as i32;
                 let h = (a.h as f32 / self.dpi).round() as i32;
-                self.ui.rack(c, &self.s, w, h);
+                self.ui.rack(c, &self.s, w, h)?;
             }
             Page::Editor => {
                 if let Some(e) = &self.ed {
@@ -1923,7 +1922,7 @@ impl App {
                     &self.s,
                     !self.undo.is_empty(),
                     progress.or_else(|| self.ui.pinning.then_some((self.pin_finished, self.pin_total))),
-                )
+                )?
             }
         }
         let dy = self.slide.map_or(0, |t| {
@@ -2081,7 +2080,10 @@ impl App {
                 13 => (17., 30.),
                 14 => (15., 36.),
                 15 => (18., 39.),
-                model::SPRING => (17., 36.),
+                model::SPRING..=31 => (17., 36.),
+                32..=55 => (18., 34.),
+                72..=79 => (21., 41.),
+                84..=87 => (25., 38.),
                 0 | 4 => (22., 41.),
                 _ => (14., 33.),
             };
@@ -4737,6 +4739,7 @@ impl App {
                 Act::Usage => self.s.disk_limit_mb = 0,
                 Act::Visual => {
                     self.s.accent = 0;
+                    self.s.theme_link = None;
                     self.s.font_scale = 100;
                     self.s.compact_panel = false;
                 }
@@ -5105,22 +5108,32 @@ impl App {
         }
         if a == Act::Visual {
             self.end_search();
-            self.ui.visual_edit = Some((self.s.accent, self.s.font_scale, self.s.compact_panel));
+            self.ui.visual_edit = Some((self.s.accent, self.s.font_scale, self.s.compact_panel, self.s.linked()));
             return self.paint();
         }
-        if let (Act::VisualChoice(n), Some((color, font, compact))) = (a, &mut self.ui.visual_edit) {
+        if let (Act::VisualChoice(n), Some((color, font, compact, linked))) = (a, &mut self.ui.visual_edit) {
             match n {
-                0..=5 => *color = desk::ACCENTS[n].1,
+                0..=5 => {
+                    *color = desk::ACCENTS[n].1;
+                    *linked = false;
+                }
+                6 => *linked = !*linked,
                 10..=14 => *font = desk::FONT_SCALES[n - 10],
                 20 | 21 => *compact = n == 21,
-                30 => self.ui.visual_edit = Some((0, 100, false)),
+                30 => self.ui.visual_edit = Some((0, 100, false, true)),
                 31 => self.ui.visual_edit = None,
                 32 => {
                     (self.s.accent, self.s.font_scale, self.s.compact_panel) = (*color, *font, *compact);
+                    self.s.theme_link = Some(*linked);
                     self.ui.visual_edit = None;
                     records::log(
                         &self.root,
-                        &format!("应用界面外观 字号={} 紧凑={}", self.s.font_scale, self.s.compact_panel),
+                        &format!(
+                            "应用界面外观 字号={} 紧凑={} 联动={}",
+                            self.s.font_scale,
+                            self.s.compact_panel,
+                            self.s.linked()
+                        ),
                     );
                     return self.change();
                 }
@@ -5428,8 +5441,26 @@ impl App {
                 );
                 self.change()?
             }
+            Act::ThemeLink if p == Page::Themes => {
+                self.s.theme_link = Some(!self.s.linked());
+                records::log(&self.root, &format!("挂架与设置联动={}", self.s.linked()));
+                self.change()?
+            }
+            Act::CurrentTheme if p == Page::Themes => {
+                let (group, page) = desk::theme_location(self.s.theme);
+                return self.action(Act::Series(group, page));
+            }
+            Act::Series(group, page) if p == Page::Themes && group <= desk::ALL_SERIES => {
+                self.ui.series = group;
+                self.ui.index = if group == desk::SOLAR_TERMS { page.min(1) } else { 0 };
+                self.ui.hot = Act::None;
+                self.paint()?
+            }
             Act::Theme(i) if i < MATERIALS.len() => {
-                records::log(&self.root, &format!("切换全局材质 {} → {}", MATERIALS[self.s.theme].0, MATERIALS[i].0));
+                records::log(
+                    &self.root,
+                    &format!("切换全局材质 {} → {}", MATERIALS[self.s.theme].key, MATERIALS[i].key),
+                );
                 self.s.theme = i;
                 self.change()?
             }
@@ -5619,6 +5650,11 @@ impl App {
             Act::Preferences(i) => return self.preference_page(i),
             Act::SettingResult(i) => {
                 if let Some(&(tab, act, _)) = desk::settings_matches(&self.ui.query).get(i) {
+                    if act == Act::Go(Page::Themes) {
+                        let (group, page) = desk::find_series(&self.ui.query);
+                        self.open(Page::Themes)?;
+                        return self.action(Act::Series(group, page));
+                    }
                     self.preference_page(tab)?;
                     self.ui.setting_focus = act;
                     self.paint()?
@@ -9091,6 +9127,53 @@ impl App {
             }
             return self.paint();
         }
+        if self.ui.page == Page::Themes && self.down.is_none() && !ctrl {
+            match k {
+                27 | 8 if self.ui.series != desk::ALL_SERIES => return self.action(Act::Series(desk::ALL_SERIES, 0)),
+                33 | 34 if self.ui.series == desk::SOLAR_TERMS => {
+                    return self.action(Act::Series(desk::SOLAR_TERMS, k - 33))
+                }
+                13 | 32
+                    if matches!(self.ui.hot, Act::Theme(_) | Act::Series(..) | Act::ThemeLink | Act::CurrentTheme) =>
+                {
+                    return self.action(self.ui.hot)
+                }
+                9 | 37..=40 => {
+                    // 键盘预览沿用真实卡片顺序，不会自动保存或越过当前页。
+                    let overview = self.ui.series == desk::ALL_SERIES;
+                    let choices: Vec<_> = self
+                        .ui
+                        .hits
+                        .iter()
+                        .filter_map(|(_, a)| match a {
+                            // 基础材质按钮独立于四列系列网格，只在 Tab 顺序中参与导航。
+                            Act::Series(group, _) if overview && (*group != 0 || k == 9) => Some(*a),
+                            Act::Theme(_) => Some(*a),
+                            _ => None,
+                        })
+                        .collect();
+                    if !choices.is_empty() {
+                        let cols = if choices.len() == 4 { 2 } else { 4 };
+                        let step = match k {
+                            9 if shift => -1,
+                            37 => -1,
+                            38 => -cols,
+                            40 => cols,
+                            _ => 1,
+                        };
+                        let next = choices
+                            .iter()
+                            .position(|&a| a == self.ui.hot)
+                            .map_or(if step < 0 { choices.len() - 1 } else { 0 }, |at| {
+                                (at as i32 + step).rem_euclid(choices.len() as i32) as usize
+                            });
+                        self.ui.hot = choices[next];
+                        return self.paint();
+                    }
+                }
+                _ => (),
+            }
+        }
         if self.ui.page == Page::Pins && ctrl && k == 65 {
             return self.pin_panel_action(Act::PinOp(2));
         }
@@ -9690,6 +9773,14 @@ impl App {
                 _ => {}
             }
             return Ok(());
+        }
+        if self.ui.page == Page::Themes
+            && self.ui.series == desk::SOLAR_TERMS
+            && self.down.is_none()
+            && m.message == WM_MOUSEWHEEL
+        {
+            let page = usize::from(((m.wParam >> 16) as i16) < 0);
+            return if page == self.ui.index { Ok(()) } else { self.action(Act::Series(desk::SOLAR_TERMS, page)) };
         }
         if self.ui.page == Page::Storage && m.message == WM_MOUSEWHEEL {
             return self.disk_action(Act::Disk(if (m.wParam >> 16) as i16 > 0 { 65 } else { 66 }));

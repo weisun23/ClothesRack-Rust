@@ -15,9 +15,17 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
-## What's new in [4.4.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.4.0)
+## What's new in [4.5.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.5.0)
 
 Upgrade through Settings or run the installer above. Your records, shortcuts and startup preference carry over.
+
+- Open **Materials** to explore 12 collections with 76 designs, including all 12 Chinese zodiac animals and 24 solar terms. **Essentials** keeps the 16 original styles available. All 92 work offline.
+- Open a collection, hover over a card to preview it, then click to apply it across scenes. Select the current style at the top of the gallery to find it again. Press **Esc** to go back.
+- **Link panel** matches the sidebar, buttons and toolbox to your rack. Turn it off to restore your previous accent. Dark mode and light mode remain independent. The app keeps a manual accent on upgrade.
+
+![Theme collections in the native Windows panel](docs/images/en-materials.png)
+
+## More ways to use the rack
 
 - Pin the rack open and click through the empty space around it. Export selected items with **Ctrl+S** or group similar pictures. In Materials, preview a custom cord with different colors, widths, curves, textures and clips.
 - Use **Trim recording** to keep multiple segments or cut a section from the middle. The green bars show which segments will be exported. Select the cover frame on the timeline and fine-tune it with the arrow keys. Masks cover all frames, including the cover image, and leave the audio intact.

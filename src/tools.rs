@@ -954,7 +954,7 @@ impl Toolbox {
                     2 => true,
                     _ => dark_mode(s.appearance),
                 },
-                style: (s.accent, s.font_scale, s.compact_panel),
+                style: (s.panel_ink(s.theme), s.font_scale, s.compact_panel),
                 group: 0,
                 query: String::new(),
                 list: vec![],
@@ -1112,7 +1112,7 @@ impl Toolbox {
             _ => dark_mode(s.appearance),
         };
         self.recover = s.tool_recovery;
-        let style = (s.accent, s.font_scale, s.compact_panel);
+        let style = (s.panel_ink(s.theme), s.font_scale, s.compact_panel);
         if self.dark != dark
             || self.favorites != s.favorite_tools
             || self.common != s.common_tools

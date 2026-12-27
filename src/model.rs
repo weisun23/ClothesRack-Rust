@@ -8,25 +8,123 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
+/// 挂架、样卡和设置面板共用颜色。深色用于白字底，绳色和点缀色用于挂件。
+#[derive(Clone, Copy)]
+pub struct Material {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub ink: u32,
+    pub cord: u32,
+    pub trim: u32,
+}
+
 // 主题编号已随配置和迁移包持久化，按末尾追加，展示顺序由外观页单独控制。
-pub const MATERIALS: [(&str, &str); 17] = [
-    ("classic", "经典银灰"),
-    ("linen", "棉麻木夹"),
-    ("porcelain", "奶白轻盈"),
-    ("color", "柔彩日常"),
-    ("graphite", "石墨金属"),
-    ("wood", "实木圆杆"),
-    ("steel", "不锈钢圆管"),
-    ("rainbow", "彩虹拱线"),
-    ("frost", "磨砂玻璃"),
-    ("acrylic", "透明亚克力"),
-    ("walnut", "深胡桃木"),
-    ("custom", "自定义绳线"),
-    ("lantern", "暖光灯串"),
-    ("sakura", "樱花藤蔓"),
-    ("marine", "海盐编绳"),
-    ("starlight", "月夜星河"),
-    ("spring", "新春纳福"),
+pub const MATERIALS: [Material; 92] = [
+    // 基础材质
+    Material { key: "classic", name: "经典银灰", ink: 0xff385577, cord: 0xffa9bccb, trim: 0xfff5fbff },
+    Material { key: "linen", name: "棉麻木夹", ink: 0xff855229, cord: 0xffd89853, trim: 0xffffd59b },
+    Material { key: "porcelain", name: "奶白轻盈", ink: 0xff785847, cord: 0xffe5d9c4, trim: 0xfffffdf4 },
+    Material { key: "color", name: "柔彩日常", ink: 0xff656097, cord: 0xff92aed0, trim: 0xffeba9ac },
+    Material { key: "graphite", name: "石墨金属", ink: 0xff324050, cord: 0xff435366, trim: 0xff9baebf },
+    Material { key: "wood", name: "实木圆杆", ink: 0xff7a462c, cord: 0xffbc743a, trim: 0xffffd490 },
+    Material { key: "steel", name: "不锈钢圆管", ink: 0xff3e5f78, cord: 0xffa8bfd2, trim: 0xffeef9ff },
+    Material { key: "rainbow", name: "彩虹拱线", ink: 0xff6553a1, cord: 0xffa781e9, trim: 0xffff9173 },
+    Material { key: "frost", name: "磨砂玻璃", ink: 0xff316484, cord: 0xff70abbe, trim: 0xffe1faff },
+    Material { key: "acrylic", name: "透明亚克力", ink: 0xff206d6a, cord: 0xff6abdb3, trim: 0xffd8fffa },
+    Material { key: "walnut", name: "深胡桃木", ink: 0xff5c3829, cord: 0xff955835, trim: 0xffdb9a65 },
+    Material { key: "custom", name: "自定义绳线", ink: 0xff32596d, cord: 0xff24897f, trim: 0xffa8ede8 },
+    Material { key: "lantern", name: "暖光灯串", ink: 0xff895021, cord: 0xffbd8247, trim: 0xffffce88 },
+    Material { key: "sakura", name: "樱花藤蔓", ink: 0xff944361, cord: 0xff759c62, trim: 0xffef879e },
+    Material { key: "marine", name: "海盐编绳", ink: 0xff126071, cord: 0xff107b90, trim: 0xff76d4cf },
+    Material { key: "starlight", name: "月夜星河", ink: 0xff4f4387, cord: 0xff7265b5, trim: 0xffffd789 },
+    // 新春特辑
+    Material { key: "spring", name: "新春纳福", ink: 0xffb51d2d, cord: 0xffd7212f, trim: 0xffffc452 },
+    Material { key: "koi", name: "锦鲤迎春", ink: 0xffb31e32, cord: 0xfff04527, trim: 0xffffd653 },
+    Material { key: "plum", name: "梅开五福", ink: 0xff98234c, cord: 0xffc7436c, trim: 0xffffbf8b },
+    Material { key: "ingot", name: "金玉满堂", ink: 0xff913527, cord: 0xffcd2c2e, trim: 0xfff9c445 },
+    // 十二生肖
+    Material { key: "rat", name: "子鼠探春", ink: 0xff524477, cord: 0xff8673bd, trim: 0xfff7b8b1 },
+    Material { key: "ox", name: "丑牛耕福", ink: 0xff784536, cord: 0xffb1664a, trim: 0xffffd67b },
+    Material { key: "tiger", name: "寅虎生威", ink: 0xffa0401a, cord: 0xffe57721, trim: 0xff543346 },
+    Material { key: "rabbit", name: "卯兔望月", ink: 0xffa93464, cord: 0xffd7588d, trim: 0xffffe9a3 },
+    Material { key: "dragon", name: "辰龙腾云", ink: 0xff126457, cord: 0xff158675, trim: 0xffffd172 },
+    Material { key: "snake", name: "巳蛇衔珠", ink: 0xff356729, cord: 0xff7eae46, trim: 0xfff7dd69 },
+    Material { key: "horse", name: "午马逐风", ink: 0xff9d3625, cord: 0xffd95327, trim: 0xffffbe65 },
+    Material { key: "goat", name: "未羊如意", ink: 0xff7d5036, cord: 0xffc48e61, trim: 0xffffe5ae },
+    Material { key: "monkey", name: "申猴摘桃", ink: 0xff873b27, cord: 0xffb95c35, trim: 0xffffba79 },
+    Material { key: "rooster", name: "酉鸡报晓", ink: 0xff9f2430, cord: 0xffda3731, trim: 0xffffd365 },
+    Material { key: "dog", name: "戌狗守岁", ink: 0xff815026, cord: 0xffdd8a30, trim: 0xfffff3c8 },
+    Material { key: "pig", name: "亥猪迎喜", ink: 0xffa13651, cord: 0xffea6f87, trim: 0xffffc374 },
+    // 二十四节气
+    Material { key: "lichun", name: "立春·抽芽", ink: 0xff326724, cord: 0xff68a549, trim: 0xfff9da63 },
+    Material { key: "yushui", name: "雨水·新霁", ink: 0xff136578, cord: 0xff2897af, trim: 0xff92edee },
+    Material { key: "jingzhe", name: "惊蛰·初雷", ink: 0xff5f4b89, cord: 0xff9075b9, trim: 0xffffc453 },
+    Material { key: "chunfen", name: "春分·纸鸢", ink: 0xff9d3653, cord: 0xffe56766, trim: 0xff75cfc5 },
+    Material { key: "qingming", name: "清明·柳色", ink: 0xff246248, cord: 0xff439170, trim: 0xffbfe575 },
+    Material { key: "guyu", name: "谷雨·新茶", ink: 0xff4e6b24, cord: 0xff89a936, trim: 0xfff2cf70 },
+    Material { key: "lixia", name: "立夏·青蛙", ink: 0xff146944, cord: 0xff31a865, trim: 0xfffce17e },
+    Material { key: "xiaoman", name: "小满·麦青", ink: 0xff80601c, cord: 0xff9dba4e, trim: 0xffffd96d },
+    Material { key: "mangzhong", name: "芒种·金穗", ink: 0xff935212, cord: 0xffd79225, trim: 0xffffe98b },
+    Material { key: "xiazhi", name: "夏至·向阳", ink: 0xffa04c15, cord: 0xfffca321, trim: 0xffffe675 },
+    Material { key: "xiaoshu", name: "小暑·荷风", ink: 0xff0d695c, cord: 0xff1da595, trim: 0xffff96b0 },
+    Material { key: "dashu", name: "大暑·冰瓜", ink: 0xffb32946, cord: 0xffe95669, trim: 0xff65bd73 },
+    Material { key: "liqiu", name: "立秋·梧叶", ink: 0xff945016, cord: 0xffe08828, trim: 0xffffbf54 },
+    Material { key: "chushu", name: "处暑·流萤", ink: 0xff264d5c, cord: 0xff33797f, trim: 0xfff8ed66 },
+    Material { key: "bailu", name: "白露·凝珠", ink: 0xff346080, cord: 0xff6aa6c0, trim: 0xffe8fafe },
+    Material { key: "qiufen", name: "秋分·桂香", ink: 0xff885614, cord: 0xffe49b30, trim: 0xfffff0a0 },
+    Material { key: "hanlu", name: "寒露·南雁", ink: 0xff425478, cord: 0xff7988aa, trim: 0xfffdaf7d },
+    Material { key: "shuangjiang", name: "霜降·柿红", ink: 0xffac361b, cord: 0xffe55e2c, trim: 0xff93ae57 },
+    Material { key: "lidong", name: "立冬·松果", ink: 0xff584337, cord: 0xff955637, trim: 0xff88b394 },
+    Material { key: "xiaoxue", name: "小雪·初晶", ink: 0xff2d6088, cord: 0xff509bd3, trim: 0xffc9f7ff },
+    Material { key: "daxue", name: "大雪·雪人", ink: 0xff385289, cord: 0xff526fa9, trim: 0xfff18a73 },
+    Material { key: "dongzhi", name: "冬至·汤圆", ink: 0xff943b55, cord: 0xffd45d6d, trim: 0xfffde5b8 },
+    Material { key: "xiaohan", name: "小寒·红莓", ink: 0xff97273d, cord: 0xffd83e52, trim: 0xff6cb696 },
+    Material { key: "dahan", name: "大寒·腊梅", ink: 0xff734427, cord: 0xff936045, trim: 0xffffcc4b },
+    // 节日庆典
+    Material { key: "duanwu", name: "端午粽香", ink: 0xff176048, cord: 0xff309265, trim: 0xffe2c874 },
+    Material { key: "mid-autumn", name: "桂月中秋", ink: 0xff494286, cord: 0xff6a5cb6, trim: 0xffffd364 },
+    Material { key: "xmas", name: "雪夜圣诞", ink: 0xff12624e, cord: 0xff188266, trim: 0xffed4a50 },
+    Material { key: "pumpkin", name: "南瓜夜游", ink: 0xff66367e, cord: 0xff9247a3, trim: 0xffffa337 },
+    // 国漫经典
+    Material { key: "sword", name: "云海飞剑", ink: 0xff1c5879, cord: 0xff297daa, trim: 0xffd2edea },
+    Material { key: "lotus-lamp", name: "青莲宝灯", ink: 0xff186457, cord: 0xff1a927a, trim: 0xffffca66 },
+    Material { key: "fox", name: "玄山灵狐", ink: 0xffa4322a, cord: 0xffda4b37, trim: 0xffffdc97 },
+    Material { key: "lion", name: "锦绣狮舞", ink: 0xffa92427, cord: 0xffe33831, trim: 0xffffc43f },
+    // 日漫物语
+    Material { key: "furin", name: "夏祭风铃", ink: 0xff1a5d83, cord: 0xff3194c3, trim: 0xffff8977 },
+    Material { key: "rail", name: "星轨电车", ink: 0xff354886, cord: 0xff5766b2, trim: 0xfff8b85b },
+    Material { key: "crane", name: "晴空纸鹤", ink: 0xff256785, cord: 0xff339ab6, trim: 0xfff57985 },
+    Material { key: "ramen", name: "海街拉面", ink: 0xff9d3533, cord: 0xffd34531, trim: 0xffffc157 },
+    // 环球动画
+    Material { key: "balloon", name: "浮岛气球", ink: 0xff99345d, cord: 0xffe45675, trim: 0xffffd662 },
+    Material { key: "whale", name: "鲸游云海", ink: 0xff18578b, cord: 0xff3689cb, trim: 0xff7de6dd },
+    Material { key: "castle", name: "奇妙城堡", ink: 0xff6241a2, cord: 0xff885cc7, trim: 0xffffaac7 },
+    Material { key: "rocket", name: "星港火箭", ink: 0xff274a85, cord: 0xff4269ae, trim: 0xfff96748 },
+    // 经典游戏
+    Material { key: "joystick", name: "像素街机", ink: 0xff693a99, cord: 0xff944ae8, trim: 0xff4fe2ec },
+    Material { key: "treasure", name: "幻境宝箱", ink: 0xff74401b, cord: 0xffb4502b, trim: 0xffffc93f },
+    Material { key: "starship", name: "星际战机", ink: 0xff1e507d, cord: 0xff297dc5, trim: 0xfff7675e },
+    Material { key: "handheld", name: "掌上时光", ink: 0xff176459, cord: 0xff35977b, trim: 0xff9adb92 },
+    // 电影光影
+    Material { key: "film", name: "复古放映", ink: 0xff6a4530, cord: 0xff9f6234, trim: 0xffebc182 },
+    Material { key: "slate", name: "银幕开场", ink: 0xff273445, cord: 0xff415369, trim: 0xffe1e7eb },
+    Material { key: "western", name: "落日西部", ink: 0xff893520, cord: 0xffc6502b, trim: 0xfffdbc4b },
+    Material { key: "neon", name: "霓虹雨巷", ink: 0xff783492, cord: 0xffb44fd9, trim: 0xff46e8f2 },
+    // 绘画风格
+    Material { key: "ink", name: "水墨远山", ink: 0xff344c55, cord: 0xff5d7881, trim: 0xffd7e4da },
+    Material { key: "oils", name: "油彩星夜", ink: 0xff2d4589, cord: 0xff3a66b8, trim: 0xffffd344 },
+    Material { key: "watercolor", name: "水彩花束", ink: 0xffa23866, cord: 0xffd75c81, trim: 0xff6ac8b6 },
+    Material { key: "collage", name: "几何拼贴", ink: 0xff274898, cord: 0xff3466c3, trim: 0xffffc443 },
+    // 材质质感
+    Material { key: "blue-china", name: "青花瓷韵", ink: 0xff1c4b97, cord: 0xff2c69bb, trim: 0xffe3f5ff },
+    Material { key: "amber", name: "琥珀流金", ink: 0xff894117, cord: 0xffcc681f, trim: 0xffffc545 },
+    Material { key: "jade", name: "翡翠玉环", ink: 0xff115f4f, cord: 0xff15916a, trim: 0xff96f3bd },
+    Material { key: "crystal", name: "切面水晶", ink: 0xff5d3b9f, cord: 0xff8466d1, trim: 0xff79e3f5 },
+    // 经典配色
+    Material { key: "coast", name: "蓝白海岸", ink: 0xff135088, cord: 0xff1676bc, trim: 0xfff5fbff },
+    Material { key: "onyx", name: "黑金典藏", ink: 0xff252737, cord: 0xff202230, trim: 0xffeeb653 },
+    Material { key: "matcha", name: "抹茶奶绿", ink: 0xff46642c, cord: 0xff709a57, trim: 0xffffe6b9 },
+    Material { key: "berry", name: "莓果撞色", ink: 0xff9b2856, cord: 0xffdf3772, trim: 0xff47c8cd },
 ];
 /// 春节绳线沿用普通柔性挂点，编号在已有材质后追加。
 pub const SPRING: usize = 16;
@@ -524,6 +622,9 @@ pub struct State {
     pub trash_days: u32,
     pub disk_limit_mb: u64,
     pub accent: u32,
+    /// 旧配置未指定联动时，保留手选强调色，默认配色则跟随挂架。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_link: Option<bool>,
     pub font_scale: i32,
     pub compact_panel: bool,
     pub rack_focus: bool,
@@ -680,6 +781,7 @@ impl Default for State {
             trash_days: 0,
             disk_limit_mb: 0,
             accent: 0,
+            theme_link: None,
             font_scale: 100,
             compact_panel: false,
             rack_focus: false,
@@ -740,6 +842,30 @@ pub const SHORTCUTS: [(&str, usize); 24] = [
     ("屏幕录制", 23),
 ];
 impl State {
+    /// 手动设置优先于旧版默认值，不改写用户之前的强调色。
+    pub fn linked(&self) -> bool {
+        self.theme_link.unwrap_or(self.accent == 0)
+    }
+
+    /// 预览只传入当前看到的材质，主界面之外的图片和标注沿用原始配色。
+    pub fn panel_ink(&self, id: usize) -> u32 {
+        if self.linked() {
+            self.theme_ink(id)
+        } else {
+            self.accent
+        }
+    }
+
+    /// 跟随挂架试色时也要能预览未保存的开关。
+    pub fn theme_ink(&self, id: usize) -> u32 {
+        if id == 11 {
+            // 自定义绳色允许近白，压暗到白字按钮仍能看清。
+            let shade = ((self.line_color & 0x00fcfcfc) >> 2) + ((self.line_color & 0x00f8f8f8) >> 3);
+            return 0xff000000 | shade;
+        }
+        MATERIALS[id].ink
+    }
+
     /// 滑动、数值录入与恢复默认共用同一组上下限。
     pub fn flag(&mut self, i: usize) -> &mut bool {
         let s = self;
@@ -1543,7 +1669,7 @@ impl State {
 
         s.zoom = ((num("ImageHoverScale", 1.1) - 1.) * 100.).round() as i32;
         s.preview = num("HoverPreviewScreenPercent", 80.) as i32;
-        s.theme = MATERIALS.iter().position(|(id, _)| Some(*id) == v["Theme"].as_str()).unwrap_or(0);
+        s.theme = MATERIALS.iter().position(|style| Some(style.key) == v["Theme"].as_str()).unwrap_or(0);
         s.shortcut_mod = num("HotkeyModifiers", 3.) as i32 as u32;
         s.shortcut_key = num("HotkeyVirtualKey", 84.) as i32 as u32;
         s.capture_mod = num("CaptureModifiers", 3.) as u32;
@@ -1837,6 +1963,7 @@ impl State {
             recording_key,
             use_file_date,
             accent,
+            theme_link,
             font_scale,
             compact_panel,
             rack_focus,
@@ -1940,7 +2067,10 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
         13 => 155.,
         14 => 180.,
         15 => 130.,
-        SPRING => 150.,
+        SPRING..=31 => 150.,
+        32..=55 => 136.,
+        72..=79 => 114.,
+        84..=87 => 88.,
         _ => 200.,
     };
     limit * (1. - (-dy.max(0.) / 220.).exp())
@@ -2401,11 +2531,26 @@ mod tests {
             let imported = State::default().with_preferences(s.preferences()).unwrap();
             assert_eq!(imported.theme, theme);
         }
-        assert_eq!(MATERIALS[SPRING], ("spring", "新春纳福"));
+        assert_eq!((MATERIALS[SPRING].key, MATERIALS[SPRING].name), ("spring", "新春纳福"));
         assert_eq!(State::default().theme, 0);
         let mut invalid = State { theme: MATERIALS.len(), ..State::default() };
         assert!(invalid.validate().is_err());
     }
+    #[test]
+    fn linked_palette_keeps_manual_accents_and_survives_migration() {
+        let mut old: State = serde_json::from_str(r#"{"theme":16}"#).unwrap();
+        assert!(old.linked());
+        assert_eq!(old.panel_ink(SPRING), MATERIALS[SPRING].ink);
+        old.accent = crate::desk::ACCENTS[1].1;
+        assert!(!old.linked(), "旧版手选强调色应继续有效");
+        old.theme_link = Some(true);
+        let mut imported = State::default().with_preferences(old.preferences()).unwrap();
+        assert_eq!(imported.panel_ink(24), MATERIALS[24].ink);
+        assert_eq!(imported.accent, old.accent);
+        imported.theme_link = Some(false);
+        assert_eq!(imported.panel_ink(24), old.accent);
+    }
+
     #[test]
     fn motion() {
         for i in 0..MATERIALS.len() {

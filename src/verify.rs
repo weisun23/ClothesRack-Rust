@@ -970,7 +970,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             legacy.rack().rods.len(),
             legacy.images.len(),
             legacy.texts.len(),
-            MATERIALS[legacy.theme].1
+            MATERIALS[legacy.theme].name
         )?;
     }
     app.timer(PULSE, 85);
@@ -1141,7 +1141,6 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         }
         if page == Page::Themes {
             let h = app.theme_rack.ok_or_else(|| io::Error::other("材质预览窗未建立"))?;
-            let before = app.s.theme;
             let bounds = pos(h);
             let area = pos(app.h);
             let work = screen(area.x + area.w / 2, area.y + area.h / 2, true).0;
@@ -1151,48 +1150,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
                     && (area.y - work.y < 80 || bounds.y + bounds.h <= area.y),
                 "挂架预览须可见、穿透且优先位于主窗上方",
             )?;
-            let mut cards = Vec::new();
-            for i in 0..MATERIALS.len() {
-                let card = app
-                    .ui
-                    .hits
-                    .iter()
-                    .find(|(_, a)| *a == Act::Theme(i))
-                    .ok_or_else(|| io::Error::other("材质入口未显示"))?
-                    .0;
-                assert_ok(!cards.iter().any(|r: &Area| r.hit(card.x + 1, card.y + 1)), "材质选项重叠")?;
-                cards.push(card);
-                let (x, y) = (card.x + card.w / 2, card.y + card.h / 2);
-                app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, x, y)?;
-                assert_ok(
-                    app.ui.hot == Act::Theme(i) && app.s.theme == before && records::load(&root)?.theme == before,
-                    "悬停材质改变了配置",
-                )?;
-            }
-            for i in [5, 12, 13, 14, 15, model::SPRING] {
-                let card = cards[i];
-                for message in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
-                    app.mouse(
-                        &MSG { hwnd: app.h, message, ..unsafe { zeroed() } },
-                        card.x + card.w / 2,
-                        card.y + card.h / 2,
-                    )?;
-                }
-                assert_ok(
-                    records::load(&root)?.theme == i && unsafe { IsWindowVisible(h) != 0 },
-                    "点击材质后预览消失或未保存",
-                )?;
-            }
-            app.ui.hot = Act::None;
-            app.paint()?;
-            app.frame.as_ref().unwrap().save(&root.join("新春材质.png"))?;
-            let appearance = app.s.appearance;
-            app.s.appearance = 1;
-            app.paint()?;
-            app.frame.as_ref().unwrap().save(&root.join("深色材质.png"))?;
-            app.s.appearance = appearance;
-            app.action(Act::Theme(before))?;
-            writeln!(report, "通过 {} 种材质真实挂架预览、悬停不写盘、点击与升级编号复核", MATERIALS.len())?;
+            verify_gallery(&mut app, &root, &mut report)?;
         } else {
             assert_ok(app.theme_rack.is_none(), "离开外观后仍有预览窗口")?;
         }
@@ -1441,6 +1399,14 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
                 app.frame.as_ref().unwrap().save(&root.join(format!("en-settings-{i}.png")))?;
             }
         }
+        if page == Page::Themes {
+            let scale = app.s.font_scale;
+            app.s.font_scale = 115;
+            app.action(Act::Series(3, 1))?;
+            app.frame.as_ref().unwrap().save(&root.join("en-terms.png"))?;
+            app.s.font_scale = scale;
+            app.action(Act::Series(desk::ALL_SERIES, 0))?;
+        }
         if page == Page::Tools {
             app.toolbox.as_ref().unwrap().snapshot(&root.join("en-tools.png"))?;
             app.toolbox = None;
@@ -1520,7 +1486,8 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     // 另存单杆与三杆实际帧，使用合成挂件，核对顶部锚点和前后层级。
     let all_rows = app.s.rack().rods.clone();
     app.s.rack_mut().rods.truncate(1);
-    for (id, (key, _)) in MATERIALS.iter().enumerate().filter(|(i, _)| matches!(*i, 1 | 12..=15 | model::SPRING)) {
+    for (id, style) in MATERIALS.iter().enumerate().filter(|(i, _)| matches!(*i, 1 | 12..=15 | model::SPRING)) {
+        let key = style.key;
         app.s.theme = id;
         app.paint()?;
         app.frame.as_ref().unwrap().save(&root.join(format!("single-{key}.png")))?;
@@ -1544,8 +1511,15 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             assert_ok(decorated == records::fingerprint(app.frame.as_ref().unwrap()), "关闭极简后未恢复春节主题")?;
         }
     }
+    app.s.rack_mut().rods[0].items = sample.into_iter().take(2).collect();
+    for (id, style) in MATERIALS.iter().enumerate().skip(model::SPRING + 1) {
+        app.s.theme = id;
+        app.paint()?;
+        app.frame.as_ref().unwrap().save(&root.join(format!("single-{}.png", style.key)))?;
+    }
     app.s.rack_mut().rods = all_rows;
-    for (id, (key, _)) in MATERIALS.iter().enumerate() {
+    for (id, style) in MATERIALS.iter().enumerate() {
+        let key = style.key;
         app.s.theme = id;
         app.paint()?;
         app.frame.as_ref().unwrap().save(&root.join(format!("rack-{key}.png")))?;
@@ -1593,9 +1567,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.fit_height(false);
         app.paint()?;
     }
-    writeln!(report, "通过 五款绳线的单杆和多杆切换、杆名命中及缩略图锚点复核")?;
+    writeln!(report, "通过 全系列绳线的单杆和多杆切换、杆名命中及缩略图锚点复核")?;
     // 用同一组挂件与相同位移比较各材质，最后保留彩虹供后面的拖放验收。
-    for id in [1, 12, 13, 14, 15, model::SPRING, 7] {
+    for id in [1, 12, 13, 14, 15, model::SPRING, 22, 42, 72, 85, 7] {
         app.s.theme = id;
         app.ui.pull = 0.;
         app.fit_height(true);
@@ -1611,7 +1585,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         writeln!(
             report,
             "{}三杆九图 90 次绘制及提交耗时，中位数 {} µs，P95 {} µs，工作集与私有提交量 KiB {:?}",
-            MATERIALS[id].1,
+            MATERIALS[id].name,
             times[45],
             times[85],
             memory()
@@ -2083,6 +2057,167 @@ fn verify_retention(app: &mut App, root: &Path, report: &mut fs::File) -> io::Re
     app.save_pins();
     app.timer(CLEAN, 0);
     writeln!(report, "通过 图片与文字保留规则实际点击、预计数量、门槛、取消、重读、导入关闭、固定贴图重启保护、收起清理与撤销，原图逐字节保留")
+}
+
+/// 真实桌面与持久化验证使用同一批合成资料，覆盖鼠标、键盘、筛选、旧编号和配色回退。
+fn verify_gallery(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let h = app.theme_rack.ok_or_else(|| io::Error::other("材质预览窗未建立"))?;
+    let (before, link, accent, mode) = (app.s.theme, app.s.theme_link, app.s.accent, app.s.appearance);
+    let old_tab = app.ui.preferences;
+    let win = pos(app.h);
+    let point = |app: &App, a| -> io::Result<Area> {
+        let r =
+            app.ui.hits.iter().find(|(_, v)| *v == a).ok_or_else(|| io::Error::other(format!("找不到样卡 {a:?}")))?.0;
+        assert_ok(hit(&app.ui.hits, r.x + r.w / 2, r.y + r.h / 2) == a, "样卡命中错误")?;
+        Ok(r)
+    };
+    let click = |app: &mut App, act| -> io::Result<()> {
+        let r = point(app, act)?;
+        for message in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            app.mouse(&MSG { hwnd: app.h, message, ..unsafe { zeroed() } }, r.x + r.w / 2, r.y + r.h / 2)?;
+        }
+        Ok(())
+    };
+    let snap = |app: &mut App, name: &str| -> io::Result<()> {
+        app.ui.hot = Act::None;
+        app.paint()?;
+        app.frame.as_ref().unwrap().save(&root.join(format!("{name}.png")))
+    };
+    let back = Act::Series(desk::ALL_SERIES, 0);
+    app.s.theme_link = Some(true);
+    app.save()?;
+    let unchanged = fs::read(root.join("state.json"))?;
+    let mut visited = 0;
+    for (group, &(label, themes)) in desk::SERIES.iter().enumerate() {
+        let page = if themes.contains(&before) { desk::theme_location(before).1 } else { 0 };
+        click(app, Act::Series(group, page))?;
+        let mut cards = Vec::new();
+        let pages = if group == 3 { 2 } else { 1 };
+        for page in 0..pages {
+            if pages > 1 {
+                let delta = if page == 0 { 120i16 } else { -120 };
+                app.mouse(
+                    &MSG {
+                        hwnd: app.h,
+                        message: WM_MOUSEWHEEL,
+                        wParam: (delta as u16 as usize) << 16,
+                        ..unsafe { zeroed() }
+                    },
+                    210,
+                    200,
+                )?;
+                assert_ok(app.ui.index == page, "节气滚轮切页失败")?;
+            }
+            cards.clear();
+            snap(app, &format!("系列-{label}-{page}"))?;
+            for &i in themes.iter().filter(|&&id| desk::theme_location(id).1 == page) {
+                let card = point(app, Act::Theme(i))?;
+                assert_ok(!cards.iter().any(|r: &Area| r.hit(card.x + 1, card.y + 1)), "材质选项重叠")?;
+                cards.push(card);
+                let (x, y) = (card.x + card.w / 2, card.y + card.h / 2);
+                app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, x, y)?;
+                assert_ok(
+                    app.ui.hot == Act::Theme(i)
+                        && app.ui.shown_theme(&app.s) == i
+                        && app.s.theme == before
+                        && records::load(root)?.theme == before
+                        && pos(app.h) == win,
+                    "悬停材质错误、改变了配置或移动了窗口",
+                )?;
+                visited += 1;
+            }
+        }
+        app.key(27)?;
+        assert_ok(app.ui.series == desk::ALL_SERIES && app.ui.page == Page::Themes, "Esc 未回到系列页")?;
+    }
+    assert_ok(visited == MATERIALS.len() && unchanged == fs::read(root.join("state.json"))?, "漏验材质或浏览写盘")?;
+    for i in 0..MATERIALS.len() {
+        let (series, page) = desk::theme_location(i);
+        if app.ui.series != series {
+            if app.ui.series != desk::ALL_SERIES {
+                click(app, back)?;
+            }
+            click(app, Act::Series(series, 0))?;
+        }
+        if app.ui.index != page {
+            click(app, Act::Series(series, page))?;
+        }
+        click(app, Act::Theme(i))?;
+        assert_ok(records::load(root)?.theme == i && unsafe { IsWindowVisible(h) != 0 }, "点击材质后预览消失或未保存")?;
+    }
+    click(app, back)?;
+    click(app, Act::Series(3, 0))?;
+    app.key(34)?;
+    app.key(9)?;
+    app.key(39)?;
+    assert_ok(app.ui.hot == Act::Theme(45), "键盘翻页未选到秋冬第二款")?;
+    app.key(13)?;
+    click(app, back)?;
+    click(app, Act::CurrentTheme)?;
+    assert_ok((app.ui.series, app.ui.index, app.s.theme) == (3, 1, 45), "当前主题定位错误")?;
+    let old_font = app.s.font_scale;
+    app.s.appearance = 1;
+    app.s.font_scale = 115;
+    snap(app, "深色节气")?;
+    app.s.font_scale = old_font;
+    app.s.appearance = 0;
+    click(app, back)?;
+    click(app, Act::Series(2, 0))?;
+    click(app, Act::Theme(24))?;
+    snap(app, "生肖材质")?;
+    click(app, back)?;
+    click(app, Act::Series(1, 0))?;
+    click(app, Act::Theme(model::SPRING))?;
+    snap(app, "新春材质")?;
+    click(app, back)?;
+    snap(app, "主题总览")?;
+    click(app, Act::Sidebar)?;
+    snap(app, "折叠主题")?;
+    click(app, Act::Sidebar)?;
+    app.s.appearance = 1;
+    snap(app, "深色材质")?;
+    app.s.appearance = 0;
+    app.s.accent = desk::ACCENTS[2].1;
+    click(app, Act::ThemeLink)?;
+    assert_ok(!records::load(root)?.linked() && app.s.panel_ink(24) == desk::ACCENTS[2].1, "关闭联动未恢复手动色")?;
+    click(app, Act::ThemeLink)?;
+    assert_ok(records::load(root)?.linked() && app.s.accent == desk::ACCENTS[2].1, "开启联动覆盖了手动色")?;
+    app.ui.preferences = 0;
+    app.open(Page::Settings)?;
+    app.s.accent = accent;
+    snap(app, "新春设置")?;
+    click(app, Act::Visual)?;
+    snap(app, "跟随挂架配色")?;
+    app.key(27)?;
+    // 从搜索进入是独立路径，不允许沿用设置结果的分页偏移。
+    app.ui.query = "霜降".into();
+    app.ui.index = 0;
+    app.paint()?;
+    let result = desk::settings_matches(&app.ui.query)
+        .iter()
+        .position(|row| row.1 == Act::Go(Page::Themes))
+        .ok_or_else(|| io::Error::other("未找到节气设置"))?;
+    click(app, Act::SettingResult(result))?;
+    assert_ok(
+        app.ui.page == Page::Themes && app.ui.series == 3 && app.ui.index == 1 && app.s.theme == model::SPRING,
+        "设置搜索未定位秋冬或更改了选择",
+    )?;
+    let _ = point(app, Act::Theme(49))?;
+    click(app, Act::MinimalRack)?;
+    snap(app, "极简节气")?;
+    click(app, Act::MinimalRack)?;
+    app.open(Page::Settings)?;
+    app.s.theme = 24;
+    app.s.appearance = 1;
+    snap(app, "生肖深色设置")?;
+    app.ui.preferences = old_tab;
+    (app.s.theme, app.s.theme_link, app.s.accent, app.s.appearance) = (before, link, accent, mode);
+    app.save()?;
+    app.open(Page::Themes)?;
+    writeln!(
+        report,
+        "通过 {visited} 种材质真实预览、悬停不写盘、逐款点击写盘、键盘和滚轮翻页、定位、设置联动和手动色回退"
+    )
 }
 
 /// 使用不同的旧版坐标，从真实菜单命中区切页，验证主窗口和独立预览的几何关系。
@@ -3427,7 +3562,8 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     app.s.rack_mut().place(file.clone(), 0, 2);
     let current = app.s.rack().rods[0].items.clone();
     assert_ok(current.len() == 3 && current.iter().all(|it| !app.s.can_recycle(root, it)), "清空样本不安全")?;
-    for (theme, (key, _)) in MATERIALS.iter().enumerate() {
+    for (theme, style) in MATERIALS.iter().enumerate() {
+        let key = style.key;
         app.s.theme = theme;
         app.paint()?;
         let w = app.area.w as f32 / app.dpi;

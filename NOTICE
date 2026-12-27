@@ -7,6 +7,7 @@ Copyright (c) 2026 Alejandro Buján
 
 源代码采用 MIT 许可，全文见 LICENSE。上游对 Tendedero 名称和图标的声明原文保留在下方。
 本项目采用独立的名称和 Windows 版图标，未获上游作者背书。界面示例使用本项目生成的合成资料。
+挂架主题中的生肖、节气、节庆和风格挂饰为本项目原创矢量图案，以项目许可提供。
 应用通过 windows-sys 调用系统接口，使用 serde 和 serde_json 读写配置。
 离线二维码识别使用 quircs，随包保留 Daniel Beer 与 Friedel Ziegelmayer 的许可声明。
 图片工具通过 image-webp 离线读写 WebP 图片，编码采用无损格式。
