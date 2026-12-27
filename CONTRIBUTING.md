@@ -31,6 +31,7 @@ Windows API 的原生导入需要可用的 `dlltool`。已有完整 MinGW-w64 �
 | [src/record.rs](src/record.rs) · [媒体](src/record/media.rs) · [裁剪](src/record/trim.rs) | 范围选择、控制条、音画采集、按需加载系统编码器和时间滑块 |
 | [src/shot.rs](src/shot.rs) · [src/sticky.rs](src/sticky.rs) · [src/demo.rs](src/demo.rs) | 截图操作卡、后台保存、桌面便签和演示图层 |
 | [工具组合](src/tools/flow.rs) · [表格](src/tools/sheet.rs) · [翻译](src/tools/translate.rs) | 本机步骤、OCR 校对、离线词库、逐次联网确认与凭据 |
+| [局域网传输](src/tools/lan.rs) | 手动单次接收、配对确认、清单校验、系统附件检查和中断清理 |
 | [src/desk.rs](src/desk.rs)、[src/paint.rs](src/paint.rs) | 挂架和面板绘制、交互命中、位图处理及二维码解码 |
 | [src/editor.rs](src/editor.rs)、[src/stitch.rs](src/stitch.rs) | 选区、标注、撤销和滚动拼接 |
 | [src/pin.rs](src/pin.rs)、[src/transfer.rs](src/transfer.rs) | 贴图组、恢复及 OLE 拖放 |
@@ -72,12 +73,12 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 
 | 将第二个参数换成 | 覆盖范围 |
 | --- | --- |
-| `--record-test` | 离屏合成窗口、MP4 与 GIF 编解码、时间滑块、裁剪、便签和演示辅助，需要 Windows 媒体组件。不采集真实桌面及音频设备 |
+| `--record-test` | 离屏合成窗口、MP4 与 GIF 编解码、多段时间轴、遮挡、封面、裁剪、便签和冻结对照，需要 Windows 媒体组件。不采集真实桌面及音频设备 |
 | `--panel-test` | 侧边预览、保留规则、面板切换和窗口坐标 |
-| `--ocr-test` | 合成图片的文字识别、译文覆盖和检索，需要本机中文 OCR 语言包 |
+| `--ocr-test` | 多图校对、跨页来源、文字定位、译稿失败保护、覆盖和检索，需要本机中文 OCR 语言包 |
 | `--scroll-test` | 隔离滚动控件和长图拼接 |
-| `--plus-test` | 挂架多选、快捷启动、存储与恢复、截图工程、批注、确认框回车取消、瀑布流与加载 |
-| `--tools-test` | 工具页面、文件预览、标签、独立工具窗口、会话超限保护、连续重绘倒计时和表格往返 |
+| `--plus-test` | 挂架固定与四档缩放下的点击穿透区域、多选、快捷启动、存储与恢复、截图工程、批注、确认框回车取消、瀑布流与加载 |
+| `--tools-test` | 中英文工具页面的输入框范围和按钮命中、文件预览、标签、独立工具窗口、会话超限保护、连续重绘倒计时、步骤编辑、表格往返与局域网双端回环。仅在回环地址监听临时端口 |
 | `--tools-stress` | 多轮开关工具箱、切换和取消任务 |
 | `--stress` | 216 轮窗口、挂架和预览操作 |
 | `--public-test` | **会联网**。专测公开发布页、同版本摘要附件和断点续传，无需 GitHub CLI，不执行安装 |

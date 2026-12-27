@@ -488,6 +488,7 @@ impl App {
         if self.s.rack().bundles.iter().any(|g| g.iter().any(|it| self.ui.rack_selection.contains(it))) {
             menu.push((7, "取消叠放    Ctrl+Shift+G", false))
         }
+        menu.push((8, "导出副本…    Ctrl+S", false));
         menu.extend([(4, "取下所选，保留原件", false), (6, "取消选择    Esc", false)]);
         self.rack_action(popup(self.h, &menu) as usize)
     }
@@ -627,6 +628,21 @@ impl App {
             }
             4 => return self.unmount_set(&picked, None),
             5 => return self.send_items(picked),
+            8 => {
+                let (mut paths, mut texts) = (Vec::new(), Vec::new());
+                for item in &picked {
+                    match item {
+                        Item::Note(_) | Item::Link(_) => texts.push(item.name(&self.s).to_owned()),
+                        Item::File(path) | Item::Image(path) => paths.push(path.clone()),
+                    }
+                }
+                if paths.iter().any(|v| Path::new(v).is_dir())
+                    && !confirm("所选文件夹中的所有子文件也会复制到新目录，继续导出吗？")
+                {
+                    return Ok(());
+                }
+                return self.start_files(paths, files::Task::RackCopy(texts));
+            }
             6 => {
                 self.ui.rack_selection.clear();
                 self.ui.anchor_item = None;

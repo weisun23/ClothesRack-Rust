@@ -120,8 +120,88 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
     }
     Ok(found)
 }
-/// 使用系统证书和代理，不携带本机凭证。下载上限由发布元数据和安装包大小共同限制。
+type Response = io::Result<(Vec<u8>, u64)>;
+
+/// WinHTTP 每一步都有单独的超时。代理、重定向和连接重试叠加时，额外限制连续无进展的时间。
+fn await_http(
+    rx: std::sync::mpsc::Receiver<Response>,
+    cancel: &std::sync::atomic::AtomicBool,
+    stop: &std::sync::atomic::AtomicBool,
+    received: &std::sync::atomic::AtomicU64,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+    idle: std::time::Duration,
+) -> Response {
+    use std::{
+        sync::{atomic::Ordering, mpsc::RecvTimeoutError},
+        time::{Duration, Instant},
+    };
+    let mut last = 0;
+    let mut since = Instant::now();
+    loop {
+        if let Err(err) = active(cancel) {
+            stop.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
+        let value = received.load(Ordering::Relaxed);
+        if value != last {
+            since = Instant::now();
+            last = value;
+            if let Some(visible) = progress {
+                visible.store(value, Ordering::Relaxed);
+            }
+        }
+        let left = idle.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            stop.store(true, Ordering::Relaxed);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "下载长时间无响应"));
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(90))) {
+            Ok(reply) => {
+                active(cancel)?;
+                return reply;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(invalid("更新请求线程中断")),
+        }
+    }
+}
+
 fn public_request(
+    host: &str,
+    path: &str,
+    limit: usize,
+    range: Option<(u64, u64)>,
+    cancel: &std::sync::atomic::AtomicBool,
+    head: bool,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+) -> io::Result<(Vec<u8>, u64)> {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc,
+    };
+    active(cancel)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (host, path) = (host.to_owned(), path.to_owned());
+    let received = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (bytes, signal) = (received.clone(), stop.clone());
+    // 每次请求只写独立内存。取消后由原线程释放系统句柄，迟到的响应不能影响后续进度或文件。
+    thread::Builder::new().name("update-https".into()).spawn(move || {
+        let reply = request_bytes(&host, &path, limit, range, &signal, head, Some(&bytes));
+        let _ = tx.send(reply);
+    })?;
+    await_http(
+        rx,
+        cancel,
+        &stop,
+        &received,
+        progress,
+        std::time::Duration::from_secs(if range.is_some() { 20 } else { 12 }),
+    )
+}
+
+/// 使用系统证书和代理，不携带本机凭证。下载上限由发布元数据和安装包大小共同限制。
+fn request_bytes(
     host: &str,
     path: &str,
     limit: usize,
@@ -140,9 +220,12 @@ fn public_request(
         }
         let mut server = null_mut();
         let mut request = null_mut();
+        active(cancel).inspect_err(|_| {
+            WinHttpCloseHandle(session);
+        })?;
         let result = (|| {
             let retries = 1u32;
-            if WinHttpSetTimeouts(session, 6000, 10000, 12000, 24000) == 0
+            if WinHttpSetTimeouts(session, 5000, 8000, 10000, 18000) == 0
                 || WinHttpSetOption(session, WINHTTP_OPTION_CONNECT_RETRIES, (&retries as *const u32).cast(), 4) == 0
             {
                 return Err(io::Error::last_os_error());
@@ -169,12 +252,16 @@ fn public_request(
                 header
             };
             let (headers, len) = header.as_ref().map_or((null(), 0), |s| (s.as_ptr(), u32::MAX));
+            active(cancel)?;
             if request.is_null()
                 || WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, (&policy as *const u32).cast(), 4) == 0
                 || WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, (&redirect as *const u32).cast(), 4) == 0
                 || WinHttpSendRequest(request, headers, len, null(), 0, 0, 0) == 0
-                || WinHttpReceiveResponse(request, null_mut()) == 0
             {
+                return Err(io::Error::last_os_error());
+            }
+            active(cancel)?;
+            if WinHttpReceiveResponse(request, null_mut()) == 0 {
                 return Err(io::Error::last_os_error());
             }
             let mut code = 0u32;
@@ -316,7 +403,7 @@ fn gh(args: &[&str], cancel: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u
     });
     let start = Instant::now();
     loop {
-        if start.elapsed() > Duration::from_secs(45) || active(cancel).is_err() {
+        if start.elapsed() > Duration::from_secs(25) || active(cancel).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
@@ -806,6 +893,36 @@ mod tests {
         assert!(old.join("保留.txt").exists() && keep.join(NAME).exists() && other.join(NAME).exists());
         assert!(!old.join(NAME).exists());
     }
+    /// 占用中的系统连接即使迟迟不返回，也不能拖住主更新任务或写入下一次进度。
+    #[test]
+    fn stalled_http_does_not_wait_for_system_timeout() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            mpsc::channel,
+        };
+        use std::time::{Duration, Instant};
+        let cancel = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let progress = AtomicU64::new(12);
+        let visible = AtomicU64::new(0);
+        let (sender, receiver) = channel();
+        let since = Instant::now();
+        let err =
+            await_http(receiver, &cancel, &stop, &progress, Some(&visible), Duration::from_millis(90)).unwrap_err();
+        assert!(since.elapsed() < Duration::from_secs(2));
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(visible.load(Ordering::Relaxed), 12);
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(sender.send(Ok((vec![9], 0))).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        let (reply, rx) = channel();
+        reply.send(Ok((vec![42], 0))).unwrap();
+        assert_eq!(
+            await_http(rx, &cancel, &stop, &progress, None, Duration::from_secs(30)).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
     #[test]
     fn cancelled_never_uses_network_or_discards_resume() {
         let cancel = std::sync::atomic::AtomicBool::new(true);

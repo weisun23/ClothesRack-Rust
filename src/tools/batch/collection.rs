@@ -239,7 +239,7 @@ fn classify(path: &Path) -> &'static str {
     }
 }
 
-pub(super) fn run(
+pub(crate) fn run(
     id: usize,
     m: usize,
     paths: &[&str],

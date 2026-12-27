@@ -62,7 +62,8 @@ impl Toolbox {
             c.text(CARDS[id].3, rect(x + 1, 62, available, 26), 13, MUTED, false, false);
             return;
         }
-        let cap = ((available - 38) / 114).clamp(2, 8) as usize;
+        let pitch = if lang::english() { 155 } else { 114 };
+        let cap = ((available - 38) / pitch).clamp(2, 8) as usize;
         let active = self.tabs.iter().position(|&v| v == id).unwrap_or_default();
         let start = active.saturating_sub(cap - 1);
         let width = (available - 36) / cap as i32;
@@ -80,6 +81,9 @@ impl Toolbox {
                     WHITE
                 },
             );
+            if let Some(color) = self.background_color(i) {
+                c.rounded(rect(r.x + r.w - 12, r.y + 5, 8, 8), 4, color)
+            }
             c.text(
                 CARDS[i].2,
                 rect(r.x + 8, r.y, r.w - if i == id { 34 } else { 14 }, 30),
@@ -109,10 +113,25 @@ impl Toolbox {
             }
             Action::Tab(i) => self.select(Some(i)),
             Action::CloseTab => {
-                if (self.draft.dirty || id == 18 && self.docs.iter().any(|v| v.dirty))
-                    && !confirm("关闭此工具标签并放弃其中未保存的输入吗？")
+                if id == 128 {
+                    if self.lan.active() && !confirm("关闭工具并停止局域网传输？") {
+                        return Ok(());
+                    }
+                    self.lan = Default::default();
+                    self.timer(lan::TIMER, 0);
+                }
+                let active = self.job.as_ref().is_some_and(|j| j.tag == self.tag);
+                if (active || self.draft.dirty || id == 18 && self.docs.iter().any(|v| v.dirty))
+                    && !confirm(if active {
+                        "关闭此标签并停止该任务吗？"
+                    } else {
+                        "关闭此工具标签并放弃其中未保存的输入吗？"
+                    })
                 {
                     return Ok(());
+                }
+                if active {
+                    self.cancel();
                 }
                 self.tabs.retain(|t| *t != id);
                 self.select(self.tabs.last().copied());
@@ -255,7 +274,7 @@ impl App {
         }
         Ok(())
     }
-    pub(super) fn pop_out(&mut self) -> io::Result<()> {
+    pub(super) fn pop_out(&mut self, action: Action) -> io::Result<()> {
         if self.detached.len() >= 6 {
             return Err(io::Error::other("最多同时保留 6 个独立工具窗口"));
         }
@@ -264,23 +283,34 @@ impl App {
         if matches!(id, 55 | 56 | 114) && t.clocks[if id == 114 { 2 } else { id - 55 }].start.is_some() {
             return Err(io::Error::other("请先暂停正在运行的计时"));
         }
+        if id == 128 && t.lan.active() {
+            return Err(io::Error::other("连接只保留在当前窗口，请先结束传输"));
+        }
         let mut win = Toolbox::new(self.ico, &self.s, true)?;
-        win.drafts.insert(
-            id,
-            Draft {
+        // 对比译文只进临时独立窗口，既保留原有对比稿，也不把翻译内容写入会话恢复文件。
+        let (id, draft) = if id == 121 && action == Action::Translate(9) {
+            let fields = [t.draft.translation.previous.clone(), t.draft.result.clone(), String::new()];
+            (41, Draft { fields, ..Default::default() })
+        } else {
+            let draft = Draft {
                 fields: t.draft.fields.clone(),
                 mode: t.draft.mode,
                 dirty: t.draft.dirty,
                 selection: t.draft.selection.clone(),
                 sheet: t.draft.sheet.clone(),
                 translation: t.draft.translation.clone(),
-                result: if id == 121 { t.draft.result.clone() } else { String::new() },
+                result: if matches!(id, 3 | 121) { t.draft.result.clone() } else { String::new() },
                 ..Default::default()
-            },
-        );
+            };
+            (id, draft)
+        };
+        win.drafts.insert(id, draft);
         win.clipboard_seq = t.clipboard_seq;
         win.collapsed = true;
         win.select(Some(id));
+        if id == 128 {
+            win.lan_files(t.lan.pending_files())?;
+        }
         win.render()?;
         win.focus(SOURCE);
         unsafe {

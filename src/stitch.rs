@@ -1,10 +1,12 @@
 //! 长截图只比较相邻视口。匹配证据不足时保留已经拼好的内容，允许用户回滚后继续。
 use crate::paint::{rect, Area, Canvas};
 use std::{collections::HashMap, io};
-// 只保存接缝之后被替换的旧像素和上一帧签名，不为每一步复制完整长图。
+// 接缝历史只留两帧被替换的重叠像素和上一帧签名，避免复制完整长图。
 struct Seam {
     offset: usize,
     tail: Vec<u32>,
+    // 补回自动匹配丢弃的上半段，重调时不重新采集桌面。
+    head: Vec<u32>,
     rows: Vec<[u64; 4]>,
 }
 pub struct Stitch {
@@ -108,7 +110,10 @@ impl Stitch {
         Ok(c)
     }
     pub fn can_adjust(&self) -> bool {
-        self.pending.is_some() && !self.stopped
+        !self.stopped && (self.pending.is_some() || self.can_revisit())
+    }
+    pub fn can_revisit(&self) -> bool {
+        self.paused && !self.stopped && !self.unmatched && self.pending.is_none() && self.h > 2 && self.can_back()
     }
     pub fn remember_mismatch(&mut self, frame: Canvas) {
         if self.unmatched && !self.stopped && frame.w as usize == self.w && frame.h as usize == self.h && self.h > 2 {
@@ -122,7 +127,14 @@ impl Stitch {
             return;
         }
         self.paused = true;
-        let initial = if self.candidate == 0 { self.h / 3 } else { self.candidate };
+        let initial = if self.can_revisit() {
+            let old = self.seams.last().unwrap();
+            self.height() - (old.offset + old.tail.len()) / self.w
+        } else if self.candidate == 0 {
+            self.h / 3
+        } else {
+            self.candidate
+        };
         let dy = (self.manual.unwrap_or(initial) as i32 + step).clamp(1, self.h as i32 - 1);
         self.manual = Some(dy as usize);
         self.status = "检查接缝 · 选择采用或放弃";
@@ -134,7 +146,7 @@ impl Stitch {
     }
     /// 选择重叠区中线作为接缝。预览和应用共用相同的像素行，点采用前不动历史。
     pub fn join_preview(&self, bounds: Area) -> io::Result<Canvas> {
-        let next = self.pending.as_ref().ok_or_else(|| io::Error::other("没有待拼接的画面"))?;
+        let previous = if self.can_revisit() { self.seams.last() } else { None };
         let dy = self.manual.ok_or_else(|| io::Error::other("尚未进入接缝调整"))?;
         let cut = (self.h - dy) / 2;
         let half = (self.h / 2).min(88);
@@ -142,18 +154,56 @@ impl Stitch {
         let x = (self.w - width) / 2;
         let mut c = Canvas::new(width as i32, (half * 2) as i32)?;
         let pixels = c.data();
-        let start = self.height() - self.h + dy + cut - half;
-        let img = next.pixels();
+        let prev_h = previous.map_or(self.height(), |item| (item.offset + item.tail.len()) / self.w);
+        let start = prev_h - self.h + dy + cut - half;
         for i in 0..half {
             let old = (start + i) * self.w + x;
             let new = (cut + i) * self.w + x;
-            pixels[i * width..(i + 1) * width].copy_from_slice(&self.pixels[old..old + width]);
-            pixels[(i + half) * width..(i + half + 1) * width].copy_from_slice(&img[new..new + width]);
+            let (before, after) = if let Some(p) = previous {
+                let before = if old >= p.offset { &p.tail[old - p.offset..] } else { &self.pixels[old..] };
+                let after =
+                    if new < p.head.len() { &p.head[new..] } else { &self.pixels[p.offset + new - p.head.len()..] };
+                (before, after)
+            } else {
+                let next = self.pending.as_ref().ok_or_else(|| io::Error::other("没有待拼接的画面"))?;
+                (&self.pixels[old..], &next.pixels()[new..])
+            };
+            pixels[i * width..(i + 1) * width].copy_from_slice(&before[..width]);
+            pixels[(i + half) * width..(i + half + 1) * width].copy_from_slice(&after[..width]);
         }
         Canvas::thumbnail(c.pixels(), width, c.area(), bounds)
     }
     pub fn apply_adjustment(&mut self) -> bool {
-        let (Some(dy), Some(img)) = (self.manual.take(), self.pending.take()) else { return false };
+        let Some(dy) = self.manual.take() else { return false };
+        let img = if let Some(img) = self.pending.take() {
+            img
+        } else if self.can_revisit() {
+            let seam = self.seams.last().unwrap();
+            let old_h = (seam.offset + seam.tail.len()) / self.w;
+            if old_h + dy == self.height() {
+                self.status = "已保留原接缝";
+                return true;
+            }
+            let target = (old_h + dy) * self.w;
+            // 在退回上次拼接之前先保证有空间接入新画面，失败时保留原图和回退记录。
+            if old_h + dy > 32000
+                || target > 24_000_000
+                || self.pixels.try_reserve_exact(target.saturating_sub(self.pixels.len())).is_err()
+            {
+                self.status = "超过长度或空间限制，保留原图";
+                return false;
+            }
+            let Ok(mut next) = Canvas::new(self.w as i32, self.h as i32) else {
+                self.status = "空间不足，保留原图";
+                return false;
+            };
+            next.data()[..seam.head.len()].copy_from_slice(&seam.head);
+            next.data()[seam.head.len()..].copy_from_slice(&self.pixels[seam.offset..]);
+            self.back();
+            next
+        } else {
+            return false;
+        };
         let ok = self.append(&img, lines(&img), dy, (self.h - dy) / 2);
         if ok {
             self.status = "已手动拼接 · 可回退或继续"
@@ -321,11 +371,17 @@ impl Stitch {
         }
         let offset = (new_h - self.h + cut) * self.w;
         let old_rows = std::mem::replace(&mut self.rows, next);
-        self.seams.push(Seam { offset, tail: self.pixels[offset..].to_vec(), rows: old_rows });
+        self.seams.push(Seam {
+            offset,
+            head: img.pixels()[..cut * self.w].to_vec(),
+            tail: self.pixels[offset..].to_vec(),
+            rows: old_rows,
+        });
         // 最多八步，常规历史上限为八百万像素。极大视口至少保留最近一步。
         while self.seams.len() > 1
             && (self.seams.len() > 8
-                || self.seams.iter().map(|s| s.tail.len()).sum::<usize>() > 8_000_000.min(28_000_000 - target))
+                || self.seams.iter().map(|s| s.tail.len() + s.head.len()).sum::<usize>()
+                    > 8_000_000.min(28_000_000 - target))
         {
             self.seams.remove(0);
         }
@@ -384,6 +440,32 @@ mod tests {
         s.adjust(66);
         assert!(s.apply_adjustment());
         assert_eq!(s.pixels, view(0, 277, 16, 0, false).pixels());
+        assert!(s.back());
+        assert_eq!(s.pixels, first.pixels());
+    }
+    #[test]
+    fn revisit_accepted_join_then_cancel_or_correct() {
+        let _rt = crate::paint::Runtime::start().unwrap();
+        let first = view(0, 210, 10000, 0, false);
+        let mut s = Stitch::start(&first);
+        assert!(s.push(&view(67, 210, 10000, 0, false)));
+        s.pause();
+        let accepted = s.pixels.clone();
+        assert!(s.can_adjust(), "暂停后不能重调已经拼接的最后一段");
+        s.adjust(0);
+        assert_eq!(s.manual, Some(67));
+        s.adjust(7);
+        assert_eq!(s.pixels, accepted);
+        s.cancel_adjustment();
+        assert_eq!((s.frames, s.height()), (2, 277));
+        assert_eq!(s.pixels, accepted);
+        s.adjust(0);
+        s.adjust(-1);
+        assert!(s.apply_adjustment());
+        assert_eq!((s.frames, s.height()), (2, 276));
+        s.adjust(1);
+        assert!(s.apply_adjustment());
+        assert_eq!(s.pixels, accepted);
         assert!(s.back());
         assert_eq!(s.pixels, first.pixels());
     }

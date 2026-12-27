@@ -24,6 +24,33 @@ mod gif_test {
     use super::*;
 
     #[test]
+    fn drawing_reuses_resources_without_changing_color_or_dash_style() {
+        let _rt = Runtime::start().unwrap();
+        let mut c = Canvas::new(110, 55).unwrap();
+        c.clear(WHITE);
+        let line = [(10, 15), (99, 15)];
+        c.pen_stroke(&line, 2., 0xff42aa10, 1);
+        let dashed = c.pixels().to_vec();
+        c.clear(WHITE);
+        c.stroke(&line, 2., 0xff42aa10);
+        assert_ne!(c.pixels(), dashed.as_slice());
+        let full = c.pixels().to_vec();
+        let pen = c.pen;
+        c.rounded(rect(3, 10, 48, 30), 8, 0xffad2312);
+        let path = c.round_path;
+        let fill = c.brush;
+        for k in 0..50 {
+            c.rounded(rect(3 + k, 10, 47, 34), 11, 0xffad23a1);
+            c.fill(rect(0, 0, 5, 5), BLUE);
+            c.pen_stroke(&line, 3., 0xff567891, 2);
+        }
+        c.clear(WHITE);
+        c.stroke(&line, 2., 0xff42aa10);
+        assert_eq!(full, c.pixels());
+        assert!(!fill.is_null() && !path.is_null() && !pen.is_null());
+        assert_eq!((fill, path, pen), (c.brush, c.round_path, c.pen));
+    }
+    #[test]
     fn encoded_copies_and_source_protection() {
         let _rt = Runtime::start().unwrap();
         let dir = std::env::temp_dir().join(format!("Rack-export-{}-{}", std::process::id(), crate::model::now()));
@@ -286,10 +313,23 @@ pub struct Canvas {
     family: *mut GpFontFamily,
     fonts: HashMap<(i32, bool), *mut GpFont>,
     fmt: *mut GpStringFormat,
+    // 画布只在所属线程使用，重复绘制同一帧内的线、按钮与阴影时复用 GDI+ 资源。
+    brush: *mut GpSolidFill,
+    pen: *mut GpPen,
+    round_path: *mut GpPath,
 }
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
+            if !self.brush.is_null() {
+                GdipDeleteBrush(self.brush.cast());
+            }
+            if !self.pen.is_null() {
+                GdipDeletePen(self.pen);
+            }
+            if !self.round_path.is_null() {
+                GdipDeletePath(self.round_path);
+            }
             for f in self.fonts.values() {
                 GdipDeleteFont(*f);
             }
@@ -411,6 +451,9 @@ impl Canvas {
                 family: null_mut(),
                 fonts: HashMap::new(),
                 fmt: null_mut(),
+                brush: null_mut(),
+                pen: null_mut(),
+                round_path: null_mut(),
             };
             check(!dc.is_null())?;
             let mut raw = null_mut();
@@ -951,15 +994,45 @@ impl Canvas {
             Ok(())
         }
     }
+    fn solid(&mut self, color: u32) -> Option<*mut GpBrush> {
+        unsafe {
+            let status = if self.brush.is_null() {
+                GdipCreateSolidFill(color, &mut self.brush)
+            } else {
+                GdipSetSolidFillColor(self.brush, color)
+            };
+            (status == 0).then_some(self.brush.cast())
+        }
+    }
+    fn line_pen(&mut self, width: f32, col: u32, style: usize) -> Option<*mut GpPen> {
+        unsafe {
+            let col = self.ui_color(col);
+            if self.pen.is_null() {
+                if GdipCreatePen1(col, width, UnitPixel, &mut self.pen) != 0 {
+                    return None;
+                }
+                GdipSetPenStartCap(self.pen, LineCapRound);
+                GdipSetPenEndCap(self.pen, LineCapRound);
+                GdipSetPenLineJoin(self.pen, LineJoinRound);
+            } else if GdipSetPenColor(self.pen, col) != 0 || GdipSetPenWidth(self.pen, width) != 0 {
+                return None;
+            }
+            let dash = match style {
+                0 => DashStyleSolid,
+                1 => DashStyleDash,
+                _ => DashStyleDot,
+            };
+            (GdipSetPenDashStyle(self.pen, dash) == 0).then_some(self.pen)
+        }
+    }
     pub fn fill(&mut self, r: Area, col: u32) {
         unsafe {
             if r.w <= 0 || r.h <= 0 {
                 return;
             }
-            let mut b = null_mut();
-            GdipCreateSolidFill(self.ui_color(col), &mut b);
-            GdipFillRectangleI(self.g, b.cast(), r.x, r.y, r.w, r.h);
-            GdipDeleteBrush(b.cast());
+            if let Some(b) = self.solid(self.ui_color(col)) {
+                GdipFillRectangleI(self.g, b, r.x, r.y, r.w, r.h);
+            }
         }
     }
     /// 细小挂饰使用浮点轮廓。保留曲线采样精度，避免缩放后的绳结和花瓣边缘错开。
@@ -968,10 +1041,8 @@ impl Canvas {
             return;
         }
         unsafe {
-            let mut brush = null_mut();
-            if GdipCreateSolidFill(self.ui_color(col), &mut brush) == 0 {
-                GdipFillPolygon(self.g, brush.cast(), points.as_ptr(), points.len() as i32, FillModeWinding);
-                GdipDeleteBrush(brush.cast());
+            if let Some(brush) = self.solid(self.ui_color(col)) {
+                GdipFillPolygon(self.g, brush, points.as_ptr(), points.len() as i32, FillModeWinding);
             }
         }
     }
@@ -985,10 +1056,15 @@ impl Canvas {
                 self.fill(r, col);
                 return;
             }
-            let mut p = null_mut();
-            let mut b = null_mut();
-            GdipCreatePath(FillModeAlternate, &mut p);
-            GdipCreateSolidFill(self.ui_color(col), &mut b);
+            let Some(b) = self.solid(self.ui_color(col)) else { return };
+            if self.round_path.is_null() {
+                if GdipCreatePath(FillModeAlternate, &mut self.round_path) != 0 {
+                    return;
+                }
+            } else if GdipResetPath(self.round_path) != 0 {
+                return;
+            }
+            let p = self.round_path;
             for (x, y, a) in [
                 (r.x, r.y, 180.),
                 (r.x + r.w - d, r.y, 270.),
@@ -998,23 +1074,15 @@ impl Canvas {
                 GdipAddPathArcI(p, x, y, d, d, a, 90.);
             }
             GdipClosePathFigure(p);
-            GdipFillPath(self.g, b.cast(), p);
-            GdipDeletePath(p);
-            GdipDeleteBrush(b.cast());
+            GdipFillPath(self.g, b, p);
         }
     }
     /// 材质各层使用亚像素坐标，避免先取整再缩放造成彩虹边缘和金属高光跳动。
     pub fn strand(&mut self, points: &[PointF], width: f32, col: u32) {
         unsafe {
-            let mut pen = null_mut();
-            if GdipCreatePen1(self.ui_color(col), width, UnitPixel, &mut pen) != 0 {
-                return;
+            if let Some(pen) = self.line_pen(width, col, 0) {
+                GdipDrawLines(self.g, pen, points.as_ptr(), points.len() as i32);
             }
-            GdipSetPenStartCap(pen, LineCapRound);
-            GdipSetPenEndCap(pen, LineCapRound);
-            GdipSetPenLineJoin(pen, LineJoinRound);
-            GdipDrawLines(self.g, pen, points.as_ptr(), points.len() as i32);
-            GdipDeletePen(pen);
         }
     }
     pub fn stroke(&mut self, points: &[(i32, i32)], width: f32, col: u32) {
@@ -1023,21 +1091,13 @@ impl Canvas {
     /// 标注支持实线、虚线和点线，界面图标仍使用实线。
     pub fn pen_stroke(&mut self, points: &[(i32, i32)], width: f32, col: u32, style: usize) {
         unsafe {
-            let mut pen = null_mut();
-            GdipCreatePen1(self.ui_color(col), width, UnitPixel, &mut pen);
-            GdipSetPenLineJoin(pen, LineJoinRound);
-            if style != 0 {
-                GdipSetPenDashStyle(pen, if style == 1 { DashStyleDash } else { DashStyleDot });
-            }
-            GdipSetPenStartCap(pen, LineCapRound);
-            GdipSetPenEndCap(pen, LineCapRound);
+            let Some(pen) = self.line_pen(width, col, style) else { return };
             if let [a, b] = points {
                 GdipDrawLineI(self.g, pen, a.0, a.1, b.0, b.1);
             } else {
                 let v: Vec<Point> = points.iter().map(|&(x, y)| Point { X: x, Y: y }).collect();
                 GdipDrawLinesI(self.g, pen, v.as_ptr(), v.len() as i32);
             }
-            GdipDeletePen(pen);
         }
     }
     pub fn outline(&mut self, r: Area, ellipse: bool, width: f32, col: u32) {
@@ -1086,7 +1146,6 @@ impl Canvas {
                 GdipCreateFont(self.family, px as f32, bold as i32, UnitPixel, &mut f);
                 f
             });
-            let mut b = null_mut();
             let color = if self.dark {
                 match color {
                     WHITE => WHITE,
@@ -1100,12 +1159,11 @@ impl Canvas {
             } else {
                 self.ui_color(color)
             };
-            GdipCreateSolidFill(color, &mut b);
+            let Some(b) = self.solid(color) else { return };
             let label = wide(text);
             GdipSetStringFormatAlign(self.fmt, if center { StringAlignmentCenter } else { StringAlignmentNear });
             let box_ = RectF { X: r.x as f32, Y: r.y as f32, Width: r.w as f32, Height: r.h as f32 };
-            GdipDrawString(self.g, label.as_ptr(), (label.len() - 1) as i32, f, &box_, self.fmt, b.cast());
-            GdipDeleteBrush(b.cast());
+            GdipDrawString(self.g, label.as_ptr(), (label.len() - 1) as i32, f, &box_, self.fmt, b);
         }
     }
     /// 用原来的字符顺序绘制关键词和相邻上下文，长行只省略远离命中的部分。

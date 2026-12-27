@@ -143,7 +143,9 @@ impl OutputFile {
         if unchanged {
             flags |= MOVEFILE_REPLACE_EXISTING
         } else if self.path.try_exists()? {
-            destination.set_file_name(format!("录制副本-{}.{}", now(), if is_gif(&self.path) { "gif" } else { "mp4" }));
+            // 目标在导出期间被占用时，封面副本也必须保留正确的 PNG 扩展名。
+            destination.set_file_name(format!("录制副本-{}", now()));
+            destination.set_extension(self.path.extension().unwrap_or_default());
         }
         if unsafe {
             MoveFileExW(
@@ -168,6 +170,9 @@ struct Progress {
     control: AtomicU8,
     millis: AtomicU64,
     frames: AtomicU64,
+    level: AtomicU8,
+    black: AtomicU8,
+    space_mib: AtomicU64,
 }
 struct Complete {
     path: PathBuf,
@@ -286,6 +291,41 @@ impl Marks {
         }
     }
 }
+fn dark_pixel(p: u32) -> bool {
+    (p & 255) < 18 && ((p >> 8) & 255) < 18 && ((p >> 16) & 255) < 18
+}
+/// 抽样检测连续黑屏，仅提醒用户，不擅自将窗口录制切换为桌面录制。
+fn dark_frame(frame: &Canvas) -> bool {
+    let mut bright = 0;
+    for row in 0..16 {
+        for col in 0..24 {
+            let j = (row * 2 + 1) * frame.h / 32;
+            let i = (col * 2 + 1) * frame.w / 48;
+            if !dark_pixel(frame.pixels()[(j * frame.w + i) as usize]) {
+                bright += 1;
+                if bright > 3 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn disk_free(file: &Path) -> Option<u64> {
+    let folder = wide(&file.parent()?.to_string_lossy());
+    let mut available = 0;
+    (unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            folder.as_ptr(),
+            &mut available,
+            null_mut(),
+            null_mut(),
+        )
+    } != 0)
+        .then_some(available)
+}
+
 fn record_file(
     file: OutputFile,
     opts: Options,
@@ -294,6 +334,8 @@ fn record_file(
     indicator: usize,
 ) -> io::Result<Option<Complete>> {
     let (w, h) = opts.size(target.bounds);
+    let mut next_check = Duration::ZERO;
+    let mut blank_since = None;
     let _rt = (!opts.gif).then(media::Runtime::start).transpose()?;
     let fps = opts.fps();
     let mut out = media::Writer::create(&file.temp, w, h, fps, opts.mic || opts.system)?;
@@ -322,6 +364,9 @@ fn record_file(
         if control == PAUSED {
             if !paused {
                 audio.pause();
+                state.level.store(0, Ordering::Relaxed);
+                state.black.store(0, Ordering::Relaxed);
+                blank_since = None;
                 marks = Marks::default();
                 paused = true;
             }
@@ -350,6 +395,19 @@ fn record_file(
             status = "已达到录制上限，已保存";
             break;
         }
+        if elapsed >= next_check {
+            next_check = elapsed + Duration::from_secs(2);
+            if let Some(free) = disk_free(&file.temp) {
+                state.space_mib.store((free / 1048576).max(1), Ordering::Relaxed);
+                if free < 96 * 1048576 {
+                    if last.is_none() {
+                        return Err(fail("保存位置剩余空间少于 96 MiB，请更换目录"));
+                    }
+                    status = "磁盘空间不足，已提前保存";
+                    break;
+                }
+            }
+        }
         let area = match target.current() {
             Ok(r) => r,
             Err(_) => {
@@ -369,6 +427,15 @@ fn record_file(
         if state.control.load(Ordering::Acquire) != RUN {
             continue;
         }
+        if dark_frame(&img) {
+            let since = blank_since.get_or_insert(elapsed);
+            if elapsed.saturating_sub(*since) >= Duration::from_secs(2) {
+                state.black.store(1, Ordering::Relaxed)
+            }
+        } else {
+            blank_since = None;
+            state.black.store(0, Ordering::Relaxed)
+        }
         let active = target.window.is_none_or(|(hwnd, _)| unsafe { GetForegroundWindow() as usize == hwnd });
         if active {
             marks.render(&mut img, area, opts)
@@ -382,7 +449,7 @@ fn record_file(
         };
         if let Some((prev, time)) = last.take() {
             out.frame(&prev, time, (at - time).max(1))?;
-            if audio.pump(&out, at).is_err() {
+            if audio.pump(&out, at, &state.level).is_err() {
                 status = "音频设备断开，已保存此前内容";
                 break;
             }
@@ -395,7 +462,7 @@ fn record_file(
         let end = (elapsed.as_nanos() / 100) as i64;
         let dur = (end - at).max(SECOND / fps as i64);
         out.frame(&frame, at, dur)?;
-        if audio.pump(&out, at + dur).is_err() {
+        if audio.pump(&out, at + dur, &state.level).is_err() {
             status = "音频提前结束，已保存录像"
         }
     }
@@ -447,6 +514,10 @@ pub(super) struct Panel {
     opts: Options,
     target: Option<Target>,
     view: Option<Canvas>,
+    view_frame: Option<Canvas>,
+    saving_cover: bool,
+    dark: bool,
+    accent: u32,
     trim: Option<trim::Edit>,
     windows: Vec<(HWND, Area)>,
     focus: (i32, i32),
@@ -484,6 +555,10 @@ impl Panel {
             opts: Options::default(),
             target: None,
             view: None,
+            view_frame: None,
+            saving_cover: false,
+            dark: false,
+            accent: 0,
             trim: None,
             windows: vec![],
             focus: (0, 0),
@@ -557,6 +632,7 @@ impl Panel {
             self.info.clear()
         }
         self.view = None;
+        self.view_frame = None;
         self.windows.clear();
         self.draw(None)
     }
@@ -568,8 +644,12 @@ impl Panel {
         self.buttons.clear();
         let screen = self.screen;
         if let Some(view) = &self.view {
-            let mut c = view.crop(view.area())?;
             let r = self.point();
+            if !self.view_frame.as_ref().is_some_and(|c| c.w == view.w && c.h == view.h) {
+                self.view_frame = Some(Canvas::new(view.w, view.h)?);
+            }
+            let c = self.view_frame.as_mut().unwrap();
+            c.data().copy_from_slice(view.pixels());
             c.fill(c.area(), 0x72091a2e);
             if r.w > 0 && r.h > 0 {
                 c.clipped(view, view.area(), r);
@@ -599,7 +679,7 @@ impl Panel {
         let (w, h) = if busy {
             (508, 65)
         } else if self.trim.is_some() {
-            (800, 610)
+            (800, 642)
         } else if self.finished.is_some() {
             (566, 222)
         } else {
@@ -609,6 +689,8 @@ impl Panel {
         let mut c = Canvas::new((w as f32 * k).round() as i32, (h as f32 * k).round() as i32)?;
         c.clear(0);
         c.scale(k);
+        c.dark = self.dark;
+        c.style(self.accent, 100);
         c.card(rect(5, 5, w - 10, h - 10));
         let mut area = rect(screen.x + (screen.w - c.w) / 2, screen.y + (screen.h - c.h) / 2, c.w, c.h);
         let last = pos(self.hwnd);
@@ -621,7 +703,9 @@ impl Panel {
             let state = task.state.control.load(Ordering::Acquire);
             let elapsed = task.state.millis.load(Ordering::Relaxed) / 1000;
             let frames = task.state.frames.load(Ordering::Relaxed);
-            let status = if cutting {
+            let status = if self.saving_cover {
+                "导出封面"
+            } else if cutting {
                 "裁剪中"
             } else if state == PAUSED {
                 "已暂停"
@@ -638,11 +722,41 @@ impl Panel {
                 (false, true) => "系统声音",
                 _ => "静音",
             };
-            let hint = if cutting { "保留源文件" } else { sound };
+            let level = task.state.level.swap(0, Ordering::Relaxed);
+            let space = task.state.space_mib.load(Ordering::Relaxed);
+            let black = task.state.black.load(Ordering::Relaxed) != 0;
+            let warning = if !cutting && space > 0 && space < 512 {
+                Some(format!("空间不足 · 仅余 {space} MiB"))
+            } else if !cutting && black && state == RUN {
+                Some("画面持续偏黑 · 请检查".into())
+            } else {
+                None
+            };
+            let hint = warning.as_deref().unwrap_or(if cutting { "保留源文件" } else { sound });
             let info = format!("{status}   {:02}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60);
             c.rounded(rect(17, 25, 13, 13), 7, if state == PAUSED { 0xffe79528 } else { 0xffea514d });
             c.text(&info, rect(39, 10, 195, 25), 15, INK, true, false);
-            c.text(hint, rect(39, 33, 172, 21), 12, paint::MUTED, false, false);
+            c.text(
+                hint,
+                rect(39, 33, 162, 21),
+                12,
+                if warning.is_some() { paint::RED } else { paint::MUTED },
+                false,
+                false,
+            );
+            if warning.is_none() && !cutting && (self.opts.mic || self.opts.system) {
+                for n in 0..9 {
+                    let height = 4 + n;
+                    let color = if i32::from(level) * 9 <= n * 100 || state != RUN {
+                        paint::HAIR
+                    } else if n >= 7 {
+                        0xffea8e27
+                    } else {
+                        0xff13a386
+                    };
+                    c.rounded(rect(129 + n * 7, 50 - height, 5, height), 2, color)
+                }
+            }
             if !cutting && state < SAVE {
                 let (pause, save) = if state == PAUSED { ("继续", "完成") } else { ("暂停", "完成") };
                 self.button(
@@ -846,9 +960,10 @@ impl Panel {
         let editor = self.trim.as_ref().ok_or_else(|| fail("请先打开录像"))?;
         editor.check_source()?;
         let src = editor.path.clone();
-        let (begin, end, crop) = (editor.begin, editor.end, editor.area);
+        let plan = editor.plan()?;
         let ext = if is_gif(&src) { "gif" } else { "mp4" };
         let Some(path) = choose(true, ext) else { return Ok(()) };
+        let stamp = editor.check_source()?;
         let dest = Path::new(&path);
         if dest.is_file() && dest.canonicalize()? == src.canonicalize()? {
             return Err(fail("请另存新文件，保留原录像"));
@@ -862,11 +977,12 @@ impl Panel {
         let job = std::thread::Builder::new()
             .name("cut-movie".into())
             .spawn(move || {
-                let result = media::trim(&src, &out.temp, begin, end, crop, &progress.control);
+                let result = media::trim(&src, &out.temp, &plan, &progress.control);
                 if progress.control.load(Ordering::Acquire) == ABORT {
                     return Ok(None);
                 }
                 result?;
+                trim::check_stamp(&src, stamp)?;
                 Ok(Some(Complete { path: out.commit()?, status: "已另存裁剪结果，原文件保留" }))
             })
             .inspect_err(|_| unsafe {
@@ -1005,7 +1121,12 @@ impl Panel {
         }
         let Some(worker) = t.worker.take() else { return Err(fail("录制任务未能启动")) };
         let result = worker.join().map_err(|_| fail("录制工作线程异常退出"))?;
+        let cover = std::mem::take(&mut self.saving_cover);
         match result {
+            Ok(Some(output)) if cover => {
+                let name = output.path.file_name().unwrap_or_default().to_string_lossy();
+                self.info = format!("{} · {name} · 可继续编辑", output.status);
+            }
             Ok(Some(output)) => {
                 self.trim = None;
                 self.finished = Some(output.path);
@@ -1034,6 +1155,7 @@ impl Panel {
             self.down = None;
             self.drag = None;
             self.view = None;
+            self.view_frame = None;
             self.target = None;
             self.windows.clear();
             if unsafe { GetCapture() } == self.hwnd {
@@ -1047,6 +1169,7 @@ impl Panel {
         if self.view.is_some() {
             if m.message == SHUT || m.message == WM_RBUTTONUP || m.message == WM_KEYDOWN && m.wParam == 27 {
                 self.view = None;
+                self.view_frame = None;
                 self.down = None;
                 release_mouse();
                 self.draw(None)?;
@@ -1072,7 +1195,7 @@ impl Panel {
         let (w, h) = if self.task.is_some() {
             (508, 65)
         } else if self.trim.is_some() {
-            (800, 610)
+            (800, 642)
         } else if self.finished.is_some() {
             (566, 222)
         } else {
@@ -1167,6 +1290,8 @@ impl App {
         self.close();
         self.dismiss_shot();
         let mut p = Panel::new()?;
+        p.dark = dark_mode(self.s.appearance);
+        p.accent = self.s.accent;
         if cut && !p.cut(None)? {
             return Ok(());
         }
@@ -1245,6 +1370,9 @@ pub(super) fn verify_panel(app: &mut App, root: &Path) -> io::Result<()> {
     p.screen = initial;
     trim::verify(root, &mut p)?;
     p.draw(Some(&root.join("录屏设置.png")))?;
+    p.dark = true;
+    p.draw(Some(&root.join("深色录屏设置.png")))?;
+    p.dark = false;
     show(p.hwnd, true);
     let h = p.hwnd;
     for key in [10, 11, 8, 5] {
@@ -1360,6 +1488,35 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::remove_file(&saved).unwrap();
         fs::remove_dir(folder).unwrap()
+    }
+    #[test]
+    fn poster_conflict_keeps_png_extension() {
+        let folder = std::env::temp_dir().join(format!("rack-poster-{}-{}", std::process::id(), now()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("封面.png");
+        let file = OutputFile::new(&path, "png").unwrap();
+        fs::write(&file.temp, b"png").unwrap();
+        fs::write(&path, b"another poster").unwrap();
+        let saved = file.commit().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"another poster");
+        assert_eq!(fs::read(&saved).unwrap(), b"png");
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&saved).unwrap();
+        fs::remove_dir(folder).unwrap();
+        assert_eq!(saved.extension().unwrap(), "png");
+    }
+    #[test]
+    fn recording_indicators_measure_dark_frames_volume_and_free_space() {
+        let _rt = paint::Runtime::start().unwrap();
+        let mut pic = Canvas::new(480, 270).unwrap();
+        pic.clear(0xff000000);
+        assert!(dark_frame(&pic));
+        pic.fill(rect(20, 55, 120, 170), WHITE);
+        assert!(!dark_frame(&pic));
+        assert_eq!(media::peak_percent(&[0, 0]), 0);
+        assert_eq!(media::peak_percent(&[i16::MIN, 0, 1]), 100);
+        assert_eq!(media::peak_percent(&[0, 16384, -25]), 50);
+        assert!(disk_free(&std::env::temp_dir().join("样例.mp4")).is_some());
     }
     #[test]
     fn recording_is_quiet_and_shortcuts_only() {

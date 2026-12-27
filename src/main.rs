@@ -958,6 +958,8 @@ impl App {
     }
     fn save(&mut self) -> io::Result<()> {
         self.s.prune_labels();
+        // 同下标的内容可能因保存或失败回读而变化，下次绘制都要重新取样。
+        self.ui.reset_sprites();
         if let Err(e) = records::save(&self.root, &self.s) {
             self.s = records::load(&self.root)?;
             self.group = self.s.rack().active_group.unwrap_or_default();
@@ -983,7 +985,6 @@ impl App {
                 }
             }
         }
-        self.ui.reset_sprites();
         // 新收集内容可改变相同下标的含义，写入时就丢弃未完成的预览任务。
         if self.ui.page == Page::Search {
             self.stop_hover();
@@ -1222,6 +1223,7 @@ impl App {
         self.ui.pin_count = 0;
         self.ui.retention_edit = None;
         self.ui.visual_edit = None;
+        self.ui.line_edit = None;
         self.ui.disk = Default::default();
         self.ui.month.clear();
         self.ui.pick_month = false;
@@ -1287,6 +1289,7 @@ impl App {
         self.ui.motion = None;
         self.ui.drag_right = false;
         self.ui.left_rack = false;
+        self.ui.stay_open = false;
         self.ui.drop = None;
         self.ui.row_drag = None;
         self.ui.rack_selection.clear();
@@ -1621,6 +1624,7 @@ impl App {
         if self.frame.as_ref().is_none_or(|c| c.w != a.w || c.h != a.h) {
             self.frame = Some(Canvas::new(a.w, a.h)?)
         }
+        let rack_start = (page == Page::Rack).then(Instant::now);
         let rack_alpha = (self.s.rack_opacity * 255 / 100) as u8;
         // 外观页仍可留在工具箱后方。缩略图解码和鼠标移出触发的重绘不能把预览再次置顶。
         let preview_window = match self.theme_rack {
@@ -1726,15 +1730,50 @@ impl App {
                                 );
                             }
                         } else if s.can_adjust() {
+                            let revisit = s.can_revisit();
                             desk::button(
                                 c,
                                 &mut self.ui.hits,
                                 Act::JoinEdit,
-                                rect(ax, ay, if side { 154 } else { 99 }, 30),
-                                "调整接缝",
+                                rect(
+                                    ax,
+                                    ay,
+                                    if revisit {
+                                        if side {
+                                            85
+                                        } else {
+                                            58
+                                        }
+                                    } else if side {
+                                        154
+                                    } else {
+                                        99
+                                    },
+                                    30,
+                                ),
+                                if revisit {
+                                    if side {
+                                        "重调上段"
+                                    } else {
+                                        "接缝"
+                                    }
+                                } else {
+                                    "调整接缝"
+                                },
                                 false,
                                 self.ui.hot,
                             );
+                            if revisit {
+                                desk::button(
+                                    c,
+                                    &mut self.ui.hits,
+                                    Act::Auto,
+                                    rect(ax + if side { 90 } else { 60 }, ay, if side { 64 } else { 41 }, 30),
+                                    "自动",
+                                    false,
+                                    self.ui.hot,
+                                )
+                            }
                         } else if !s.stopped {
                             desk::button(
                                 c,
@@ -1899,6 +1938,12 @@ impl App {
             view.present(self.h, a.x, a.y, 255)?;
         } else {
             c.present(self.h, a.x, a.y + dy, if page == Page::Rack { rack_alpha } else { 255 })?;
+        }
+        if let Some(start) = rack_start {
+            if self.ui.frame_times.len() >= 120 {
+                self.ui.frame_times.pop_front();
+            }
+            self.ui.frame_times.push_back(start.elapsed().as_micros().min(u32::MAX as u128) as u32);
         }
         transfer::target(
             if self.recycling.is_some()
@@ -2257,6 +2302,7 @@ impl App {
                 0
             };
             if dir != 0
+                && (!self.ui.stay_open || self.ui.motion.is_some() || self.ui.row_at(&self.s, mx, my, w).is_some())
                 && (5..180 + self.s.rack().rods.len() as i32 * self.s.rod_gap).contains(&my)
                 && (self.ui.motion.is_some() || self.down.is_none() && self.hovered_since.elapsed().as_millis() > 280)
             {
@@ -2286,7 +2332,8 @@ impl App {
         }
         let inside = self.area.hit(x, y);
         let in_pin = self.pins.iter().any(|p| unsafe { IsWindowVisible(p.hwnd) != 0 } && pos(p.hwnd).hit(x, y));
-        if !inside && !in_pin && first && self.s.outside && self.ui.page == Page::Rack {
+        let keep_open = self.ui.stay_open || self.ui.file_progress.is_some();
+        if !keep_open && !inside && !in_pin && first && self.s.outside && self.ui.page == Page::Rack {
             self.close();
             return Ok(());
         }
@@ -2312,7 +2359,7 @@ impl App {
             }
         }
         if self.ui.page == Page::Rack {
-            if !inside && !in_pin && !down {
+            if !keep_open && !inside && !in_pin && !down {
                 let away = self.away.get_or_insert_with(Instant::now);
                 if away.elapsed().as_millis() > u128::from(self.s.hide_delay) {
                     self.close();
@@ -3742,10 +3789,7 @@ impl App {
         if self.s.presenting {
             return match popup(self.h, &[(85, "退出演示模式", false), (18, "退出晾衣架", false)]) {
                 85 => self.present_mode(),
-                18 => {
-                    unsafe { PostQuitMessage(0) }
-                    Ok(())
-                }
+                18 => self.action(Act::Quit),
                 _ => Ok(()),
             };
         }
@@ -4404,6 +4448,8 @@ impl App {
                 (11, "挂杆标识色…", r.marker.is_some()),
                 (12, "极简模式", self.s.minimal_rack),
                 (10, "选择本杆全部挂件    Ctrl+A", false),
+                (13, "本次保持展开    Ctrl+L", self.ui.stay_open),
+                (14, "按相似度叠放本杆图片", false),
                 (7, "智能接收 · 上方优先…", !r.rule.is_empty()),
                 (3, "向上移动", false),
                 (4, "向下移动", false),
@@ -4432,6 +4478,25 @@ impl App {
                 records::log(&self.root, &format!("挂杆标识色 杆号={i} 选项={choice}"));
             }
             12 => return self.action(Act::MinimalRack),
+            13 => return self.action(Act::RackPick(9)),
+            14 => {
+                let paths = row.rods[i]
+                    .items
+                    .iter()
+                    .filter(|it| {
+                        matches!(it, Item::Image(_))
+                            && !row.locked.contains(it)
+                            && !row.bundles.iter().any(|g| g.contains(it))
+                    })
+                    .map(|it| it.path().to_owned())
+                    .collect::<Vec<_>>();
+                if paths.len() < 2 {
+                    self.flash("本杆至少需要两张未叠放、未锁定的图片");
+                    return Ok(());
+                }
+                let scene = row.id;
+                return self.start_files(paths, files::Task::Bundle(scene));
+            }
             8 => {
                 row.rods[i].collapsed = !row.rods[i].collapsed;
                 records::log(&self.root, &format!("挂杆显示 位置={i} 折叠={}", row.rods[i].collapsed));
@@ -4699,6 +4764,8 @@ impl App {
             self.s.line_color = defaults.line_color;
             self.s.line_width = defaults.line_width;
             self.s.line_curve = defaults.line_curve;
+            self.s.line_clip = defaults.line_clip;
+            self.s.line_braid = defaults.line_braid;
             self.s.focus_until = 0;
             self.s.basket_page = 0;
             self.s.basket_days = 0;
@@ -4757,12 +4824,29 @@ impl App {
         };
         let overlay = self.pins.iter().filter(|p| !p.preview).count();
         let conflicts = self.ui.conflicts.count_ones();
+        let (working, private) = verify::memory();
+        let (gdi, user) = unsafe {
+            (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS))
+        };
+        let mut timing = self.ui.frame_times.iter().copied().collect::<Vec<_>>();
+        timing.sort_unstable();
+        let speed = if timing.is_empty() {
+            "暂无样本".into()
+        } else {
+            let n = timing.len();
+            format!(
+                "{n} 帧 · 中位 {:.2} ms · P95 {:.2} ms",
+                timing[n / 2] as f32 / 1000.,
+                timing[(n - 1) * 95 / 100] as f32 / 1000.
+            )
+        };
         format!(
             concat!(
                 "晾衣架 Rust {} · Windows x64\r\n显示器 {} 个，窗口缩放 {:.0}%\r\n",
                 "全局快捷键{}，冲突 {} 项\r\n登录启动{}，截图目录监听{}\r\n",
                 "剪贴板图片收集{}，文字收集{}\r\n专注模式{}，每日备份{}，选区恢复{}\r\n",
-                "固定贴图 {} 张，缩略图缓存 {:.1} MiB"
+                "固定贴图 {} 张，缩略图缓存 {:.1} MiB\r\n",
+                "工作集 {:.1} MiB，私有提交 {:.1} MiB，GDI {}，USER {}\r\n挂架绘制 {}"
             ),
             env!("CARGO_PKG_VERSION"),
             displays().len(),
@@ -4777,7 +4861,12 @@ impl App {
             state(self.s.daily_backup),
             state(self.s.draft_enabled),
             overlay,
-            self.ui.thumbs as f64 / 1048576.
+            self.ui.thumbs as f64 / 1048576.,
+            working as f32 / 1024.,
+            private as f32 / 1024.,
+            gdi,
+            user,
+            speed
         ) + &records::crash_summary(&self.root)
     }
     fn configure_home(&mut self, a: Act) -> io::Result<()> {
@@ -4840,6 +4929,9 @@ impl App {
                 let k = popup(
                     self.h,
                     &[
+                        (128, "局域网传输", false),
+                        (127, "录屏裁剪", false),
+                        (9, "打开绳线设计…", false),
                         (122, "屏幕录制…", false),
                         (120, "截图转表格", false),
                         (121, "截图翻译", false),
@@ -4862,7 +4954,11 @@ impl App {
                 }
                 self.s.guide_version = env!("CARGO_PKG_VERSION").into();
                 self.save()?;
-                if matches!(k, 113 | 119..=122 | 126) {
+                if k == 9 {
+                    self.open(Page::Themes)?;
+                    return self.action(Act::LineStyle);
+                }
+                if matches!(k, 113 | 119..=122 | 126..=128) {
                     self.paint()?;
                     return self.direct_tool(k as usize);
                 }
@@ -5088,7 +5184,14 @@ impl App {
             Act::Quit if self.recorder.as_ref().is_some_and(record::Panel::has_work) => {
                 self.flash("请先结束录制或裁剪")
             }
-            Act::Quit => unsafe { PostQuitMessage(0) },
+            Act::Quit => {
+                let writing = self.file_job.is_some()
+                    || self.toolbox.iter().chain(self.detached.iter()).any(tools::Toolbox::writing_files);
+                if !writing || confirm("局域网连接或文件写入尚未结束。停止任务并退出晾衣架吗？已生成的文件会保留。")
+                {
+                    unsafe { PostQuitMessage(0) }
+                }
+            }
             Act::File | Act::Folder => {
                 let file = if a == Act::File { choose(false, "") } else { directory() };
                 if let Some(path) = file {
@@ -5111,6 +5214,13 @@ impl App {
                     self.save()?;
                     self.open(Page::Rack)?;
                 }
+            }
+            Act::RackPick(9) if p == Page::Rack => {
+                self.ui.stay_open = !self.ui.stay_open;
+                self.away = None;
+                self.stop_hover();
+                records::log(&self.root, &format!("临时固定挂架 固定={}", self.ui.stay_open));
+                return self.paint();
             }
             Act::RackPick(op) => return self.rack_action(op),
             Act::Row(i) => {
@@ -5228,56 +5338,58 @@ impl App {
                 }
             }
             Act::LineStyle => {
-                let choice = popup(
-                    self.h,
-                    &[
-                        (1, "颜色 · #RRGGBB 或 rgb(…)", false),
-                        (2, "线径 · 2 至 16", false),
-                        (3, "弧度 · 负数为拱形", false),
-                        (4, "恢复默认绳线", false),
-                    ],
-                );
-                match choice {
-                    1 => {
-                        let Some(v) = input(
-                            "自定义颜色 · #RRGGBB 或 rgb(…)",
-                            &format!("#{:06X}", self.s.line_color & 0xffffff),
-                            false,
-                        ) else {
-                            return Ok(());
-                        };
-                        self.s.line_color =
-                            0xff000000 | desk::color_value(&v).ok_or_else(|| io::Error::other("请输入有效色值"))?
-                    }
-                    2 | 3 => {
-                        let (name, old, range) = if choice == 2 {
-                            ("线径 · 2 到 16", self.s.line_width, 2..=16)
-                        } else {
-                            ("弧度 · -45 到 65，负数向上拱", self.s.line_curve, -45..=65)
-                        };
-                        let Some(v) = input(name, &old.to_string(), false) else { return Ok(()) };
-                        let n = v
-                            .trim()
-                            .parse::<i32>()
-                            .ok()
-                            .filter(|n| range.contains(n))
-                            .ok_or_else(|| io::Error::other("请输入提示范围内的整数"))?;
-                        if choice == 2 {
-                            self.s.line_width = n
-                        } else {
-                            self.s.line_curve = n
-                        }
-                    }
-                    4 => {
-                        let d = State::default();
-                        self.s.line_width = d.line_width;
-                        self.s.line_curve = d.line_curve;
-                        self.s.line_color = d.line_color;
-                    }
-                    _ => return Ok(()),
-                }
+                self.ui.line_edit = Some(desk::LineEdit::from_state(&self.s));
                 self.ui.hot = Act::None;
-                return self.action(Act::Theme(11));
+                return self.paint();
+            }
+            Act::LineChoice(n) => {
+                let Some(trial) = self.ui.line_edit.as_mut() else { return Ok(()) };
+                match n {
+                    0..=7 => trial.color = desk::LINE_COLORS[n],
+                    8 => {
+                        let Some(v) =
+                            input("自定义颜色 · #RRGGBB 或 rgb(…)", &format!("#{:06X}", trial.color & 0xffffff), false)
+                        else {
+                            return self.paint();
+                        };
+                        trial.color =
+                            0xff000000 | desk::color_value(&v).ok_or_else(|| io::Error::other("请输入有效色值"))?;
+                    }
+                    10..=14 => trial.width = desk::LINE_WIDTHS[n - 10],
+                    20..=24 => trial.curve = desk::LINE_CURVES[n - 20],
+                    15 | 25 => {
+                        let (label, field, range) = if n == 15 {
+                            ("线径 · 2 到 16", &mut trial.width, 2..=16)
+                        } else {
+                            ("弧度 · -45 到 65，负数向上拱", &mut trial.curve, -45..=65)
+                        };
+                        let Some(v) = input(label, &field.to_string(), false) else { return self.paint() };
+                        *field = v
+                            .trim()
+                            .parse()
+                            .ok()
+                            .filter(|v| range.contains(v))
+                            .ok_or_else(|| io::Error::other("请输入提示范围内的整数"))?;
+                    }
+                    30..=33 => trial.clip = n - 30,
+                    40 | 41 => trial.braid = n == 40,
+                    50 => *trial = desk::LineEdit::from_state(&State::default()),
+                    51 => self.ui.line_edit = None,
+                    52 => {
+                        self.s.line_color = trial.color;
+                        self.s.line_width = trial.width;
+                        self.s.line_curve = trial.curve;
+                        self.s.line_clip = trial.clip;
+                        self.s.line_braid = trial.braid;
+                        self.s.minimal_rack = false;
+                        self.ui.line_edit = None;
+                        self.ui.hot = Act::None;
+                        self.ui.reset_sprites();
+                        return self.action(Act::Theme(11));
+                    }
+                    _ => (),
+                }
+                return self.paint();
             }
             Act::Animation => {
                 let speed = format!("动画速度    {}%…", self.s.motion_speed);
@@ -7285,6 +7397,8 @@ impl App {
         let bounds: Vec<_> = ids.iter().map(|&i| pos(self.pins[i].hwnd)).collect();
         let left = bounds.iter().map(|a| a.x).min().unwrap();
         let top = bounds.iter().map(|a| a.y).min().unwrap();
+        let right = bounds.iter().map(|a| a.x + a.w).max().unwrap();
+        let bottom = bounds.iter().map(|a| a.y + a.h).max().unwrap();
         for (n, i) in ids.into_iter().enumerate() {
             let p = &mut self.pins[i];
             let a = bounds[n];
@@ -7292,6 +7406,8 @@ impl App {
                 31 => move_to(p.hwnd, left, a.y),
                 32 => move_to(p.hwnd, a.x, top),
                 33 => p.visible(false),
+                34 => move_to(p.hwnd, right - a.w, a.y),
+                35 => move_to(p.hwnd, a.x, bottom - a.h),
                 _ => {
                     p.tile(cw, ch, k)?;
                     let b = pos(p.hwnd);
@@ -7338,14 +7454,16 @@ impl App {
             (0, "", false),
             (30, "平铺当前组 · 保持比例", false),
             (31, "左对齐当前组", false),
+            (34, "右对齐当前组", false),
             (32, "顶部对齐当前组", false),
+            (35, "底部对齐当前组", false),
             (33, "一键收纳当前组", false),
         ]);
         let cmd = popup(self.h, &opts) as usize;
         let count = scene.groups.len();
         match cmd {
             1..=5 => return self.pins_command(cmd),
-            30..=33 => return self.arrange_pins(cmd),
+            30..=35 => return self.arrange_pins(cmd),
             6 | 7 => {
                 let idx = if cmd == 6 { count } else { self.group };
                 if idx >= 8 {
@@ -8857,6 +8975,13 @@ impl App {
     }
     fn key(&mut self, k: usize) -> io::Result<()> {
         self.cancel_copy();
+        if self.ui.line_edit.is_some() {
+            return match k {
+                27 => self.action(Act::LineChoice(51)),
+                13 => self.action(Act::LineChoice(52)),
+                _ => Ok(()),
+            };
+        }
         if self.ui.visual_edit.is_some() {
             return match k {
                 27 => self.action(Act::VisualChoice(31)),
@@ -8880,6 +9005,7 @@ impl App {
                 189 | 109 => 4,
                 48 => 5,
                 49..=52 => k - 49,
+                68 => 12,
                 _ => return Ok(()),
             });
         }
@@ -8913,6 +9039,9 @@ impl App {
         let ctrl = unsafe { GetKeyState(17) < 0 };
         let shift = unsafe { GetKeyState(16) < 0 };
         if self.ui.page == Page::Rack {
+            if ctrl && k == 76 {
+                return self.action(Act::RackPick(9));
+            }
             if k == 27 && (self.ui.marquee.is_some() || !self.ui.rack_selection.is_empty()) {
                 self.ui.marquee = None;
                 self.ui.rack_selection.clear();
@@ -8935,6 +9064,9 @@ impl App {
             if !self.ui.rack_selection.is_empty() {
                 if ctrl && k == 67 {
                     return self.rack_action(1);
+                }
+                if ctrl && k == 83 {
+                    return self.rack_action(8);
                 }
                 if ctrl && k == 71 {
                     return self.rack_action(if shift { 7 } else { 3 });
@@ -8960,6 +9092,42 @@ impl App {
         }
         if self.ui.page == Page::Pins && ctrl && k == 65 {
             return self.pin_panel_action(Act::PinOp(2));
+        }
+        if self.ui.page == Page::Settings
+            && self.search_field.is_none()
+            && self.ui.query.trim().is_empty()
+            && self.down.is_none()
+        {
+            match k {
+                37 | 39 if !ctrl => {
+                    let tabs = desk::TAB_ORDER;
+                    let at = tabs.iter().position(|&id| id == self.ui.preferences).unwrap_or(0);
+                    let next = (at + if k == 37 { tabs.len() - 1 } else { 1 }) % tabs.len();
+                    return self.preference_page(tabs[next]);
+                }
+                9 if !ctrl => {
+                    let mut order = Vec::new();
+                    for (r, a) in &self.ui.hits {
+                        let edge = if self.s.folded { 204 - desk::SIDEBAR_FOLD } else { 204 };
+                        if (135..480).contains(&r.y) && r.x >= edge && !matches!(a, Act::Range(_) | Act::ClearKey(_)) {
+                            order.push(*a)
+                        }
+                    }
+                    if !order.is_empty() {
+                        let next = order
+                            .iter()
+                            .position(|a| *a == self.ui.setting_focus)
+                            .map_or(if shift { order.len() - 1 } else { 0 }, |i| {
+                                (i + if shift { order.len() - 1 } else { 1 }) % order.len()
+                            });
+                        self.ui.setting_focus = order[next];
+                        self.ui.hot = Act::None;
+                        return self.paint();
+                    }
+                }
+                13 | 32 if self.ui.setting_focus != Act::None && !ctrl => return self.action(self.ui.setting_focus),
+                _ => {}
+            }
         }
         if self.ui.page == Page::Settings && !self.ui.query.trim().is_empty() {
             let last = desk::settings_matches(&self.ui.query).len().saturating_sub(1);
@@ -9495,7 +9663,7 @@ impl App {
         self.paint()
     }
     fn mouse(&mut self, m: &MSG, x: i32, y: i32) -> io::Result<()> {
-        if self.ui.retention_edit.is_some() || self.ui.visual_edit.is_some() {
+        if self.ui.retention_edit.is_some() || self.ui.visual_edit.is_some() || self.ui.line_edit.is_some() {
             let a = hit(&self.ui.hits, x, y);
             match m.message {
                 WM_MOUSEMOVE if a != self.ui.hot => {
@@ -9511,7 +9679,7 @@ impl App {
                 WM_LBUTTONUP => {
                     release_mouse();
                     if self.down.take().is_some_and(|(start, ..)| start == a) {
-                        if self.ui.visual_edit.is_some() {
+                        if self.ui.visual_edit.is_some() || self.ui.line_edit.is_some() {
                             self.action(a)?
                         } else {
                             self.edit_retention(a)?
@@ -10254,7 +10422,9 @@ impl App {
                             },
                         );
                     }
-                    if (page == Page::Long || page.is_panel()) && a != Act::None {
+                    if (page == Page::Long || page.is_panel() || page == Page::Rack && self.ui.stay_open)
+                        && a != Act::None
+                    {
                         track_leave(self.h);
                     }
                     if page == Page::Rack {
@@ -10365,7 +10535,13 @@ impl App {
                         return self.paint();
                     }
                 }
-                if page == Page::Rack && start == Act::None && a == Act::None && self.s.outside {
+                if page == Page::Rack
+                    && start == Act::None
+                    && a == Act::None
+                    && self.s.outside
+                    && !self.ui.stay_open
+                    && self.ui.file_progress.is_none()
+                {
                     self.close();
                     return Ok(());
                 }
@@ -10953,6 +11129,19 @@ impl App {
                     ed.comparing = false
                 }
                 self.paint()?
+            }
+            windows_sys::Win32::UI::Controls::WM_MOUSELEAVE
+                if self.ui.page == Page::Rack
+                    && self.ui.stay_open
+                    && self.down.is_none()
+                    && self.ui.hot != Act::None =>
+            {
+                // 穿透空白后不再收到移动消息，撤掉延时预览。已显示的大图仍允许鼠标移入。
+                self.timer(HOVER, 0);
+                self.preview_wanted = None;
+                self.ui.hovered = None;
+                self.ui.hot = Act::None;
+                self.animate()
             }
             windows_sys::Win32::UI::Controls::WM_MOUSELEAVE
                 if (self.ui.page == Page::Long || self.ui.page.is_panel()) && self.ui.hot != Act::None =>

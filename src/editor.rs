@@ -1156,7 +1156,7 @@ impl Editor {
         }
     }
     /// 命中四角和四边。使用拖动起点计算每帧位置，避免来回移动造成累计舍入误差。
-    fn edge(r: Area, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+    pub(crate) fn edge(r: Area, (x, y): (i32, i32)) -> Option<(i32, i32)> {
         if r.w <= 0 || r.h <= 0 || !r.inset(-6).hit(x, y) {
             return None;
         }
@@ -1173,7 +1173,7 @@ impl Editor {
         let v = side(y, r.y, r.y + r.h);
         (h != 0 || v != 0).then_some((h, v))
     }
-    fn resized(r: Area, b: Area, (sx, sy): (i32, i32), dx: i32, dy: i32) -> Area {
+    pub(crate) fn resized(r: Area, b: Area, (sx, sy): (i32, i32), dx: i32, dy: i32) -> Area {
         let x = if sx < 0 { (r.x + dx).clamp(b.x, (r.x + r.w - 1).max(b.x)) } else { r.x };
         let y = if sy < 0 { (r.y + dy).clamp(b.y, (r.y + r.h - 1).max(b.y)) } else { r.y };
         let right = if sx > 0 { (r.x + r.w + dx).clamp(x + 1, (b.x + b.w).max(x + 1)) } else { r.x + r.w };
@@ -2408,6 +2408,18 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
             }
             line(c, &[(12, 12), (16, 12), (16, 16), (19, 16)]);
             line(c, &[(12, 16), (12, 19), (16, 19)])
+        }
+        Act::Translate => {
+            line(c, &[(1, 5), (12, 5)]);
+            line(c, &[(6, 1), (7, 5)]);
+            line(c, &[(10, 5), (8, 10), (5, 13), (1, 15)]);
+            line(c, &[(3, 8), (6, 11), (10, 13)]);
+            line(c, &[(10, 19), (15, 8), (19, 19)]);
+            line(c, &[(12, 16), (18, 16)])
+        }
+        Act::Review => {
+            line(c, &[(10, 1), (18, 4), (18, 10), (16, 14), (10, 19), (4, 14), (2, 10), (2, 4), (10, 1)]);
+            c.rounded(rect(x + 5, y + 7, 10, 5), 2, color)
         }
         Act::Table => {
             c.outline(rect(x + 1, y + 2, 18, 16), false, 1.6, color);

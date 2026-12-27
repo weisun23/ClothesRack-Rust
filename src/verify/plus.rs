@@ -24,7 +24,7 @@ pub(super) fn files_ready(app: &mut App) -> io::Result<()> {
 }
 /// 使用与产品相同的挂架绘制路径生成文档演示。所有挂件均来自本轮合成资料。
 fn rack_gallery(app: &mut App) -> io::Result<()> {
-    let path = app.root.join("挂架演示-4.0.gif");
+    let path = app.root.join("挂架演示-4.4.gif");
     let file = fs::File::create_new(path)?;
     let mut enc = gif::Encoder::new(file, 960, 214, &[]).map_err(io::Error::other)?;
     enc.set_repeat(gif::Repeat::Infinite).map_err(io::Error::other)?;
@@ -132,6 +132,45 @@ fn rack_actions(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     snap(app, "极简挂架")?;
     app.s.minimal_rack = false;
     app.s.rack_mut().rods[0].marker = None;
+    let pin = bounds(app, Act::RackPick(9))?;
+    let (px, py) = (pin.x + pin.w / 2, pin.y + pin.h / 2);
+    mouse(app, WM_LBUTTONDOWN, false, px, py)?;
+    mouse(app, WM_LBUTTONUP, false, px, py)?;
+    app.away = Some(Instant::now() - Duration::from_secs(40));
+    app.pulse()?;
+    assert_ok(app.ui.page == Page::Rack && app.ui.stay_open, "临时固定未生效")?;
+    snap(app, "挂架临时固定")?;
+    // 验证透明处让出系统点击，同时保留绳子周围 12 像素的文件投放区。
+    let frame = app.frame.as_ref().unwrap();
+    let sample = |x: i32, y: i32| {
+        let (dx, dy) = ((x as f32 * app.dpi) as usize, (y as f32 * app.dpi) as usize);
+        frame.pixels()[dy * frame.w as usize + dx] >> 24
+    };
+    let w = (frame.w as f32 / app.dpi).round() as i32;
+    let target = crate::model::height(app.s.theme, 0, 0.5, 0.5, 0., app.s.spacing()).round() as i32;
+    assert_ok(sample(w / 2, 3) == 0, "固定时透明处挡住下层窗口")?;
+    assert_ok(sample(w / 2, target - 9) > 0 && sample(px, py) > 0, "固定后绳子或图钉不能接收点击")?;
+    let mut ui = desk::Ui::default();
+    ui.page = Page::Rack;
+    ui.stay_open = true;
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut sample = Canvas::new((1060. * scale) as i32, (340. * scale) as i32)?;
+        sample.scale(scale);
+        ui.scale = scale;
+        ui.rack(&mut sample, &app.s, 1060, 340);
+        let alpha =
+            |row: i32| sample.pixels()[(row as f32 * scale) as usize * sample.w as usize + sample.w as usize / 2] >> 24;
+        assert_ok(alpha(3) == 0 && alpha(target - 11) > 0, &format!("挂架透明区与投放区缩放异常 {scale}"))?;
+    }
+    let first = bounds(app, Act::Card(0, 0))?;
+    mouse(app, WM_MOUSEMOVE, false, first.x + 22, first.y + 23)?;
+    app.event(&MSG { hwnd: app.h, message: windows_sys::Win32::UI::Controls::WM_MOUSELEAVE, ..unsafe { zeroed() } })?;
+    assert_ok(app.ui.hovered.is_none() && app.ui.hot == Act::None, "固定时移出挂件仍有悬停")?;
+    app.key(27)?;
+    assert_ok(app.ui.page == Page::Hidden && !app.ui.stay_open, "关闭后未解除本次固定")?;
+    app.open(Page::Rack)?;
+    app.timer(PULSE, 0);
+    app.slide = None;
     app.paint()?;
     let before = app.s.rack().clone();
     let first = bounds(app, Act::Card(0, 0))?;
@@ -149,6 +188,7 @@ fn rack_actions(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     snap(app, "挂架框选")?;
     mouse(app, WM_LBUTTONUP, true, second.x + second.w - 5, second.y + 6)?;
     assert_ok(app.picked_rack() == before.rods[0].items[..2], "选区多选范围错误")?;
+    assert_ok(bounds(app, Act::RackPick(8))?.w > 30, "多选后缺少导出入口")?;
     snap(app, "挂架多选")?;
     app.action(Act::RackPick(3))?;
     assert_ok(
@@ -398,6 +438,37 @@ fn visuals(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         updated.accent == desk::ACCENTS[1].1 && updated.font_scale == 110 && updated.compact_panel,
         "界面试选没有保存",
     )?;
+    app.open(Page::Themes)?;
+    let old = (app.s.theme, app.s.line_width, app.s.line_curve);
+    let state = fs::read(app.root.join("state.json"))?;
+    for save in [false, true] {
+        click(app, Act::LineStyle)?;
+        for n in [50, 2, 13, 21, 32, 40] {
+            click(app, Act::LineChoice(n))?;
+        }
+        snap(app, "自定义绳线预览")?;
+        if save {
+            click(app, Act::LineChoice(52))?;
+            let saved = records::load(&app.root)?;
+            assert_ok(
+                saved.theme == 11
+                    && saved.line_width == 12
+                    && saved.line_curve == -20
+                    && saved.line_clip == 2
+                    && saved.line_braid,
+                "应用绳线没有保存所选参数",
+            )?;
+        } else {
+            app.key(27)?;
+            assert_ok(
+                app.ui.line_edit.is_none()
+                    && old == (app.s.theme, app.s.line_width, app.s.line_curve)
+                    && state == fs::read(app.root.join("state.json"))?,
+                "取消绳线预览污染了实际设置",
+            )?;
+        }
+    }
+    app.open(Page::Settings)?;
     app.action(Act::Minimize)?;
     assert_ok(unsafe { IsIconic(app.h) != 0 }, "主面板无法最小化")?;
     unsafe {

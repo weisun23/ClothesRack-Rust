@@ -1,7 +1,7 @@
 //! 文件和批量图片工具复用工具箱标签、工作线程、原生文件对话框和结果面板。
 //! 拖入只预览。写入由用户手动触发，默认每批单独建目录。
 use super::*;
-mod collection;
+pub(crate) mod collection;
 use crate::files::{checksum, ordinary, verified_copy};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,7 +24,7 @@ fn next(stop: &AtomicUsize) -> io::Result<()> {
 fn problem(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
-fn safe_name(name: &str) -> bool {
+pub(super) fn safe_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
     !name.is_empty()
         && !name.ends_with([' ', '.'])
@@ -147,7 +147,7 @@ impl Toolbox {
             81 => "源文件",
             82 => "分片清单",
             83..=85 | 90 | 108 => "源图片",
-            109..=113 => "已选",
+            109..=113 => local("已选", "Files"),
             _ => "源文件",
         };
         c.text(&format!("{caption}  {file_count}"), rect(x + 14, y + 9, l - 145, 32), 15, INK, true, false);
@@ -244,10 +244,11 @@ impl Toolbox {
             self.button(c, rect(x, h - 47, 78, 33), "拖出", Action::DragFiles, false);
             self.link(c, rect(x + 82, h - 47, 102, 33), "移除当前行", Action::RemoveFile);
             self.link(c, rect(x + 186, h - 47, 91, 33), "复制文件", Action::CopyFiles);
+            self.link(c, rect(x + 280, h - 47, 91, 33), "局域网发送", Action::Lan(5));
         }
-        let padding = if id == 113 && file_count > 0 { 283 } else { 0 };
+        let padding = if id == 113 && file_count > 0 { 375 } else { 0 };
         let status = if self.draft.status.is_empty() {
-            "预览不会改动原件，切换工具会停止当前任务"
+            "切换工具继续处理 · 橙点进行中，绿点可查看结果"
         } else {
             &self.draft.status
         };
@@ -410,7 +411,7 @@ fn plan(paths: &[&str], rule: &str, in_place: bool) -> io::Result<Vec<String>> {
     Ok(names)
 }
 /// MoveFileW 不替换已有文件。中途取消或失败时，按相反顺序恢复已完成的改名。
-fn move_new(source: &str, dest: &str) -> io::Result<()> {
+pub(super) fn move_new(source: &str, dest: &str) -> io::Result<()> {
     if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(wide(source).as_ptr(), wide(dest).as_ptr()) } == 0 {
         return Err(io::Error::last_os_error());
     }

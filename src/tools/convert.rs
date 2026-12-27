@@ -22,6 +22,7 @@ fn invalid(reason: impl Into<String>) -> io::Error {
 pub(super) struct Output {
     pub text: String,
     pub translation: Option<super::translate::PageData>,
+    pub sheet: Option<Box<super::sheet::Sheet>>,
     pub image: Option<(i32, i32, Vec<u32>)>,
     pub color: Option<u32>,
     pub preview: Grid,
@@ -91,21 +92,17 @@ pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &Ato
     }
     out.text = match id {
         2 => return picture(v, None, m, a, b),
-        3 | 4 => {
+        3 => {
+            let page = super::translate::read_image(Some(v.into()), None)?;
+            out.text = page.source.clone();
+            out.translation = Some(page);
+            return Ok(out);
+        }
+        4 => {
             let img = Canvas::load(v, 2560).map_err(|_| invalid("无法解码图片，请检查图片格式和尺寸"))?;
-            let text = if id == 4 {
-                paint::read_qr(img.qr_pixels()).join("\n\n")
-            } else {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                records::recognize(vec![v.to_owned()], tx)?;
-                rx.try_recv().ok().and_then(|p| p.1).unwrap_or_default()
-            };
+            let text = paint::read_qr(img.qr_pixels()).join("\n\n");
             if text.trim().is_empty() {
-                return Err(invalid(if id == 3 {
-                    "未识别出文字，请检查系统识别语言和图片清晰度"
-                } else {
-                    "未发现二维码，请选择完整、清晰的图片"
-                }));
+                return Err(invalid("未发现二维码，请选择完整、清晰的图片"));
             }
             out.image = Some((img.w, img.h, img.pixels().to_vec()));
             text

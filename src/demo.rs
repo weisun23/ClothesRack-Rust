@@ -18,6 +18,10 @@ pub(super) struct Overlay {
     drawing: bool,
     last: (i32, i32),
     bar: Vec<(Area, u32)>,
+    // 演示期间只分配一张全屏画布。冻结对照保留镜头中的小区域，退出即释放。
+    frame: Option<Canvas>,
+    lens: Option<Canvas>,
+    frozen: Option<Canvas>,
 }
 impl Drop for Overlay {
     fn drop(&mut self) {
@@ -54,21 +58,35 @@ impl Overlay {
             drawing: false,
             last: (i32::MIN, i32::MIN),
             bar: vec![],
+            frame: None,
+            lens: None,
+            frozen: None,
         })
     }
     pub fn owns(&self, h: HWND) -> bool {
         self.h == h
+    }
+    fn freeze(&mut self) {
+        if self.frozen.take().is_none() {
+            self.frozen = self.lens.take();
+        }
     }
     fn paint(&mut self, point: (i32, i32), sample: Option<&Path>, fixture: Option<&Canvas>) -> io::Result<()> {
         let (x, y) = (point.0.clamp(0, self.screen.w - 1), point.1.clamp(0, self.screen.h - 1));
         self.last = (x, y);
         let bounds = self.screen;
         let k = self.k.min(bounds.w as f32 / 684.);
-        let mut c = Canvas::new(bounds.w, bounds.h)?;
-        // 透明度为 1 的演示层只负责鼠标命中，不让绘制误操作到底下的应用。
-        c.clear(0x01000000);
+        let mut c = match self.frame.take() {
+            Some(frame) if (frame.w, frame.h) == (bounds.w, bounds.h) => frame,
+            _ => Canvas::new(bounds.w, bounds.h)?,
+        };
+        c.scale(1.);
+        if self.mode != ZOOM {
+            self.lens = None;
+        }
+        // 一层极低透明度命中背景，防止演示中误点底层窗口。
+        c.clear(if self.mode == LIGHT { 0xac060e1a } else { 0x01000000 });
         if self.mode == LIGHT {
-            c.clear(0xac060e1a);
             let r = self.size;
             for row in (y - r).max(0)..(y + r).min(bounds.h) {
                 let distance = ((r * r - (row - y) * (row - y)) as f32).sqrt() as i32;
@@ -83,8 +101,17 @@ impl Overlay {
             let w = (self.size * 3).min(bounds.w - 8);
             let h = (self.size * 2).min(bounds.h - 8);
             let region = rect((x - w / 2).clamp(3, bounds.w - w - 3), (y - h / 2).clamp(3, bounds.h - h - 3), w, h);
-            let a = w / self.scale;
-            let b = h / self.scale;
+            let region = if self.frozen.is_some() {
+                let width = w.min((bounds.w - 26) / 2);
+                let height = h.min((bounds.h - (109. * k) as i32).max(32));
+                let left = ((bounds.w - 2 * width - 14) / 2).max(3);
+                let top = (bounds.h - height - (88. * k) as i32).max(6) / 2;
+                rect(left + width + 14, top, width, height)
+            } else {
+                region
+            };
+            let a = (region.w / self.scale).max(1);
+            let b = (region.h / self.scale).max(1);
             let src = rect((x - a / 2).clamp(0, bounds.w - a), (y - b / 2).clamp(0, bounds.h - b), a, b);
             let pic = if let Some(view) = fixture {
                 view.crop(src)?
@@ -94,9 +121,21 @@ impl Overlay {
             c.smoothing(false);
             c.blit(&pic, region);
             c.outline(region, false, 4., 0xff3bbfb7);
-            let b = rect(region.x + 10, region.y + 10, 60, 26);
+            // 保存的是实时镜头的原始小图，避免把倍率标签和标注一起冻结到参考侧。
+            self.lens = Some(pic);
+            if let Some(frozen) = &self.frozen {
+                let base = region.shifted(-region.w - 14, 0);
+                c.fill(base, 0xff253446);
+                let fit = base.inset(3).fit(frozen.w, frozen.h);
+                c.blit(frozen, fit);
+                c.outline(base, false, 4., 0xff8ab4ff);
+                let r = rect(base.x + 8, base.y + 8, 76, 28);
+                c.rounded(r, 7, 0xff264d93);
+                c.text("已冻结", r, 14, WHITE, true, true);
+            }
+            let b = rect(region.x + 8, region.y + 8, 95, 28);
             c.rounded(b, 8, 0xe41b2a42);
-            c.text(&format!("{}×", self.scale), b, 14, WHITE, true, true);
+            c.text(&format!("实时  {}×", self.scale), b, 14, WHITE, true, true);
         }
         for (color, width, points) in &self.lines {
             if points.len() == 1 {
@@ -114,7 +153,11 @@ impl Overlay {
             (123, "聚光灯"),
             (124, "画笔"),
             (125, "放大镜"),
-            (1, "撤销"),
+            if self.mode == ZOOM {
+                (7, if self.frozen.is_some() { "取消对照" } else { "冻结对照" })
+            } else {
+                (1, "撤销")
+            },
             (2, "清屏"),
             (3, "颜色"),
             (4, "−"),
@@ -145,7 +188,9 @@ impl Overlay {
         if let Some(path) = sample {
             c.save(path)?
         }
-        c.present(self.h, bounds.x, bounds.y, 255)
+        c.present(self.h, bounds.x, bounds.y, 255)?;
+        self.frame = Some(c);
+        Ok(())
     }
     fn adjust(&mut self, delta: i32) {
         match self.mode {
@@ -162,6 +207,7 @@ impl Overlay {
             SHUT | CHANGE => return Ok(true),
             WM_KEYDOWN => match m.wParam {
                 27 => return Ok(true),
+                32 if self.mode == ZOOM && m.lParam & (1 << 30) == 0 => action = 7,
                 90 if pressed(17) => action = 1,
                 46 => action = 2,
                 49..=51 => action = m.wParam as u32 + 74,
@@ -202,7 +248,10 @@ impl Overlay {
                     if line.len() < 12000 && line.last() != Some(&pt) {
                         line.push(pt)
                     }
-                } else if self.mode == DRAW || pt == self.last {
+                } else if self.mode == DRAW
+                    || pt == self.last
+                    || self.mode == ZOOM && self.bar.iter().any(|(r, _)| r.hit(x, y))
+                {
                     return Ok(false);
                 }
             }
@@ -222,10 +271,14 @@ impl Overlay {
             }
             4 | 5 => self.adjust(if action == 4 { -1 } else { 1 }),
             6 => return Ok(true),
+            7 if self.mode == ZOOM => self.freeze(),
             LIGHT | DRAW | ZOOM => self.mode = action,
             _ => {}
         }
         if action != 0 {
+            if self.mode != ZOOM {
+                self.frozen = None;
+            }
             unsafe {
                 KillTimer(self.h, 1);
                 if self.mode == ZOOM {
@@ -285,5 +338,22 @@ pub(super) fn verify(root: &Path) -> io::Result<()> {
         view.mode = mode;
         view.paint((418, 168), Some(&root.join(format!("{title}.png"))), Some(&stage))?
     }
+    let handle = view.frame.as_ref().unwrap().screen_dc();
+    view.freeze();
+    crate::verify::assert_ok(
+        view.frozen.as_ref().is_some_and(|f| !f.pixels().contains(&0xff1573dc)),
+        "冻结内容不应包含画笔和工具标签",
+    )?;
+    stage.clear(0xff167f32);
+    view.paint((436, 219), Some(&root.join("冻结与实时对照.png")), Some(&stage))?;
+    let pic = view.frame.as_ref().unwrap();
+    crate::verify::assert_ok(pic.screen_dc() == handle, "演示绘图未复用画布")?;
+    let colors = pic.pixels();
+    crate::verify::assert_ok(
+        colors.contains(&0xff167f32) && colors.contains(&0xffe6ebf7),
+        "冻结帧和实时画面没有同时显示",
+    )?;
+    view.freeze();
+    crate::verify::assert_ok(view.frozen.is_none(), "取消冻结未释放像素")?;
     Ok(())
 }

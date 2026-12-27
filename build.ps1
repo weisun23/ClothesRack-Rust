@@ -35,8 +35,14 @@ New-Item -ItemType Directory -Path 'releases' -Force | Out-Null
 $licenses = @([IO.File]::ReadAllText("$PSScriptRoot/NOTICE"), [IO.File]::ReadAllText("$PSScriptRoot/LICENSE"))
 $metadata = cargo metadata --locked --filter-platform x86_64-pc-windows-gnu --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw '依赖元数据读取失败' }
+# metadata 还列出当前未启用的可选算法。按实际 Windows 依赖树打包许可，并校验每个构建包都有对应元数据。
+$built = @(cargo tree --locked --target x86_64-pc-windows-gnu --edges normal,build --prefix none --format '{p}')
+if ($LASTEXITCODE -ne 0 -or !$built.Count) { throw '依赖列表读取失败' }
+$built = @($built | ForEach-Object { ($_ -split ' ')[0,1] -join ' ' } | Sort-Object -Unique)
+$known = @($metadata.packages | ForEach-Object { "$($_.name) v$($_.version)" })
+if ($built | Where-Object { $known -notcontains $_ }) { throw '构建依赖缺少许可元数据' }
 foreach ($package in $metadata.packages) {
-    if (-not $package.source) { continue }
+    if (-not $package.source -or $built -notcontains "$($package.name) v$($package.version)") { continue }
     $folder = Split-Path -Parent $package.manifest_path
     $licenses += "$($package.name) $($package.version)   $($package.license)"
     # 同一仓库发布的子包可能不包含仓库根目录中的许可。只为已核实的版本使用原许可。

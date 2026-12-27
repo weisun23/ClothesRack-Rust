@@ -129,7 +129,7 @@ fn capture(path: &Path) -> bool {
         .and_then(|s| s.strip_prefix("截图_")?.strip_suffix(".png"))
         .is_some_and(|n| n.len() == 13 && n.bytes().all(|c| c.is_ascii_digit()))
 }
-fn pixels(path: &str) -> io::Result<(u64, u32, u32)> {
+pub(super) fn pixels(path: &str) -> io::Result<(u64, u32, u32)> {
     let (c, w, h) = Canvas::load_size(path, 96, 40_000_000)?;
     let mut tiny = Canvas::new(9, 8)?;
     tiny.clear(WHITE);

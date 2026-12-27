@@ -15,15 +15,22 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
-## What's new in [4.0.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.0.0)
+## What's new in [4.4.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.4.0)
 
 Upgrade through Settings or run the installer above. Your records, shortcuts and startup preference carry over.
 
+- Pin the rack open and click through the empty space around it. Export selected items with **Ctrl+S** or group similar pictures. In Materials, preview a custom cord with different colors, widths, curves, textures and clips.
+- Use **Trim recording** to keep multiple segments or cut a section from the middle. The green bars show which segments will be exported. Select the cover frame on the timeline and fine-tune it with the arrow keys. Masks cover all frames, including the cover image, and leave the audio intact.
+- Click a recognized line for its source region. Use the arrow keys to review table cells and **Shift** to select a range. Identical first rows stay in the grid for review. Compare translations in a separate window.
+- In **LAN transfer**, the receiver manually starts a two-minute listener on a private IPv4 subnet. Enter the displayed address on the sender, compare the whole code on both screens and confirm on both devices. The receiver reviews the file names and sizes before choosing a folder. Use only on trusted networks. Up to 64 files and 4 GiB per transfer. The app does not scan for devices. [View the transfer window](docs/images/en-tool-128.png).
+
+## Screenshots, recording and tools
+
 - Capture a region, review the recognized cells and export to XLSX, CSV or TSV. For translation, start with the built-in Chinese–English glossary or import your own TSV. Connecting to an OpenAI-compatible service requires explicit review before each request. Only the approved text and translation parameters are sent. Keys stay in Windows Credential Manager.
 - Record a region, window or monitor as MP4 or GIF. The microphone, system audio and shortcut overlay start off. Use the timeline and drag a crop box to save a separate clip.
-- Open a sticky note from the text history, check off tasks or set a reminder. The file shelf can collect files from different folders and copy or zip them together. Tools now offers 128 entries, including reusable workflows.
+- Open a sticky note from the text history, check off tasks or set a reminder. The file shelf can collect files from different folders and copy or zip them together. Tools now offers 129 entries, including reusable workflows.
 
-![Changing rack layers and materials](docs/images/挂架演示-4.0.gif)
+![Changing rack layers and materials](docs/images/挂架演示-4.4.gif)
 
 - Press **Ctrl+K** in the main panel for the launcher. Search tools, tags and records or enter a calculation. Assign global shortcuts for the launcher and toolbox in Settings.
 - Ctrl-click or Ctrl-drag on the rack to select multiple items. Press **Ctrl+G** to stack items on one rod. Drag images and notes back to the basket or envelope to detach them.

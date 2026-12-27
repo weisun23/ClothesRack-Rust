@@ -1,6 +1,6 @@
 //! 短时截图操作卡。只保留缩略图和路径，建议仅在用户启用时在本机计算。
 use super::*;
-pub(super) const ACTIONS: [(Act, &str); 7] = [
+pub(super) const ACTIONS: [(Act, &str); 9] = [
     (Act::Copy, "复制"),
     (Act::Pin, "贴图"),
     (Act::Edit, "编辑"),
@@ -8,6 +8,8 @@ pub(super) const ACTIONS: [(Act, &str); 7] = [
     (Act::Qr, "扫码"),
     (Act::Save, "另存"),
     (Act::Table, "转表格"),
+    (Act::Translate, "翻译"),
+    (Act::Review, "脱敏"),
 ];
 const PREVIEW: Act = Act::Tool(199);
 pub(super) struct Card {
@@ -42,7 +44,7 @@ impl Card {
     }
     pub(super) fn draw(&mut self, s: &State, sample: Option<&Path>) -> io::Result<()> {
         let k = self.ratio;
-        let height = if self.expanded { 244 } else { 202 };
+        let height = if self.expanded { 278 } else { 202 };
         let mut c = Canvas::new((308. * k) as i32, (height as f32 * k) as i32)?;
         c.dark = dark_mode(s.appearance);
         c.style(s.accent, 100);
@@ -68,7 +70,15 @@ impl Card {
                 if s.shot_actions.contains(&(i as u8)) {
                     continue;
                 }
-                desk::button(&mut c, &mut self.hits, a, rect(16 + index * 69, 14, 65, 30), name, false, self.hot);
+                desk::button(
+                    &mut c,
+                    &mut self.hits,
+                    a,
+                    rect(17 + index % 3 * 93, 14 + index / 3 * 34, 87, 29),
+                    name,
+                    false,
+                    self.hot,
+                );
                 index += 1;
             }
         }
@@ -293,6 +303,13 @@ impl App {
         match action {
             Act::SendTool => self.send_items(vec![item])?,
             Act::Ocr => self.extract_text(path)?,
+            Act::Translate => {
+                self.direct_tool(121)?;
+                if let Some(t) = &mut self.toolbox {
+                    t.translate_image(Some(path), None)?
+                }
+            }
+            Act::Review => self.load_photo(&path, files::Photo::Review)?,
             Act::Table => {
                 self.direct_tool(120)?;
                 if let Some(t) = &mut self.toolbox {

@@ -18,6 +18,7 @@ pub(super) enum Photo {
     Promote(usize, Act, (u32, u32, std::time::SystemTime), Option<(i32, i32)>),
     Pin(Option<(i32, i32)>),
     Read(Option<(u32, u32, std::time::SystemTime)>),
+    Review,
     Edit,
 }
 pub(super) enum Task {
@@ -28,6 +29,8 @@ pub(super) enum Task {
     Pdf,
     Compare,
     Duplicates,
+    Bundle(u64),
+    RackCopy(Vec<String>),
     Scan(PathBuf, HashSet<String>, usize, bool),
     Archive(PathBuf, Box<State>),
     Restore(PathBuf),
@@ -39,6 +42,7 @@ enum Output {
     Directory(PathBuf),
     Compared(Box<[Thumb; 3]>),
     Duplicates(HashSet<String>, usize),
+    Bundles(u64, Vec<Vec<String>>, usize),
     Disk(Box<storage::Disk>),
     Imported(Box<State>, PathBuf, Vec<PathBuf>),
     Relink(Vec<(String, String)>, usize),
@@ -135,6 +139,30 @@ fn duplicates(paths: &[String], done: &AtomicUsize) -> io::Result<Output> {
     }
     check(done)?;
     Ok(Output::Duplicates(extra, skipped))
+}
+
+/// 每根杆最多 50 个挂件。只与组首比较，避免相似关系链把首尾差异大的画面叠到一起。
+fn similar_groups(paths: &[String], done: &AtomicUsize) -> io::Result<(Vec<Vec<String>>, usize)> {
+    let mut groups = Vec::<Vec<String>>::new();
+    let mut samples = Vec::<(u64, u32, u32)>::new();
+    let mut skipped = 0;
+    for (i, path) in paths.iter().enumerate() {
+        advance(done, i)?;
+        let Ok(sample) = storage::pixels(path) else {
+            skipped += 1;
+            continue;
+        };
+        if let Some(pos) = samples.iter().position(|&(hash, aspect, light)| {
+            (hash ^ sample.0).count_ones() <= 4 && aspect.abs_diff(sample.1) < 5 && light.abs_diff(sample.2) < 12
+        }) {
+            groups[pos].push(path.clone())
+        } else {
+            samples.push(sample);
+            groups.push(vec![path.clone()]);
+        }
+    }
+    groups.retain(|g| g.len() > 1);
+    Ok((groups, skipped))
 }
 
 fn render_sheet(paths: &[String], vertical: bool, done: &AtomicUsize) -> io::Result<Canvas> {
@@ -254,6 +282,43 @@ fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize)
         Task::Archive(root, state) => return export_archive(&root, directory()?, &state, done),
         Task::Restore(root) => return stage_archive(directory()?, &root, done),
         Task::Repair => return relinks(directory()?, paths, done),
+        Task::Bundle(scene) => {
+            let (groups, skipped) = similar_groups(&paths, done)?;
+            return Ok(Output::Bundles(scene, groups, skipped));
+        }
+        Task::RackCopy(notes) => {
+            check(done)?;
+            let dest = directory()?.join(format!("挂架副本-{}", now()));
+            fs::create_dir(&dest)?;
+            let result = (|| -> io::Result<()> {
+                if !paths.is_empty() {
+                    let files = paths.iter().map(String::as_str).collect::<Vec<_>>();
+                    crate::tools::batch::collection::run(113, 0, &files, "", Some(&dest), done)?;
+                }
+                if !notes.is_empty() {
+                    let mut sub = dest.join("文字与链接");
+                    for n in 2..=paths.len() + 1 {
+                        if !sub.try_exists()? {
+                            break;
+                        }
+                        sub = dest.join(format!("文字与链接-{n}"));
+                    }
+                    fs::create_dir(&sub)?;
+                    for (i, text) in notes.iter().enumerate() {
+                        advance(done, paths.len() + i)?;
+                        let mut f = fs::File::create_new(sub.join(format!("{:03}.txt", i + 1)))?;
+                        f.write_all(text.as_bytes())?;
+                        f.sync_all()?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let _ = fs::remove_dir(&dest);
+                return Err(e);
+            }
+            return Ok(Output::Directory(dest));
+        }
         _ => {}
     }
     if paths.is_empty() {
@@ -368,9 +433,28 @@ fn compare(paths: &[String], done: &AtomicUsize) -> io::Result<Output> {
     if paths.len() != 2 {
         return Err(io::Error::other("请选择两张图片"));
     }
-    let left = decode_image(paths[0].clone(), 2560)?;
+    let mut left = decode_image(paths[0].clone(), 2560)?;
     advance(done, 1)?;
-    let right = decode_image(paths[1].clone(), 2560)?;
+    let mut right = decode_image(paths[1].clone(), 2560)?;
+    // 两张图按同一个原始像素比例缩放。单独缩至上限会把 2 倍尺寸的同图当作完全一致。
+    let longest = left.info.0.max(left.info.1).max(right.info.0).max(right.info.1);
+    if longest > 2560 {
+        for thumb in [&mut left, &mut right] {
+            let side = thumb.info.0.max(thumb.info.1);
+            let limit = ((side * 2560 + longest / 2) / longest).max(1) as i32;
+            if limit < thumb.width.max(thumb.height) {
+                let pic = Canvas::thumbnail(
+                    &thumb.pixels,
+                    thumb.width as usize,
+                    rect(0, 0, thumb.width, thumb.height),
+                    rect(0, 0, limit, limit),
+                )?;
+                thumb.width = pic.w;
+                thumb.height = pic.h;
+                thumb.pixels = pic.pixels().to_vec();
+            }
+        }
+    }
     let (w, h) = (left.width.max(right.width), left.height.max(right.height));
     let mut diff = Thumb {
         path: String::new(),
@@ -406,6 +490,7 @@ pub(super) struct Compare {
     pics: [Canvas; 3],
     dimensions: [(u32, u32); 2],
     difference: f64,
+    changes: Option<Area>,
     reduced: bool,
     mode: usize,
     split: f32,
@@ -422,7 +507,18 @@ impl Compare {
             || b.width as u32 != b.info.0
             || b.height as u32 != b.info.1;
         let dimensions = [(a.info.0, a.info.1), (b.info.0, b.info.1)];
-        let difference = d.info.2 as f64 * 100. / d.pixels.len() as f64;
+        let valid = a.width * a.height + b.width * b.height - a.width.min(b.width) * a.height.min(b.height);
+        let difference = d.info.2 as f64 * 100. / f64::from(valid.max(1));
+        let mut bounds = (d.width, d.height, -1, -1);
+        // 差异层只有红色表示变化。定位所需边界只在首次载入时求一次。
+        for (y, row) in d.pixels.chunks_exact(d.width as usize).enumerate() {
+            if let Some(first) = row.iter().position(|p| *p == 0xfff33e5e) {
+                let last = row.iter().rposition(|p| *p == 0xfff33e5e).unwrap_or(first);
+                bounds = (bounds.0.min(first as i32), bounds.1.min(y as i32), bounds.2.max(last as i32), y as i32)
+            }
+        }
+        let (x, y, right, bottom) = bounds;
+        let changes = (right >= x).then(|| rect(x, y, right - x + 1, bottom - y + 1));
         let canvas = |thumb: Thumb| -> io::Result<Canvas> {
             let mut c = Canvas::new(thumb.width, thumb.height)?;
             c.data().copy_from_slice(&thumb.pixels);
@@ -437,6 +533,7 @@ impl Compare {
             dy: 0.,
             dimensions,
             difference,
+            changes,
             reduced,
         })
     }
@@ -498,6 +595,16 @@ impl Compare {
             }
         }
     }
+    fn locate_changes(&mut self) -> bool {
+        let Some(area) = self.changes else { return false };
+        let img = &self.pics[2];
+        let k = (VIEW.w as f32 / img.w as f32).min(VIEW.h as f32 / img.h as f32);
+        self.mode = 3;
+        self.zoom = ((VIEW.w as f32 / area.w as f32).min(VIEW.h as f32 / area.h as f32) * 0.82 / k).clamp(1., 12.);
+        self.dx = 0.5 - (2 * area.x + area.w) as f32 / (2 * img.w) as f32;
+        self.dy = 0.5 - (2 * area.y + area.h) as f32 / (2 * img.h) as f32;
+        true
+    }
     fn zoom_by(&mut self, scale: f32) {
         self.zoom = (self.zoom * scale).clamp(1., 12.);
         if self.zoom <= 1. {
@@ -517,6 +624,7 @@ impl Ui {
         for (i, title) in ["左右", "上下", "滑动", "差异"].into_iter().enumerate() {
             btn(Act::Compare(i), rect(205 + i as i32 * 82, 96, 74, 33), title, view.mode == i)
         }
+        btn(Act::Compare(12), rect(532, 96, 58, 33), "定位", false);
         btn(Act::Compare(4), rect(596, 96, 45, 33), "−", false);
         btn(Act::Compare(5), rect(648, 96, 89, 33), &format!("{:.0}%", view.zoom * 100.), false);
         btn(Act::Compare(6), rect(744, 96, 45, 33), "+", false);
@@ -567,6 +675,12 @@ impl App {
                 v.split = 0.5;
             }
             6 => v.zoom_by(1.25),
+            12 => {
+                if !v.locate_changes() {
+                    self.flash("当前对比清晰度下没有发现差异");
+                    return Ok(());
+                }
+            }
             7 => {
                 let Some(path) = choose(true, "png") else { return Ok(()) };
                 let p = Path::new(&path);
@@ -668,6 +782,7 @@ impl App {
         }
         let total = match &task {
             Task::Archive(_, s) => s.images.len().max(1),
+            Task::RackCopy(notes) => paths.len() + notes.len(),
             Task::Restore(_) | Task::Scan(..) => 1,
             _ => paths.len(),
         };
@@ -676,7 +791,7 @@ impl App {
             return Ok(());
         }
         let dir = match task {
-            Task::Duplicates | Task::Compare | Task::Photo(..) | Task::Scan(..) => None,
+            Task::Duplicates | Task::Compare | Task::Photo(..) | Task::Scan(..) | Task::Bundle(..) => None,
             _ => {
                 let Some(dir) = select_directory("选择输出或资料目录") else { return Ok(()) };
                 Some(PathBuf::from(dir))
@@ -812,11 +927,15 @@ impl App {
                     }
                     self.dirty_pins();
                     self.used(&item)?;
-                } else if matches!(mode, Photo::Edit) {
+                } else if matches!(mode, Photo::Edit | Photo::Review) {
                     self.edit(image, true)?;
                     self.edit_file = Some(item.path().to_owned());
                     self.ed.as_mut().unwrap().file_mode = true;
-                    self.paint()?
+                    self.paint()?;
+                    if matches!(mode, Photo::Review) {
+                        // 沿用编辑器的本机 OCR、逐行确认和导出副本，原始截图保持不变。
+                        self.edit_action(Act::Review)?
+                    }
                 } else {
                     let ok = copy_ready(self.h, &image, Some(item.path()), png.as_deref(), sequence);
                     if ok {
@@ -836,6 +955,36 @@ impl App {
                 self.ui.comparison = Some(Compare::new(*data)?);
                 self.ui.hot = Act::None;
                 self.paint()?;
+            }
+            Output::Bundles(scene, groups, skipped) => {
+                if self.ui.page != Page::Rack || self.s.rack().id != scene {
+                    return Ok(());
+                }
+                let old = self.s.clone();
+                let rack = self.s.rack_mut();
+                let mut count = 0;
+                for group in groups {
+                    let members = group.into_iter().map(Item::Image).collect::<Vec<_>>();
+                    let Some((row, _)) = rack.locate(&members[0]) else { continue };
+                    if members.iter().all(|item| {
+                        rack.rods[row].items.contains(item)
+                            && !rack.locked.contains(item)
+                            && !rack.bundles.iter().any(|g| g.contains(item))
+                    }) {
+                        rack.bundles.push(members);
+                        count += 1;
+                    }
+                }
+                if count != 0 {
+                    self.remember(old);
+                    self.ui.hot = Act::None;
+                    self.ui.hovered = None;
+                    self.ui.rack_selection.clear();
+                    self.stop_hover();
+                    self.change()?;
+                }
+                self.flash(&format!("叠放 {count} 组 · 跳过 {skipped} 张 · 原图均保留"));
+                records::log(&self.root, &format!("相似图片叠放 组数={count} 跳过={skipped}"))
             }
             Output::Duplicates(extra, skipped) => {
                 self.ui.selected = self
@@ -1709,6 +1858,80 @@ mod tests {
         assert_eq!((pairs.len(), n), (0, 1));
     }
     #[test]
+    fn different_sizes_keep_the_same_scale_and_ignore_empty_corners() {
+        let _runtime = paint::Runtime::start().unwrap();
+        let dir = std::env::temp_dir().join(format!("Rack-compare-{}-{}", std::process::id(), now()));
+        fs::create_dir(&dir).unwrap();
+        let mut paths = vec![];
+        for (w, h) in [(5120, 64), (2560, 32), (32, 64), (64, 32)] {
+            let mut img = Canvas::new(w, h).unwrap();
+            img.clear(WHITE);
+            let path = dir.join(format!("{w}.png"));
+            img.save(&path).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let done = AtomicUsize::new(0);
+        let Output::Compared(first) = compare(&paths[..2], &done).unwrap() else { panic!() };
+        assert_eq!((first[0].width, first[1].width), (2560, 1280));
+        let Output::Compared(second) = compare(&paths[2..], &done).unwrap() else { panic!() };
+        let view = Compare::new(*second).unwrap();
+        assert!((view.difference - 200. / 3.).abs() < 0.01);
+        for path in paths {
+            fs::remove_file(path).unwrap()
+        }
+        fs::remove_dir(dir).unwrap()
+    }
+    #[test]
+    fn similar_grouping_and_mixed_export_keep_sources() {
+        let _runtime = paint::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("ClothesRack-picked-{}-{}", std::process::id(), now()));
+        fs::create_dir(&root).unwrap();
+        let mut img = Canvas::new(180, 120).unwrap();
+        img.clear(WHITE);
+        img.fill(rect(10, 12, 80, 50), 0xff105890);
+        let mut paths = Vec::new();
+        for i in 0..3 {
+            if i == 1 {
+                img.fill(rect(10, 11, 3, 3), 0xff125790);
+            }
+            if i == 2 {
+                img.clear(0xff102030);
+            }
+            let path = root.join(format!("图{i}.png"));
+            img.save(&path).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let stop = AtomicUsize::new(0);
+        let (sets, skipped) = similar_groups(&paths, &stop).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(sets, vec![paths[..2].to_vec()]);
+        let source = fs::read(&paths[0]).unwrap();
+        let Output::Directory(exported) = run(
+            Task::RackCopy(vec!["原文内容".into(), "https://example.org/".into()]),
+            paths[..1].to_vec(),
+            Some(root.clone()),
+            &stop,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(fs::read(exported.join("图0.png")).unwrap(), source);
+        assert_eq!(fs::read(&paths[0]).unwrap(), source);
+        assert_eq!(fs::read_to_string(exported.join("文字与链接/001.txt")).unwrap(), "原文内容");
+        assert_eq!(fs::read_to_string(exported.join("文字与链接/002.txt")).unwrap(), "https://example.org/");
+        stop.store(usize::MAX, Ordering::Relaxed);
+        assert!(similar_groups(&paths, &stop).is_err());
+        for name in ["图0.png", "文字与链接/001.txt", "文字与链接/002.txt"] {
+            fs::remove_file(exported.join(name)).unwrap()
+        }
+        fs::remove_dir(exported.join("文字与链接")).unwrap();
+        fs::remove_dir(exported).unwrap();
+        for p in paths {
+            fs::remove_file(p).unwrap()
+        }
+        fs::remove_dir(root).unwrap();
+    }
+    #[test]
     fn batch_preserves_sources_and_checks_cancellation() {
         let _runtime = paint::Runtime::start().unwrap();
         let root = std::env::temp_dir().join(format!("clothesrack-files-{}-{}", std::process::id(), now()));
@@ -1735,6 +1958,9 @@ mod tests {
         assert_eq!(extra, HashSet::from([paths[1].clone()]));
         let Output::Compared(pair) = compare(&paths[1..], &count).unwrap() else { panic!() };
         assert_eq!(pair[2].info.2, 9);
+        let mut comparison = Compare::new(*pair).unwrap();
+        assert_eq!(comparison.changes, Some(rect(6, 6, 3, 3)));
+        assert!(comparison.locate_changes() && comparison.zoom > 1. && comparison.dx > 0. && comparison.dy > 0.);
         for (i, task) in [
             Task::Convert("png", 32, 100),
             Task::Convert("webp", 16383, 100),

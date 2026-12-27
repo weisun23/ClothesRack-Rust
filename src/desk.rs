@@ -130,6 +130,7 @@ pub enum Act {
     Remove(usize, usize),
     Theme(usize),
     LineStyle,
+    LineChoice(usize),
     Animation,
     Switch(usize),
     Number(usize),
@@ -246,6 +247,7 @@ pub enum Act {
 /// 一个表同时驱动分类、搜索、悬停说明与单项重置，保留原有开关编号。
 pub const DRAG_ACTIONS: [&str; 4] = ["拖给外部应用", "贴到桌面", "复制到剪贴板", "不执行"];
 pub const TABS: [&str; 10] = ["常规", "挂架", "截图", "贴图", "快捷键", "存储", "关于与更新", "剪贴板", "隐私", "鼠标"];
+pub const TAB_ORDER: [usize; 10] = [0, 1, 9, 2, 3, 7, 4, 5, 8, 6];
 pub const SIDEBAR_FOLD: i32 = 108;
 pub const VIEW_NAMES: [&str; 7] = ["小图", "标准", "大图", "列表", "瀑布流·小", "瀑布流", "瀑布流·大"];
 pub const SEARCH_KINDS: [&str; 5] = ["全部类型", "图片", "文字", "文件和文件夹", "网页"];
@@ -308,7 +310,7 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (8, Act::Redact, "截图脱敏规则", "管理本机正则，按需逐项复核。"),
     (7, Act::SmartClip, "智能分类与建议", "识别格式，自动为新收集的文字分类。"),
     (7, Act::FileClips, "文件复制收藏", "仅手动收藏当前复制的文件路径。"),
-    (2, Act::ShotActions, "截图卡片操作", "选择三个常用按钮和本机识别建议。"),
+    (2, Act::ShotActions, "截图卡片操作", "选择三个常用按钮，可用翻译、脱敏或转表格。"),
     (2, Act::ShotTime, "截图通知时长", "鼠标停在卡片时暂停，移开后重新计时。"),
     (9, Act::DragAction(0), "左键拖出", "拖向外部应用、桌面贴图或复制内容。"),
     (9, Act::DragAction(1), "右键拖出", "只点右键仍打开原菜单，拖出后按落点操作。"),
@@ -403,6 +405,14 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
         }
         Act::FileClips => format!("{} 项", s.file_clips.len()),
         Act::Redact => format!("{} 条", s.redact_rules.len()),
+        Act::ShotActions => {
+            let names = s.shot_actions.map(|n| crate::lang::label(crate::shot::ACTIONS[n as usize].1));
+            let mut value = names.join(" / ");
+            if s.suggest_shot {
+                value.push_str(if crate::lang::english() { " + tips" } else { " + 建议" })
+            }
+            value
+        }
         Act::ShotTime => format!("{} 秒", s.shot_seconds),
         Act::DragAction(i) => DRAG_ACTIONS[s.drag_actions[i]].to_owned(),
         Act::HoverTime => format!("{} ms", s.hover_delay),
@@ -532,7 +542,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
         let synonyms = match act {
             Act::Portable => "迁移 偏好 备份 仅设置 原图 导入 导出 贴图",
             Act::ClipPause => "定时暂停 剪贴板",
-            Act::ShotActions => "通知 按钮 自定义 扫码 智能建议 工具 截图",
+            Act::ShotActions => "通知 按钮 自定义 扫码 智能建议 工具 截图 翻译 脱敏 表格",
             Act::ShotTime | Act::Switch(29) => "截图 通知 时间 自动关闭 右下角 弹窗 消失",
             Act::DragAction(_) => "左键 右键 拖拽 拖动 拖出 贴图 复制 取消",
             Act::Autostart => "自启 登录启动 开机自启 开机自动启动",
@@ -546,7 +556,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::Number(3 | 4) => "缩略图尺寸 图片大小",
             Act::Number(5) => "多杆行距 绳子间隔 紧凑",
             Act::Number(6) => "透明度",
-            Act::Go(Page::Themes) => "绳子 晾衣杆 主题 颜色 粗细 弧度 星星",
+            Act::Go(Page::Themes) => "绳子 晾衣杆 主题 颜色 粗细 弧度 星星 夹子 纹理 编织 光面",
             Act::Switch(25) | Act::RecoverDraft => "崩溃 恢复截图 草稿 隐私",
             Act::Switch(26 | 27) => "隐藏 快捷操作 隐私 首页预览",
             Act::Exclude => "黑名单 进程 排除应用 不收集 剪贴板",
@@ -558,7 +568,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
                 "自动清理 历史 期限 天数 按日期删除 过期 数量 上限 触发 门槛 cleanup retention days limit"
             }
             Act::Switch(23) | Act::Update => "升级 新版本",
-            Act::Diagnostics => "诊断报告 故障 状态 日志",
+            Act::Diagnostics => "诊断报告 故障 状态 日志 卡顿 性能 内存 帧率 GDI",
             _ => "",
         };
         let mut phrase = format!(
@@ -621,6 +631,27 @@ pub fn button(c: &mut Canvas, hits: &mut Hits, act: Act, r: Area, label: &str, a
     c.button(r, label, active, hover == act);
     hits.push((r, act))
 }
+/// 独立试色参数。取消和切换页面时直接丢弃，不向资料写入半成品。
+#[derive(Clone, Copy)]
+pub struct LineEdit {
+    pub color: u32,
+    pub width: i32,
+    pub curve: i32,
+    pub clip: usize,
+    pub braid: bool,
+}
+impl LineEdit {
+    pub fn from_state(s: &State) -> Self {
+        Self { color: s.line_color, width: s.line_width, curve: s.line_curve, clip: s.line_clip, braid: s.line_braid }
+    }
+    fn peg(&self) -> usize {
+        [11, 1, 3, 4][self.clip.min(3)]
+    }
+}
+pub const LINE_COLORS: [u32; 8] =
+    [0xff24897f, 0xff178ac0, 0xff6254bc, 0xffbe5679, 0xffdf7852, 0xffc78837, 0xff528551, 0xff35465f];
+pub const LINE_WIDTHS: [i32; 5] = [2, 5, 8, 12, 16];
+pub const LINE_CURVES: [i32; 5] = [-45, -20, 0, 36, 65];
 #[derive(Default)]
 pub struct Ui {
     pub page: Page,
@@ -645,6 +676,7 @@ pub struct Ui {
     /// 当前规则只在点保存时生效。最后一项为按当前设置预计移除的记录数。
     pub retention_edit: Option<(bool, Retention, usize)>,
     pub visual_edit: Option<(u32, i32, bool)>,
+    pub line_edit: Option<LineEdit>,
     pub category: String,
     pub quick_find: bool,
     pub launcher: Option<crate::launcher::Launcher>,
@@ -684,6 +716,8 @@ pub struct Ui {
     pub left_rack: bool,
     /// 拖动杆名时仅绘制落点，鼠标松开后再更换顺序。
     pub row_drag: Option<(usize, Option<usize>)>,
+    /// 仅当前一次展开可固定，离开挂架立即清除，不影响持久化的离开延时。
+    pub stay_open: bool,
     pub rack_selection: HashSet<Item>,
     pub marquee: Option<Area>,
     pub fan: Option<(Area, usize, usize)>,
@@ -715,6 +749,11 @@ pub struct Ui {
     pub page_size: usize,
     // 拖动期间位置不变的挂件只栅格化一次，切换状态或关闭后丢弃。
     sprites: HashMap<(usize, usize, i32, i32, usize, bool), Canvas>,
+    /// 下拉时只缓存静止后排覆盖的顶部像素。随挂件缓存一起失效，不保留整屏或新窗口。
+    rear_pixels: Vec<u32>,
+    rear_key: (u64, usize, usize, bool, i32, i32),
+    /// 仅保留最近 120 次挂架绘制和窗口提交耗时，诊断不保存截图或坐标。
+    pub frame_times: std::collections::VecDeque<u32>,
     pub scale: f32,
 }
 /// 每套样式的深色用于杆名与计数，浅色只作为细节强调，浅色桌面也保留文字对比度。
@@ -1145,8 +1184,17 @@ fn ornaments(c: &mut Canvas, id: usize, r: Area, slots: Option<(i32, i32, i32, i
 }
 
 /// 样卡与实际挂架沿用同一条中心线，碰撞、夹子和拖动回弹都以它为准。
-fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32, f32)>, active: bool, s: &State) {
-    let gap = s.spacing();
+fn material(
+    c: &mut Canvas,
+    r: Area,
+    id: usize,
+    row: usize,
+    motion: Option<(f32, f32)>,
+    active: bool,
+    (s, trial, pinned): (&State, Option<LineEdit>, bool),
+) {
+    let line = trial.unwrap_or_else(|| LineEdit::from_state(s));
+    let gap = (s.rod_gap, line.curve);
     let miniature = motion.is_none();
     let (anchor, pull) = motion.unwrap_or((0.5, 0.));
     let k = if miniature { 0.35 } else { 1. };
@@ -1167,12 +1215,18 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32,
         })
         .collect();
     let mut band = Vec::with_capacity(path.len());
+    if pinned {
+        // GDI+ 的像素画笔宽度不随窗口 DPI 变化，改用逻辑坐标的窄多边形保证上下各 12 像素可投放。
+        band.extend(path.iter().map(|p| PointF { X: p.X, Y: p.Y - 13. }));
+        band.extend(path.iter().rev().map(|p| PointF { X: p.X, Y: p.Y + 13. }));
+        c.polygon(&band, 0x02000000);
+    }
     let mut layer = |c: &mut Canvas, dy: f32, thickness: f32, color: u32| {
         band.clear();
         band.extend(path.iter().map(|p| PointF { X: p.X, Y: p.Y + dy * k }));
         c.strand(&band, (thickness * k).max(0.75), color)
     };
-    if !miniature && s.minimal_rack {
+    if !miniature && s.minimal_rack && trial.is_none() {
         let ink = s.rack().rods[row].marker.unwrap_or(ACCENT[id]);
         layer(c, 1., if active { 3.2 } else { 2. }, 0x47ffffff);
         layer(c, 0., if active { 2.2 } else { 1.4 }, tint(ink, if active { 230 } else { 124 }));
@@ -1181,7 +1235,7 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32,
     // 后排保留同一套几何和材质，用窄轮廓代替反复叠加高光，避免多根绳抢前景。
     if !active {
         let color = match id {
-            11 => s.line_color,
+            11 => line.color,
             13 => 0xff527757,
             14 => 0xff107b90,
             15 => 0xff7761af,
@@ -1195,7 +1249,7 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32,
             let size = if rigid {
                 8.5
             } else if id == 11 {
-                s.line_width as f32 * 0.64
+                line.width as f32 * 0.64
             } else {
                 3.8
             };
@@ -1216,7 +1270,7 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32,
         let size = if rigid || id == 7 {
             16.
         } else if id == 11 {
-            s.line_width as f32
+            line.width as f32
         } else {
             7.
         };
@@ -1353,10 +1407,10 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32,
             14 => (0xff163e57, 0xff107b90, 0xff74d6da, 8.),
             15 => (0xff2b295a, 0xff7265b5, 0xffcbbcff, 5.),
             11 => (
-                0xff000000 | ((s.line_color & 0x00fefefe) >> 1),
-                s.line_color,
-                0xff7f7f7f + ((s.line_color & 0x00fefefe) >> 1),
-                s.line_width as f32,
+                0xff000000 | ((line.color & 0x00fefefe) >> 1),
+                line.color,
+                0xff7f7f7f + ((line.color & 0x00fefefe) >> 1),
+                line.width as f32,
             ),
             1 => (0xff865431, 0xffd89853, 0xffffd59b, 8.2),
             2 => (0xffa69882, 0xffe5d9c4, 0xfffffdf4, 6.5),
@@ -1369,7 +1423,7 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32,
         layer(c, -size * 0.18, size * 0.54, tint(light, 138));
         layer(c, -size * 0.29, (size * 0.15).clamp(0.65, 1.4), tint(light, 246));
         layer(c, size * 0.29, (size * 0.18).max(0.7), tint(edge, 135));
-        if matches!(id, 1 | 2 | 14) {
+        if matches!(id, 1 | 2 | 14) || id == 11 && line.braid {
             braid(c, &path, id, size * k, miniature)
         } else if id == 3 {
             let stride = if miniature { 9 } else { 17 };
@@ -1434,7 +1488,8 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
 }
 impl Ui {
     pub fn reset_sprites(&mut self) {
-        self.sprites.clear()
+        self.sprites.clear();
+        self.rear_pixels = Vec::new();
     }
     pub fn change_view(&mut self, view: usize) {
         let start = self.visible_start();
@@ -1889,10 +1944,20 @@ impl Ui {
             c.fill(box_, tint(accent, 38));
             c.outline(box_, false, 1.6, tint(accent, 238))
         }
+        if let Some((done, total)) = self.file_progress {
+            let b = rect((w - 256) / 2, h - 46, 256, 38);
+            c.rounded(b, 11, INK);
+            c.text(&format!("正在处理   {done} / {total}"), rect(b.x + 4, b.y, 175, 38), 13, WHITE, true, true);
+            let cancel = rect(b.x + 180, b.y + 4, 70, 30);
+            c.rounded(cancel, 7, 0x33ffffff);
+            c.text("取消", cancel, 13, WHITE, false, true);
+            self.hits.push((cancel, Act::CancelFiles));
+            return;
+        }
         if self.rack_selection.is_empty() || self.motion.is_some() {
             return;
         }
-        let width = (w - 18).min(508);
+        let width = (w - 18).min(558);
         let bottom = self
             .hits
             .iter()
@@ -1911,9 +1976,13 @@ impl Ui {
         c.shadow(r, 11);
         c.rounded(r, 11, 0xfa152942);
         c.text(&format!("已选 {}", self.rack_selection.len()), rect(r.x + 4, y, 71, 40), 13, WHITE, true, true);
-        let step = (width - 78) / 6;
-        for (j, name) in ["复制", "移动", "叠放", "取下", "工具", "取消"].iter().enumerate() {
-            let a = Act::RackPick(j + 1);
+        let step = (width - 78) / 7;
+        for (j, (id, name)) in
+            [(1, "复制"), (2, "移动"), (3, "叠放"), (8, "导出"), (5, "工具"), (4, "取下"), (6, "取消")]
+                .into_iter()
+                .enumerate()
+        {
+            let a = Act::RackPick(id);
             let b = rect(r.x + 74 + j as i32 * step, y + 5, step - 2, 30);
             if self.hot == a {
                 c.rounded(b, 7, 0x3affffff)
@@ -1925,17 +1994,21 @@ impl Ui {
     pub fn rack(&mut self, c: &mut Canvas, s: &State, w: i32, h: i32) {
         // 材质页的悬停值只用于本帧绘制，不修改持久化的材质。
         let id = match (self.page, self.hot) {
+            (Page::Themes, _) if self.line_edit.is_some() => 11,
             (Page::Themes, Act::Theme(i)) => i,
             _ => s.theme,
         };
         let rack = s.rack();
+        let custom = self.line_edit.unwrap_or_else(|| LineEdit::from_state(s));
+        let spacing = (s.rod_gap, custom.curve);
+        let peg = if id == 11 { custom.peg() } else { id };
+        let minimal = s.minimal_rack && self.line_edit.is_none();
         let accent = ACCENT[id];
         let active = self.row.min(rack.rods.len() - 1);
         self.order_x.clear();
         self.fan = None;
         self.limit = 0;
         self.hits.clear();
-        c.clear(0x01000000);
         if self.pull == 0.
             && self.motion.is_none()
             && self.drop.is_none()
@@ -1945,12 +2018,38 @@ impl Ui {
         {
             self.reset_sprites()
         }
-        // 非零透明度只在展开时保留拖放命中；收起后销毁像素缓冲。
+        // 普通展开保留框选区。临时固定时空白处要能点击下层窗口，只有杆线和挂件接收操作。
+        let pinned = self.stay_open && self.page == Page::Rack;
         let visible = h.min(190 + rack.rods.len() as i32 * s.rod_gap);
-        if visible < h {
-            let first = (visible as f32 * c.h as f32 / h as f32) as usize * c.w as usize;
-            c.data()[first..].fill(0);
+        let first = (visible as f32 * c.h as f32 / h.max(1) as f32) as usize * c.w as usize;
+        // 只有单根柔性杆在动时，后排才能整层复用。刚性杆顶部支架会随拉动伸长，仍需重绘。
+        let band = (rack.rods.len() as i32 - 1) * s.rod_gap + 150;
+        let len = first.min((band as f32 * self.scale).ceil() as usize * c.w as usize);
+        let cache = self.pull != 0.
+            && self.scale > 0.
+            && !s.rack_focus
+            && self.page == Page::Rack
+            && rack.rods.len() > 1
+            && !matches!(id, 5 | 6 | 8..=10)
+            && len <= 2 * 1024 * 1024
+            && self.motion.is_none()
+            && self.arrival.is_none()
+            && self.insert_shift.is_empty()
+            && self.drop.is_none()
+            && self.rack_selection.is_empty()
+            && self.clearing.is_empty()
+            && rack.temporary.is_empty()
+            && self.hovered.is_none_or(|(row, _)| row == active);
+        let key = (rack.id, active, id, pinned, c.w, c.h);
+        if !cache || self.rear_key != key || self.rear_pixels.len() != len {
+            self.rear_pixels = Vec::new();
         }
+        let reused = !self.rear_pixels.is_empty();
+        let (upper, lower) = c.data().split_at_mut(first);
+        let (rear, blank) = upper.split_at_mut(self.rear_pixels.len());
+        rear.copy_from_slice(&self.rear_pixels);
+        blank.fill(if pinned { 0 } else { 0x01000000 });
+        lower.fill(0);
         if !s.minimal_rack && matches!(id, 5 | 6 | 8..=10) {
             let colors = if id == 10 {
                 [0xff43291f, 0xff83503b, 0xffbe8b69, 0xff36211b]
@@ -1985,7 +2084,18 @@ impl Ui {
             let compact = ri != active;
             // 一杆一层，前景绳和装饰一起压在后排缩略图上。杆名最后绘制，避免下拉时被绳线穿过。
             let pull = if compact { 0. } else { self.pull };
-            material(c, rect(0, 0, w, h), id, ri, Some((self.anchor, pull)), !compact, s);
+            if !compact
+                && cache
+                && !reused
+                && self.requests.is_empty()
+                && self.rear_pixels.try_reserve_exact(len).is_ok()
+            {
+                self.rear_pixels.extend_from_slice(&c.pixels()[..len]);
+                self.rear_key = key;
+            }
+            if !compact || !reused {
+                material(c, rect(0, 0, w, h), id, ri, Some((self.anchor, pull)), !compact, (s, self.line_edit, pinned));
+            }
             if row.collapsed || s.rack_focus && compact {
                 continue;
             }
@@ -2018,10 +2128,11 @@ impl Ui {
             let balance = ((right - left) / 2).clamp(-room / 2 - stagger, room / 2 - stagger);
             let start = left + room / 2 + stagger + balance - limit.min(offset);
             if !s.minimal_rack && !compact && matches!(id, 12 | 13 | 15) {
-                let y = |f: f32| height(id, ri, f, self.anchor, self.pull, s.spacing()).round() as i32;
+                let y = |f: f32| height(id, ri, f, self.anchor, self.pull, spacing).round() as i32;
                 ornaments(c, id, rect(0, 0, w, h), Some((start, pitch, n, right)), y);
             }
             let hover = self.hovered.filter(|&(r, i)| r == ri && i < row.items.len()).map(|(_, i)| owner[i]);
+            let hovered_x = hover.and_then(|i| visible.iter().position(|&it| it == i));
             let mut pos_by_owner = [0; CAPACITY];
             for (idx, &i) in visible.iter().enumerate() {
                 pos_by_owner[i] = start + idx as i32 * pitch + pitch / 2
@@ -2036,11 +2147,33 @@ impl Ui {
                     continue;
                 }
                 let x = start + pos as i32 * pitch + pitch / 2;
-                let y = height(id, ri, x as f32 / w as f32, self.anchor, pull, s.spacing()) as i32;
-                let mult = if hover == Some(i) && !compact { 1. + self.lift * s.zoom as f32 / 100. } else { 1. };
+                let y = height(id, ri, x as f32 / w as f32, self.anchor, pull, spacing) as i32;
+                // 仅改变绘制宽度，挂点和排序中心不动。靠近焦点的两侧轻微放大，最外层仍留出点击空间。
+                let weight = if compact || hover.is_none() {
+                    0.
+                } else if hover == Some(i) {
+                    1.
+                } else if !s.reduce_motion && self.motion.is_none() && self.rack_selection.is_empty() {
+                    match hovered_x.map(|p| p.abs_diff(pos)) {
+                        Some(1) => 0.32,
+                        Some(2) => 0.11,
+                        _ => 0.,
+                    }
+                } else {
+                    0.
+                };
+                let mult = 1. + self.lift * s.zoom as f32 / 100. * weight;
                 // 滚动时边缘挂点会进入半张卡的宽度内。挂点保持不动，给右侧工具、信封和篮子留出点击区。
                 let clearance = (x - left).min(w - right - x).max(0) + 20;
-                let cw = if compact { width.min(64) } else { (width as f32 * mult) as i32 }.min(2 * clearance);
+                let enlarged = (width as f32 * mult).round() as i32;
+                let cw = if compact {
+                    width.min(64)
+                } else if weight < 1. {
+                    enlarged.min(width + 14)
+                } else {
+                    enlarged
+                }
+                .min(2 * clearance);
                 let ch = if compact { 40 } else { (cw * 2 / 3).clamp(42, 184) };
                 let r = rect(x - cw / 2, y + 8, cw, ch);
                 if x < left || x > w - right {
@@ -2064,6 +2197,10 @@ impl Ui {
                 }
                 if let Item::Image(path) | Item::File(path) = it {
                     self.visible_images.insert(path.clone());
+                }
+                // 始终保留命中区、排序坐标和可见路径，只跳过已合成的背景像素。
+                if compact && reused {
+                    continue;
                 }
                 if counts[i] > 1 {
                     for n in (1..=2).rev() {
@@ -2090,10 +2227,10 @@ impl Ui {
                             let card = rect(9, 20, cw, ch);
                             tile.card(card);
                             self.thumb(&mut tile, it, card.inset(4), s);
-                            if s.minimal_rack {
+                            if minimal {
                                 tile.rounded(rect(cw / 2 + 6, 9, 6, 15), 3, accent)
                             } else {
-                                clip(&mut tile, id, i, cw / 2 + 9, 12, compact);
+                                clip(&mut tile, peg, i, cw / 2 + 9, 12, compact);
                             }
                             self.sprites.insert(key, tile);
                         }
@@ -2128,11 +2265,11 @@ impl Ui {
                     } else {
                         0
                     };
-                    if s.minimal_rack {
+                    if minimal {
                         c.rounded(rect(x - 3, y - 3, 6, 15), 3, row.marker.unwrap_or(accent));
                     } else {
                         let lift = if hot { (self.lift * 2.).round() as i32 } else { 0 };
-                        clip(c, id, i, x + tilt / 2, y - lift, compact);
+                        clip(c, peg, i, x + tilt / 2, y - lift, compact);
                     }
                 }
                 if compact {
@@ -2257,8 +2394,7 @@ impl Ui {
             self.hits.push((r, Act::Add))
         }
         if rack.rods[active].items.is_empty() && !rack.rods[active].collapsed && self.burst.is_empty() {
-            let r =
-                rect(w / 2 - 82, (height(id, active, 0.5, self.anchor, self.pull, s.spacing()) + 15.) as i32, 164, 43);
+            let r = rect(w / 2 - 82, (height(id, active, 0.5, self.anchor, self.pull, spacing) + 15.) as i32, 164, 43);
             c.card(r);
             c.text("＋  添加挂件", r, 15, accent, true, true);
             self.hits.push((r, Act::File));
@@ -2283,9 +2419,9 @@ impl Ui {
                 x as f32 / w as f32,
                 self.anchor,
                 if rack.default == active { self.pull } else { 0. },
-                s.spacing(),
+                spacing,
             ) as i32;
-            if s.minimal_rack {
+            if minimal {
                 let ink = rack.rods[rack.default].marker.unwrap_or(accent);
                 let hot = self.hot == act;
                 let tile = rect(x - 21, y + 6, 42, 37);
@@ -2402,7 +2538,7 @@ impl Ui {
                 c.blit(img, rect(d.x, top, d.w, d.h));
             }
             if n == 1 {
-                clip(c, id, 1, x, y, true)
+                clip(c, peg, 1, x, y, true)
             }
             if count > 0 {
                 let label = if count > 99999 { "99999+".to_owned() } else { count.to_string() };
@@ -2415,7 +2551,7 @@ impl Ui {
             self.hits.push((r, act));
         }
         if self.limit > 0 {
-            let y = height(id, active, 0.5, self.anchor, self.pull, s.spacing()) as i32 + 34;
+            let y = height(id, active, 0.5, self.anchor, self.pull, spacing) as i32 + 34;
             for (edge, dir, visible) in [(left, -1, self.offset > 0), (w - right, 1, self.offset < self.limit)] {
                 if visible {
                     for i in 0..15 {
@@ -2435,7 +2571,8 @@ impl Ui {
             c.text("最新截图  →", latest, 12, WHITE, true, true);
             self.hits.push((latest, Act::Newest));
         }
-        let home = rect(10, rack.rods.len() as i32 * s.rod_gap + 10, 124, 25);
+        let pin_width = if self.page == Page::Rack { 30 } else { 0 };
+        let home = rect(10, rack.rods.len() as i32 * s.rod_gap + 10, left - 18 - pin_width, 25);
         c.rounded(home.inset(-1), 9, tint(accent, 42));
         c.rounded(home, 8, if self.hot == Act::Go(Page::Home) { 0xfff0f5ff } else { 0xfaffffff });
         c.text(
@@ -2450,7 +2587,39 @@ impl Ui {
             true,
         );
         self.hits.push((home, Act::Go(Page::Home)));
-        if s.focused() {
+        if self.page == Page::Rack {
+            let act = Act::RackPick(9);
+            let p = rect(home.x + home.w + 4, home.y, 26, 25);
+            let (x, y) = (p.x + 13, p.y + 12);
+            let active = self.stay_open || self.hot == act;
+            let color = if active { WHITE } else { accent };
+            c.rounded(p.inset(-1), 8, tint(accent, 50));
+            c.rounded(p, 7, if active { accent } else { WHITE });
+            c.stroke(&[(x - 5, y - 6), (x + 5, y - 6)], 1.8, color);
+            c.stroke(
+                &[(x - 3, y - 6), (x - 3, y - 1), (x - 6, y + 2), (x + 6, y + 2), (x + 3, y - 1), (x + 3, y - 6)],
+                1.55,
+                color,
+            );
+            c.stroke(&[(x, y + 2), (x, y + 8)], 1.8, color);
+            if self.stay_open {
+                c.fill(rect(x - 2, y - 5, 5, 6), color)
+            }
+            self.hits.push((p, act));
+            if self.hot == act {
+                let hint = rect(10, p.y + 30, 128, 24);
+                c.rounded(hint, 7, INK);
+                c.text(
+                    if self.stay_open { "解除固定  ·  Esc 收起" } else { "固定本次展开" },
+                    hint,
+                    12,
+                    WHITE,
+                    true,
+                    true,
+                )
+            }
+        }
+        if s.focused() && self.hot != Act::RackPick(9) {
             let tip = home.shifted(0, 29);
             c.rounded(tip, 8, 0xee123f6a);
             c.text(&s.focus_label(), tip, 12, WHITE, true, true);
@@ -2690,7 +2859,7 @@ impl Ui {
                 } else if j == 0 && guide && !s.hover {
                     ("悬停大图当前关闭", "旧版的显示选择已保留。", "查看预览设置", Act::Guide)
                 } else if j == 0 && guide {
-                    ("探索 4.0 新功能", "录屏、截图翻译、表格与桌面便签。", "打开新工具", Act::Guide)
+                    ("探索 4.4 新功能", "录屏剪辑、局域网互传和绳线设计。", "打开新工具", Act::Guide)
                 } else if j == 0 {
                     ("本机工具箱", "图片、表格、代码与日常工具。", "打开工具箱", Act::Go(Page::Tools))
                 } else if !s.focused() && !self.recent_actions.is_empty() {
@@ -3354,6 +3523,131 @@ impl Ui {
             self.hits.push((b, Act::Delete));
         }
     }
+    fn line_dialog(&mut self, c: &mut Canvas, s: &State, trial: LineEdit) {
+        self.hits.clear();
+        let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
+        let at = |x, y, w, h| rect(111 + shift / 2 + x, 38 + y, w, h);
+        c.rounded(rect(9 + shift, 9, 812 - shift, 549), 12, 0x7621354c);
+        c.card(at(0, 0, 608, 490));
+        c.text("自定义绳线", at(26, 12, 246, 38), 21, INK, true, false);
+        c.text("实时预览  ·  应用到全部挂杆", at(349, 16, 234, 30), 13, MUTED, false, true);
+        let dark = c.dark;
+        c.dark = false;
+        c.rounded(at(24, 56, 560, 109), 12, if dark { 0xff283950 } else { 0xffedf3f8 });
+        let r = at(34, 74, 540, 80);
+        material(c, r, 11, 0, None, true, (s, Some(trial), false));
+        for (i, u) in [151, 222, 293, 364].into_iter().enumerate() {
+            let x = r.x + u;
+            let y =
+                r.y + (0.35 * height(11, 0, u as f32 / r.w as f32, 0.5, 0., (s.rod_gap, trial.curve))).round() as i32;
+            let pic = rect(x - 28, y + 8, 56, 40);
+            c.rounded(pic.shifted(1, 3), 6, 0x40445c74);
+            c.rounded(pic, 6, WHITE);
+            c.rounded(pic.inset(3), 4, [0xffaacde7, 0xffffe3ae, 0xffb7e5db, 0xffd5cdf6][i]);
+            if i % 2 == 0 {
+                c.stroke(
+                    &[(x - 19, y + 38), (x - 9, y + 26), (x + 1, y + 33), (x + 10, y + 24), (x + 20, y + 38)],
+                    2.,
+                    WHITE,
+                );
+                c.rounded(rect(x - 17, y + 16, 6, 6), 3, WHITE)
+            } else {
+                for j in 0..3 {
+                    c.rounded(rect(x - 16, y + 20 + 7 * j, 35 - j * 5, 3), 1, 0xadffffff)
+                }
+            }
+            clip(c, trial.peg(), i, x, y, true);
+        }
+        c.dark = dark;
+        let hot = self.hot;
+        c.text("绳线颜色", at(27, 179, 94, 42), 14, INK, true, false);
+        for (i, &col) in LINE_COLORS.iter().enumerate() {
+            let slot = at(130 + i as i32 * 42, 179, 37, 40);
+            let action = Act::LineChoice(i);
+            if hot == action || trial.color == col {
+                c.rounded(slot, 9, PALE)
+            }
+            c.dark = false;
+            c.rounded(slot.inset(5), 13, col);
+            if col == trial.color {
+                let (x, y) = (slot.x + 18, slot.y + 20);
+                c.stroke(&[(x - 6, y), (x - 1, y + 5), (x + 7, y - 5)], 2.4, WHITE)
+            }
+            c.dark = dark;
+            self.hits.push((slot, action))
+        }
+        button(
+            c,
+            &mut self.hits,
+            Act::LineChoice(8),
+            at(480, 181, 102, 36),
+            &format!("#{:06X}", trial.color & 0xffffff),
+            false,
+            hot,
+        );
+        for (row, (label, choices, current)) in
+            [("线径", LINE_WIDTHS, trial.width), ("弧度", LINE_CURVES, trial.curve)].into_iter().enumerate()
+        {
+            let y = 232 + row as i32 * 50;
+            c.text(label, at(27, y, 91, 36), 14, INK, true, false);
+            for (i, n) in choices.into_iter().enumerate() {
+                let title = if row == 0 {
+                    format!("{n} px")
+                } else {
+                    ["上拱", "微拱", "平直", "微垂", "下垂"][i].to_owned()
+                };
+                button(
+                    c,
+                    &mut self.hits,
+                    Act::LineChoice((row + 1) * 10 + i),
+                    at(130 + i as i32 * 69, y, 63, 36),
+                    &title,
+                    n == current,
+                    hot,
+                )
+            }
+            button(
+                c,
+                &mut self.hits,
+                Act::LineChoice((row + 1) * 10 + 5),
+                at(480, y, 102, 36),
+                &format!("精调 {current}"),
+                false,
+                hot,
+            )
+        }
+        c.text("夹子", at(27, 332, 91, 36), 14, INK, true, false);
+        for (i, label) in ["青瓷", "原木", "柔彩", "石墨"].iter().enumerate() {
+            button(
+                c,
+                &mut self.hits,
+                Act::LineChoice(30 + i),
+                at(130 + i as i32 * 114, 332, 108, 36),
+                label,
+                i == trial.clip,
+                hot,
+            )
+        }
+        c.text("纹理", at(27, 382, 91, 36), 14, INK, true, false);
+        for (i, label) in ["编织", "光面"].iter().enumerate() {
+            button(
+                c,
+                &mut self.hits,
+                Act::LineChoice(40 + i),
+                at(130 + i as i32 * 114, 382, 108, 36),
+                label,
+                trial.braid == (i == 0),
+                hot,
+            )
+        }
+        if s.minimal_rack {
+            c.text("应用后退出极简模式", at(366, 382, 214, 36), 12, MUTED, false, true)
+        }
+        c.fill(at(24, 432, 560, 1), HAIR);
+        for (n, x, name) in [(50, 24, "恢复默认"), (51, 362, "取消"), (52, 476, "应用绳线")] {
+            button(c, &mut self.hits, Act::LineChoice(n), at(x, 444, 106, 34), name, n == 52, hot);
+        }
+    }
     /// 面板内预览使用正在试选的配色与字体，保存前不修改常用偏好。
     fn visual_dialog(&mut self, c: &mut Canvas, s: &State, trial: (u32, i32, bool)) {
         self.hits.clear();
@@ -3523,6 +3817,9 @@ impl Ui {
         // 绘图变换、命中和原生输入框共用折叠偏移。右侧沿用同一份布局。
         c.shift_x(-shift);
         self.draw_panel(c, s, undo, progress);
+        if let Some(trial) = self.line_edit {
+            self.line_dialog(c, s, trial)
+        }
         if let Some(trial) = self.visual_edit {
             self.visual_dialog(c, s, trial)
         }
@@ -3535,7 +3832,7 @@ impl Ui {
             }
         }
         c.scale(self.scale);
-        if self.retention_edit.is_some() || self.visual_edit.is_some() {
+        if self.retention_edit.is_some() || self.visual_edit.is_some() || self.line_edit.is_some() {
             return;
         }
         let corner = rect(795 - shift, 531, 23, 23);
@@ -3853,7 +4150,7 @@ impl Ui {
                     s.minimal_rack,
                     hot,
                 );
-                button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "线色与弧度…", false, hot);
+                button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "自定义绳线…", false, hot);
                 button(c, &mut self.hits, Act::Animation, rect(615, 28, 135, 35), "动画设置…", false, hot);
                 // 先展示四款新绳线，历史配置编号保持不变。每行四张，展开和折叠侧栏都不需要滚动。
                 for (slot, i) in [12, 13, 14, 15, 1, 2, 3, 7, 5, 10, 6, 4, 8, 9, 0, 11].into_iter().enumerate() {
@@ -3910,7 +4207,7 @@ impl Ui {
                         },
                     );
                     let line = rect(r.x + 10, r.y + 14, r.w - 20, 20);
-                    material(c, line, i, 0, None, true, s);
+                    material(c, line, i, 0, None, true, (s, None, false));
                     for (k, dx) in [43, 77].into_iter().enumerate() {
                         let x = line.x + dx;
                         let y = line.y
@@ -3937,7 +4234,13 @@ impl Ui {
                                 c.rounded(rect(pic.x + 5, pic.y + 8 + n * 3, 16 - n * 4, 1), 1, 0xffb58b5a)
                             }
                         }
-                        let peg = if matches!(i, 3 | 7) { CLIPS[k] } else { accent };
+                        let peg = match (i, s.line_clip) {
+                            (3 | 7, _) | (11, 2) => CLIPS[k],
+                            (11, 1) => 0xffc58142,
+                            (11, 3) => 0xff435366,
+                            (11, _) => 0xff59898c,
+                            _ => accent,
+                        };
                         c.rounded(rect(x - 2, y - 3, 5, 10), 2, peg);
                         c.fill(rect(x - 1, y - 2, 1, 8), 0x92ffffff);
                     }
@@ -3965,7 +4268,7 @@ impl Ui {
                 // 顶部分段导航固定在同一行，切换时不改变窗口几何。
                 c.rounded(rect(202, 89, 593, 40), 11, 0xfff2f6fb);
                 let mut x = 205;
-                for i in [0, 1, 9, 2, 3, 7, 4, 5, 8, 6] {
+                for i in TAB_ORDER {
                     let w = if crate::lang::english() {
                         [52, 48, 66, 45, 48, 45, 53, 75, 65, 57][i]
                     } else {
@@ -4023,7 +4326,7 @@ impl Ui {
                     return;
                 }
                 let mut hint = match tab {
-                    0 => "圆点表示已修改，右键可恢复单项默认值。",
+                    0 => "按 Tab 选择，Enter 打开，左右键切换分类。",
                     1 => "拖动滑块预览，点数值精确输入。右键可单项重置。",
                     2 => "画笔颜色、字号和粗细会自动记忆。",
                     3 => "滚轮缩放，Ctrl + 滚轮调整透明度。",
@@ -4110,7 +4413,7 @@ impl Ui {
                     let x = r.x + 241;
                     let middle = r.y + r.h / 2;
                     toggle(c, x, middle, on);
-                    if hot == a {
+                    if hot == a || hot == Act::None && is_hot(a) {
                         hint = info
                     }
                     self.hits.push((r, a));
@@ -4376,6 +4679,9 @@ impl Ui {
                 c.rounded(rect(205, 501, 18, 18), 9, PALE);
                 c.text("i", rect(205, 500, 18, 19), 12, BLUE, true, true);
                 c.text(hint, rect(231, 490, if tab == 4 { 558 } else { 431 }, 41), 12, MUTED, false, false);
+                if let Some((r, _)) = self.hits.iter().find(|(_, a)| *a == self.setting_focus && *a != Act::None) {
+                    c.outline(r.inset(1), false, 1.6, BLUE)
+                }
                 if tab != 4 {
                     button(c, &mut self.hits, Act::ResetTab, rect(670, 492, 120, 34), "重置本页", false, hot);
                 }
@@ -4665,6 +4971,92 @@ mod tests {
         assert!(ui.notes_through(&s, &end).is_empty());
     }
     #[test]
+    fn static_rows_during_pull_keep_pixels_and_targets() {
+        let _rt = Runtime::start().unwrap();
+        let mut state = State { rod_gap: 42, theme: 7, ..Default::default() };
+        for row in 0..3 {
+            if row > 0 {
+                let mut rod = state.rack().rods[0].clone();
+                rod.items.clear();
+                state.rack_mut().rods.push(rod);
+            }
+            for item in 0..3 {
+                state.rack_mut().place(Item::Link(format!("https://example.invalid/{row}/{item}")), row, item);
+            }
+        }
+        for (w, h, scale) in [(960, 540, 1.), (960, 540, 1.25), (960, 540, 1.5), (960, 540, 2.), (2500, 540, 2.)] {
+            state.theme = 7;
+            let (x, y) = ((w as f32 * scale) as i32, (h as f32 * scale) as i32);
+            let mut frame = Canvas::new(x, y).unwrap();
+            frame.scale(scale);
+            let mut ui = Ui { page: Page::Rack, scale, anchor: 0.3, pull: 35., ..Default::default() };
+            ui.rack(&mut frame, &state, w, h);
+            // 同次下拉后排已成为静止画面。失效重画时才需要逐个重建后排小图。
+            ui.sprites.retain(|key, _| !key.5);
+            ui.pull = 91.;
+            ui.rack(&mut frame, &state, w, h);
+            if x == 5000 {
+                assert_eq!(ui.rear_pixels.capacity(), 0, "超过 8 MiB 的超宽屏不应额外分配背景");
+            } else {
+                assert!(ui.sprites.keys().all(|key| !key.5), "后排静止时仍重新生成挂件");
+            }
+            let mut direct = Canvas::new(x, y).unwrap();
+            direct.scale(scale);
+            for (row, theme, pinned) in [(0, 7, false), (1, 7, false), (1, 14, false), (2, 1, true), (0, 6, false)] {
+                let mut clean = Ui {
+                    page: Page::Rack,
+                    scale,
+                    anchor: 0.3,
+                    pull: 91.,
+                    row,
+                    stay_open: pinned,
+                    ..Default::default()
+                };
+                ui.row = row;
+                ui.stay_open = pinned;
+                state.theme = theme;
+                clean.rack(&mut direct, &state, w, h);
+                ui.rack(&mut frame, &state, w, h);
+                assert!(frame.pixels() == direct.pixels(), "后排画面不一致 {row} {theme}");
+                assert_eq!(ui.hits, clean.hits);
+                assert_eq!(ui.order_x, clean.order_x);
+            }
+            state.theme = 7;
+            ui.reset_sprites();
+            ui.rack(&mut frame, &state, w, h);
+            if x != 5000 {
+                assert!(!ui.rear_pixels.is_empty());
+            }
+            ui.pull = 0.;
+            ui.rack(&mut frame, &state, w, h);
+            assert!(ui.sprites.is_empty() && ui.rear_pixels.capacity() == 0);
+        }
+    }
+    #[test]
+    fn hover_expands_neighbors_without_moving_centers_and_respects_motion_setting() {
+        let _rt = Runtime::start().unwrap();
+        let mut state = State { min: 88, max: 125, zoom: 32, ..Default::default() };
+        for i in 0..5 {
+            state.rack_mut().place(Item::Link(format!("https://example.org/{i}")), 0, i);
+        }
+        let mut ui = Ui { page: Page::Rack, scale: 1., ..Default::default() };
+        let mut frame = Canvas::new(1400, 345).unwrap();
+        let mut read = |ui: &mut Ui, state: &State| {
+            ui.rack(&mut frame, state, 1400, 345);
+            (0..5).map(|i| ui.hits.iter().find(|(_, a)| *a == Act::Card(0, i)).unwrap().0).collect::<Vec<_>>()
+        };
+        let normal = read(&mut ui, &state);
+        ui.hovered = Some((0, 2));
+        ui.lift = 1.;
+        let active = read(&mut ui, &state);
+        assert!(active[1].w > normal[1].w && active[1].w < active[2].w);
+        for (before, after) in normal.iter().zip(active.iter()) {
+            assert_eq!((before.x + before.w / 2, before.y), (after.x + after.w / 2, after.y));
+        }
+        state.reduce_motion = true;
+        assert_eq!(read(&mut ui, &state)[1], normal[1]);
+    }
+    #[test]
     fn clipped_cards_do_not_receive_clicks_and_offsets_stay_independent() {
         let _rt = Runtime::start().unwrap();
         let mut state = State::default();
@@ -4745,6 +5137,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quick_actions_and_status_are_searchable_without_leaking_paths() {
+        let mut c = State { shot_actions: [7, 8, 6], ..Default::default() };
+        assert_eq!(setting_value(&c, false, Act::ShotActions), "翻译 / 脱敏 / 转表格");
+        assert!(changed(&c, false).iter().any(|(a, _)| *a == Act::ShotActions));
+        assert!(settings_matches("翻译 脱敏").iter().any(|(_, a, _)| *a == Act::ShotActions));
+        assert!(settings_matches("卡顿").iter().any(|(_, a, _)| *a == Act::Diagnostics));
+        assert!(settings_matches("编织").iter().any(|(_, a, _)| *a == Act::Go(Page::Themes)));
+        c.shot_actions = [1, 2, 3];
+        assert!(!changed(&c, false).iter().any(|(a, _)| *a == Act::ShotActions));
+        for (_, _, name, _, _) in crate::tools::CARDS {
+            assert!(crate::lang::en(name).chars().all(|c| !('\u{4e00}'..='\u{9fff}').contains(&c)), "{name}")
+        }
+    }
     #[test]
     fn materials_are_searchable_by_display_name() {
         for (_, label) in MATERIALS {

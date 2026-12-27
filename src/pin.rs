@@ -1180,8 +1180,12 @@ impl crate::desk::Ui {
             b(c, Act::Go(crate::desk::Page::Images), rect(505, 319, 169, 38), "去图片篮子", false);
             return;
         }
-        for (i, t) in ["显示", "隐藏", "锁定", "解锁", "透明度", "关闭…"].iter().enumerate() {
-            b(c, Act::PinOp(7 + i), rect(204 + i as i32 * 99, 506, 91, 34), t, i == 0 && !self.chosen_pins.is_empty())
+        for (i, (id, t)) in
+            [(7, "显示"), (8, "隐藏"), (9, "锁定"), (10, "解锁"), (11, "透明度"), (13, "缩放"), (12, "关闭…")]
+                .into_iter()
+                .enumerate()
+        {
+            b(c, Act::PinOp(id), rect(204 + i as i32 * 85, 506, 78, 34), t, id == 7 && !self.chosen_pins.is_empty())
         }
         for (j, (key, img, info)) in self.pin_cards.iter().enumerate() {
             let r = rect(205 + j as i32 % 3 * 198, 143 + j as i32 / 3 * 161, 188, 151);
@@ -1289,6 +1293,24 @@ impl crate::App {
             }
             Act::PinOp(5) => self.ui.index = self.ui.index.saturating_sub(1),
             Act::PinOp(6) => self.ui.index += 1,
+            Act::PinOp(13) => {
+                let k = popup(
+                    self.h,
+                    &[
+                        (14, "25%", false),
+                        (15, "50%", false),
+                        (16, "75%", false),
+                        (17, "100% · 原图", false),
+                        (18, "125%", false),
+                        (19, "150%", false),
+                        (20, "200%", false),
+                        (21, "适应屏幕", false),
+                    ],
+                );
+                if k != 0 {
+                    return self.pin_panel_action(Act::PinOp(k as usize));
+                }
+            }
             Act::PinOp(n) => {
                 let ids: Vec<_> = self
                     .pins
@@ -1304,6 +1326,10 @@ impl crate::App {
                     })
                     .map(|(i, _)| i)
                     .collect();
+                if n >= 14 && !ids.is_empty() && ids.iter().all(|&i| self.pins[i].position_locked) {
+                    self.flash("所选贴图已锁定，请先解锁");
+                    return Ok(());
+                }
                 if ids.is_empty() {
                     self.flash(match n {
                         3 => "当前组没有贴图",
@@ -1344,6 +1370,14 @@ impl crate::App {
                             p.draw(false)?
                         }
                         12 => self.pin_action(i, Act::Close)?,
+                        14..=20 if !p.position_locked => {
+                            p.mini = false;
+                            p.pan = (0, 0);
+                            p.scale = [0.25_f32, 0.5, 0.75, 1., 1.25, 1.5, 2.][n - 14]
+                                .min(4096_f32 / p.img.w.max(p.img.h) as f32);
+                            p.draw(false)?;
+                        }
+                        21 if !p.position_locked => p.fit(false)?,
                         _ => {}
                     }
                 }

@@ -10,10 +10,11 @@ use std::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
-mod batch;
+pub(crate) mod batch;
 pub(crate) mod convert;
 mod flow;
 mod icons;
+mod lan;
 pub(crate) mod session;
 mod sheet;
 mod translate;
@@ -22,7 +23,7 @@ const GROUPS: [&str; 8] =
     ["常用工具", "我的收藏", "开发工具", "文本处理", "编码转换", "日常工具", "图像与屏幕", "系统工具"];
 const PICKS: [usize; 12] = [18, 40, 41, 24, 22, 53, 19, 38, 27, 13, 25, 26];
 /// 顺序用于保存收藏。图标、名称、用途和搜索别名同时供目录与工作区使用。
-pub(super) const CARDS: [(usize, &str, &str, &str, &str); 128] = [
+pub(super) const CARDS: [(usize, &str, &str, &str, &str); 129] = [
     (6, "▣", "区域截图", "框选、标注与固定", "snip"),
     (6, "↕", "滚动长图", "在选区内滚动", "scroll"),
     (6, "▧", "图片工具", "缩放、旋转、另存及批量处理", "webp jpg png"),
@@ -151,6 +152,7 @@ pub(super) const CARDS: [(usize, &str, &str, &str, &str); 128] = [
     (6, "＋", "局部放大镜", "跟随鼠标放大局部内容，滚轮缩放", "magnifier"),
     (5, "贴", "桌面便签", "待办、提醒、颜色和 Markdown", "sticky note"),
     (6, "剪", "录屏裁剪", "调整录制片段起止时间和画面范围", "trim mp4 gif"),
+    (7, "⇄", "局域网传输", "双方配对后发送文件，手动开启接收", "LAN WiFi 互传 接收 发送"),
 ];
 
 /// 相同工具的处理方向放在编辑区上方切换，操作编号与工具箱中的顺序无关。
@@ -447,6 +449,7 @@ const CLOSE: u32 = WM_APP + 103;
 const RUN: usize = 101;
 const DONE: usize = 102;
 const TICK: usize = 103;
+const BACKGROUND: usize = 104;
 const SEARCH_BOX: usize = 0;
 const SOURCE: usize = 1;
 const OTHER: usize = 2;
@@ -594,11 +597,17 @@ enum Action {
     Style,
     MoveCard(usize, usize),
     Flow(usize),
+    FlowLine(usize),
     Translate(usize),
     Cell(usize, usize),
     CellEdit,
+    Lan(u8),
     TableOps,
+    TableUndo,
+    OcrLine(usize),
+    TablePage(usize),
     TableScroll(usize),
+    TableCopy,
     DragFiles,
     RemoveFile,
     CopyFiles,
@@ -612,6 +621,15 @@ struct Draft {
     // 仅在本次工具箱会话保存，退出时整体释放。
     fields: [String; 3],
     sheet: sheet::Sheet,
+    prior_sheet: Option<Box<sheet::Sheet>>,
+    // 仅手动生成的组合结果保留到标签关闭，切换时移动所有权，不复制图片。
+    flow_image: Option<Canvas>,
+    flow_bytes: Option<Vec<u8>>,
+    flow_cards: bool,
+    flow_step: usize,
+    flow_scroll: usize,
+    flow_preview: bool,
+    previous_rule: Option<String>,
     translation: translate::PageData,
     mode: usize,
     result: String,
@@ -622,11 +640,15 @@ struct Draft {
     /// 截图仅保存到内存，在关闭工具标签或更换输入时释放。
     selection: Option<Arc<[u8]>>,
     restore: Option<([String; 3], usize)>,
+    // 切换页面只移交任务所有权。已完成的输出留在线程中，直到回到所属标签才上屏。
+    parked: Option<Job>,
 }
 struct Job {
     worker: std::thread::JoinHandle<io::Result<convert::Output>>,
     stop: Arc<AtomicUsize>,
     tag: u64,
+    resumed: bool,
+    writing: bool,
 }
 #[derive(Default)]
 struct Clock {
@@ -713,6 +735,7 @@ pub(super) struct Toolbox {
     calculations: Vec<String>,
     color: Option<u32>,
     preview: convert::Grid,
+    lan: lan::Panel,
     job: Option<Job>,
     tag: u64,
     pending: bool,
@@ -733,9 +756,16 @@ pub(super) struct Toolbox {
 
 impl Drop for Toolbox {
     fn drop(&mut self) {
+        self.lan = Default::default();
         self.cancel();
-        if let Some(job) = self.job.take() {
-            let _ = job.worker.join();
+        for job in self.drafts.values().filter_map(|d| d.parked.as_ref()) {
+            job.stop.store(usize::MAX, Ordering::Relaxed);
+        }
+        for job in self.drafts.values_mut().filter_map(|d| d.parked.take()).chain(self.job.take()) {
+            // 写文件的线程先收尾，其他线程无窗口引用，耗时网络调用不阻塞关窗。
+            if job.writing || job.worker.is_finished() {
+                let _ = job.worker.join();
+            }
         }
         unsafe {
             RemovePropW(self.h, SURFACE);
@@ -777,17 +807,42 @@ pub(super) fn search_tools(q: &str) -> Vec<usize> {
         })
         .collect()
 }
+/// 英文模式下目录、标签提示和模式参数应使用同一份词表，不改动输入与输出正文。
+#[test]
+fn toolbox_catalog_has_english_labels() {
+    let missing = |s: &str| lang::en(s).chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+    let mut gaps = Vec::new();
+    for (id, &(group, _, title, note, _)) in CARDS.iter().enumerate() {
+        for word in [GROUPS[group], title, note, input_hint(id)] {
+            if missing(word) {
+                gaps.push(word)
+            }
+        }
+        for i in 0..modes(id).len().max(1) {
+            let (first, second) = options(id, i);
+            for word in [modes(id).get(i).copied().unwrap_or_default(), first, second] {
+                if missing(word) {
+                    gaps.push(word)
+                }
+            }
+        }
+    }
+    gaps.sort_unstable();
+    gaps.dedup();
+    assert!(gaps.is_empty(), "工具词表未覆盖 {} 项，首项为 {:?}", gaps.len(), gaps.first());
+}
+
 fn shortcut(id: usize) -> bool {
     matches!(id,0|1|5..=11|23|32..=35|78|86..=88|122..=127)
 }
 fn from_file(id: usize) -> bool {
-    matches!(id, 2..=4 | 30 | 68 | 74 | 79..=85 | 90 | 104..=113)
+    matches!(id, 2..=4 | 30 | 68 | 74 | 79..=85 | 90 | 104..=113 | 128)
 }
 fn can_reuse(id: usize) -> bool {
     matches!(id,12..=16|18..=22|38|39|40|42..=46|49|51|58)
 }
 fn manual(id: usize) -> bool {
-    matches!(id, 2..=4 | 27 | 30 | 52 | 53 | 55 | 56 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 91..=100 | 104..=114 | 117 | 119..=121)
+    matches!(id, 2..=4 | 27 | 30 | 52 | 53 | 55 | 56 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 91..=100 | 104..=114 | 117 | 119..=121 | 128)
 }
 
 fn get_text(h: HWND) -> String {
@@ -931,6 +986,7 @@ impl Toolbox {
                 calculations: vec![],
                 color: None,
                 preview: Default::default(),
+                lan: Default::default(),
                 job: None,
                 tag: 0,
                 pending: false,
@@ -1029,10 +1085,20 @@ impl Toolbox {
             }
         }
     }
+    /// 托盘退出和工具箱关闭共用文件任务判断，包含已经切到后台的标签。
+    pub(super) fn writing_files(&self) -> bool {
+        self.lan.active()
+            || self
+                .job
+                .iter()
+                .chain(self.drafts.values().filter_map(|d| d.parked.as_ref()))
+                .any(|j| j.writing && !j.worker.is_finished())
+    }
     pub(super) fn has_input(&self) -> bool {
         self.busy()
+            || self.lan.active()
             || self.draft.dirty
-            || self.drafts.values().chain(self.docs.iter()).any(|d| d.dirty)
+            || self.drafts.values().chain(self.docs.iter()).any(|d| d.dirty || d.parked.is_some())
             || self.clocks.iter().any(|c| c.start.is_some())
     }
     pub(super) fn hide_for_presentation(&mut self) {
@@ -1093,6 +1159,18 @@ impl Toolbox {
     fn busy(&self) -> bool {
         self.job.as_ref().is_some_and(|j| j.tag == self.tag) || self.pending
     }
+    fn check_capacity(&self) -> io::Result<()> {
+        if self.drafts.values().filter_map(|d| d.parked.as_ref()).filter(|j| !j.worker.is_finished()).count() >= 3 {
+            return Err(io::Error::other("已有 3 个后台任务，请先等待完成或回到对应标签取消"));
+        }
+        Ok(())
+    }
+    fn background_color(&self, id: usize) -> Option<u32> {
+        if id == 128 && self.lan.active() {
+            return Some(0xffec9535);
+        }
+        self.drafts.get(&id)?.parked.as_ref().map(|job| if job.worker.is_finished() { 0xff18a379 } else { 0xffec9535 })
+    }
     fn cancel(&mut self) {
         self.timer(RUN, 0);
         self.tag = self.tag.wrapping_add(1);
@@ -1134,11 +1212,24 @@ impl Toolbox {
         if self.selected == id {
             return;
         }
-        self.cancel();
         if let Some(old) = self.selected {
+            if matches!(old,2..=4 | 30 | 68 | 74 | 79..=85 | 90 | 100 | 104..=113 | 119..=121)
+                && self.job.as_ref().is_some_and(|j| j.tag == self.tag)
+            {
+                self.draft.parked = self.job.take();
+                self.timer(DONE, 0);
+                self.timer(BACKGROUND, 240);
+            }
+            self.cancel();
             let mut draft = std::mem::take(&mut self.draft);
+            if old == 119 {
+                draft.flow_image = self.image.take();
+                draft.flow_bytes = self.workbook.take();
+            }
             // 随机生成、抽签和用户选择的文件结果不能在切回时悄悄重算。
-            if !matches!(old, 3 | 4 | 27 | 30 | 52 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 108..=113 | 121) {
+            if draft.parked.is_none()
+                && !matches!(old, 3 | 4 | 27 | 30 | 52 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 100 | 108..=113 | 119..=121 | 128)
+            {
                 draft.result = String::new();
                 draft.invalid = false;
                 draft.status.clear();
@@ -1219,10 +1310,29 @@ impl Toolbox {
             }
             self.write_fields();
             let length = self.draft.fields[0].len() + self.draft.fields[1].len();
-            if id == 121 && !self.draft.translation.png.is_empty() {
+            if id == 119 {
+                self.image = self.draft.flow_image.take();
+                self.workbook = self.draft.flow_bytes.take();
+            }
+            if id == 120 && !self.draft.sheet.cells.is_empty() {
+                match self.draft.sheet.preview() {
+                    Ok(img) => {
+                        self.image = img;
+                        self.info(&self.draft.sheet.hint(), false);
+                    }
+                    Err(err) => self.info(&err.to_string(), true),
+                }
+            }
+            if matches!(id, 3 | 121) && !self.draft.translation.png.is_empty() {
                 self.image = Canvas::memory(&self.draft.translation.png, 4096).ok()
             }
-            if self.draft.selection.is_some() && id != 119
+            if let Some(mut job) = self.draft.parked.take() {
+                job.tag = self.tag;
+                job.resumed = true;
+                self.job = Some(job);
+                self.timer(DONE, 40);
+                self.info("正在接收后台任务结果", false)
+            } else if self.draft.selection.is_some() && id != 119
                 || (!fresh
                     && matches!(id, 2 | 83..=85 | 90 | 105..=108)
                     && self.draft.exported.is_none()
@@ -1278,6 +1388,15 @@ impl Toolbox {
     }
     fn changed(&mut self) {
         self.cancel();
+        self.draft.flow_preview = false;
+        if self.selected == Some(3) {
+            self.draft.translation = Default::default();
+        }
+        if self.selected == Some(121) && !self.draft.result.is_empty() {
+            // 改动原文或语言不会注销手工校对；覆盖到图片前必须显式选择所需译文。
+            self.info("已保留旧译文 · 原文或目标语言已变，请重新翻译或校对", false);
+            return;
+        }
         self.draft.result.clear();
         self.draft.exported = None;
         self.folded_nodes.clear();
@@ -1370,7 +1489,20 @@ impl Toolbox {
             self.info("请先选择文件", true);
             return Ok(());
         }
-        let [v, a, b] = self.draft.fields.clone();
+        if manual(id) {
+            self.check_capacity()?;
+        }
+        let writing = dest.is_some();
+        let [v, mut a, b] = self.draft.fields.clone();
+        if id == 119 && self.draft.flow_preview {
+            a = a
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(self.draft.flow_step + 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         let mode = self.draft.mode;
         let stop = Arc::new(AtomicUsize::new(0));
         let cancel = stop.clone();
@@ -1385,7 +1517,7 @@ impl Toolbox {
             (79..=85 | 90 | 108..=113, _) => batch::process(id, mode, [v, a, b], dest, &cancel),
             _ => convert::process(id, mode, &v, &a, &b, &cancel),
         })?;
-        self.job = Some(Job { worker, stop, tag: self.tag });
+        self.job = Some(Job { worker, stop, tag: self.tag, resumed: false, writing });
         self.timer(DONE, 40);
         self.info("", false);
         Ok(())
@@ -1410,6 +1542,21 @@ impl Toolbox {
         let job = self.job.take().unwrap();
         let data = job.worker.join().map_err(|_| io::Error::other("处理线程异常退出"))?;
         if job.tag == self.tag {
+            // 译文和表格可手工校对，失败时必须保留同一组文字、图片和编辑状态。
+            if matches!(self.selected, Some(120 | 121)) {
+                if let Err(e) = &data {
+                    let keep = !self.draft.result.is_empty() || !self.draft.sheet.cells.is_empty();
+                    let notice = if keep { " · 已保留上次结果" } else { "" };
+                    self.info(&format!("{e}{notice}"), true);
+                    return Ok(true);
+                }
+            }
+            if self.selected == Some(121)
+                && !self.draft.result.is_empty()
+                && data.as_ref().is_ok_and(|out| out.translation.is_none() && out.text != self.draft.result)
+            {
+                self.draft.translation.previous = std::mem::take(&mut self.draft.result);
+            }
             self.draft.result.clear();
             self.draft.exported = None;
             self.workbook = None;
@@ -1418,9 +1565,14 @@ impl Toolbox {
             self.preview = Default::default();
             match data {
                 Ok(output) => {
-                    if self.selected == Some(120) {
-                        self.draft.sheet = sheet::Sheet::read(&output.text)?;
+                    if let Some(sheet) = output.sheet {
+                        let image = sheet.preview()?;
+                        self.draft.sheet = *sheet;
+                        self.draft.prior_sheet = None;
                         self.draft.dirty = true;
+                        self.image = image;
+                        self.info(&self.draft.sheet.hint(), false);
+                        return Ok(true);
                     }
                     self.draft.result = output.text.replace("\r\n", "\n");
                     self.workbook = output.workbook;
@@ -1438,7 +1590,13 @@ impl Toolbox {
                         canvas.data().copy_from_slice(&pixels);
                         self.image = Some(canvas)
                     }
-                    if self.selected == Some(121) {
+                    if self.selected == Some(3) {
+                        if let Some(page) = output.translation {
+                            self.image = Some(Canvas::memory(&page.png, 4096)?);
+                            self.draft.translation = page;
+                            self.info("点击原图上的文字定位结果，点击右侧文字可反查原图", false)
+                        }
+                    } else if self.selected == Some(121) {
                         if let Some(page) = output.translation {
                             self.draft.fields[0] = page.source.clone();
                             self.draft.translation = page;
@@ -1460,11 +1618,15 @@ impl Toolbox {
                 Err(e) => self.info(&e.to_string(), true),
             }
             self.show_output();
-            if self.selected == Some(119)
+            if self.selected == Some(119) && self.draft.flow_preview && !self.draft.invalid {
+                self.info(&format!("试运行至第 {} 步，仅显示结果，未写入剪贴板", self.draft.flow_step + 1), false)
+            } else if self.selected == Some(119)
                 && !self.draft.invalid
                 && self.draft.fields[1].trim().lines().next_back().is_some_and(|v| v.trim() == "复制")
             {
-                if self.clipboard_seq == unsafe { GetClipboardSequenceNumber() } {
+                if job.resumed {
+                    self.info("组合已完成 · 跨标签保留结果，请手动复制", false)
+                } else if self.clipboard_seq == unsafe { GetClipboardSequenceNumber() } {
                     self.copy()?;
                 } else {
                     self.info("剪贴板已变化，结果保留在窗口", false)
@@ -1878,7 +2040,11 @@ impl Toolbox {
             let top = v + ((box_.h - 88) / 5).clamp(7, 16);
             c.rounded(rect(u + 16, top + 3, 39, 39), 11, paper);
             icons::icon(c, id, rect(u + 16, top + 3, 39, 39), fg);
-            c.text(label, rect(u + 66, top, card_w - 104, 44), 16, INK, true, false);
+            let title_size = if lang::english() && lang::en(label).len() > 12 && card_w < 255 { 14 } else { 16 };
+            c.text(label, rect(u + 66, top, card_w - 101, 44), title_size, INK, true, false);
+            if let Some(col) = self.background_color(id) {
+                c.rounded(rect(u + 48, top + 1, 10, 10), 5, col)
+            }
             let message = lang::label(hint);
             let mut split = message.len();
             let mut px = 0;
@@ -1973,6 +2139,10 @@ impl Toolbox {
             116
         };
         self.tab_bar(c, id, x, w - space);
+        if id == 128 {
+            self.lan_page(c, area, fields);
+            return;
+        }
         if id == 119 {
             self.flow_page(c, area, fields);
             return;
@@ -2269,7 +2439,9 @@ impl Toolbox {
                     c.text("填写文字后点生成", content, 14, MUTED, false, true)
                 }
             } else if !result && from_file(id) {
-                if let Some(ref img) = self.image {
+                if id == 3 && self.image.is_some() {
+                    self.show_ocr(c, content)
+                } else if let Some(ref img) = self.image {
                     c.blit(img, content.fit(img.w, img.h))
                 } else if self.draft.fields[0].is_empty() {
                     c.text("点击上方选择，或拖文件到窗口", content, 13, MUTED, false, true)
@@ -2711,6 +2883,10 @@ impl Toolbox {
 
     fn focus(&self, i: usize) {
         unsafe {
+            if self.selected == Some(120) && i == SOURCE {
+                SetFocus(self.h);
+                return;
+            }
             let ctrl =
                 if i == SOURCE && IsWindowVisible(self.edit[NUMBER]) != 0 { self.edit[NUMBER] } else { self.edit[i] };
             if IsWindowVisible(ctrl) != 0 {
@@ -2813,6 +2989,9 @@ impl Toolbox {
     }
     fn open_path(&mut self, path: &str) -> io::Result<()> {
         let Some(id) = self.selected else { return Err(io::Error::other("请先选择工具")) };
+        if id == 128 {
+            return self.lan_files(vec![path.to_owned()]);
+        }
         if id == 121 && model::is_image(path) {
             return self.translate_image(Some(path.into()), None);
         }
@@ -2883,6 +3062,7 @@ impl Toolbox {
                 if self.job.is_some() {
                     return Err(io::Error::other("请先结束当前操作"));
                 }
+                self.check_capacity()?;
                 let Some(src) = choose(false, "") else { return Ok(()) };
                 let Some(dir) = select_directory("选择新目录的上级文件夹") else { return Ok(()) };
                 let stop = Arc::new(AtomicUsize::new(0));
@@ -2893,7 +3073,7 @@ impl Toolbox {
                 let worker = std::thread::Builder::new()
                     .name("split-utf8".into())
                     .spawn(move || batch::process(100, mode, [src, arg, String::new()], Some(dir.into()), &counter))?;
-                self.job = Some(Job { worker, stop, tag: self.tag });
+                self.job = Some(Job { worker, stop, tag: self.tag, resumed: false, writing: true });
                 self.timer(DONE, 60);
                 self.info("正在分割 UTF-8 文件，原件保持不变", false)
             }
@@ -3514,6 +3694,9 @@ impl App {
     }
     /// 在用户主动选择后将文字或文件交给目标工具，不以剪贴板作为中转。
     pub(super) fn send_text(&mut self, id: usize, text: String, other: Option<String>) -> io::Result<()> {
+        if id == 121 && text.len() > 64_000 {
+            return Err(io::Error::other("翻译原文请控制在 64 KB 以内"));
+        }
         if text.len() > 1_000_000
             || other.as_ref().is_some_and(|v| v.len() > 1_000_000)
             || from_file(id)
@@ -3522,9 +3705,13 @@ impl App {
             return Err(io::Error::other("请使用支持文字输入的工具，每侧最多 1 MB"));
         }
         self.direct_tool(id)?;
-        let Some(t) = self.toolbox.as_mut() else { return Ok(()) };
+        let Some(t) = self.toolbox.as_mut().filter(|t| t.selected == Some(id)) else { return Ok(()) };
         if id == 121 {
+            if !t.can_replace_translation()? {
+                return Ok(());
+            }
             t.draft.translation = translate::PageData::default();
+            t.draft.result.clear();
             t.image = None;
         }
         if let Some(other) = other {
@@ -3741,9 +3928,31 @@ impl App {
             }
         }
         match a {
+            Action::OcrLine(index) if matches!(t.selected, Some(3 | 121)) => t.ocr_line(index),
+            Action::Lan(5) if t.selected == Some(113) => {
+                let files = t.draft.fields[0].lines().map(str::to_owned).collect::<Vec<_>>();
+                t.select(Some(128));
+                t.lan_files(files)?;
+                t.render()
+            }
+            Action::Lan(_)
+            | Action::Open
+            | Action::RemoveFile
+            | Action::OpenOther
+            | Action::OpenFolder
+            | Action::Clear
+            | Action::Run
+            | Action::Cancel
+                if t.selected == Some(128) =>
+            {
+                t.lan_action(a, &self.root)
+            }
             Action::Cell(_, _)
             | Action::CellEdit
             | Action::TableOps
+            | Action::TablePage(_)
+            | Action::TableCopy
+            | Action::TableUndo
             | Action::TableScroll(_)
             | Action::Open
             | Action::Cancel
@@ -3756,6 +3965,7 @@ impl App {
             {
                 t.table_action(if a == Action::Run { Action::Open } else { a })
             }
+            Action::Translate(9) if t.selected == Some(121) && !t.separate => self.pop_out(a),
             Action::Translate(_)
             | Action::Open
             | Action::Run
@@ -3773,7 +3983,18 @@ impl App {
                 }
                 result
             }
+            Action::FlowLine(line) if t.selected == Some(119) && !t.busy() => {
+                t.draft.flow_step = line;
+                t.render()
+            }
             Action::Flow(i) => self.flow_action(i),
+            Action::Run if t.selected == Some(119) => {
+                if t.busy() {
+                    return Ok(());
+                }
+                t.draft.flow_preview = false;
+                t.act(a)
+            }
             Action::RemoveFile if t.selected == Some(113) => {
                 let row = unsafe { SendMessageW(t.edit[SOURCE], 0xc9, usize::MAX, 0) }.max(0) as usize;
                 let mut current = t.draft.fields[0].lines().collect::<Vec<_>>();
@@ -3899,7 +4120,7 @@ impl App {
                 }
                 t.render()
             }
-            Action::Detach => self.pop_out(),
+            Action::Detach => self.pop_out(a),
             Action::Order(id) => self.order_favorite(id),
             Action::Tab(_) | Action::Tabs | Action::CloseTab | Action::History | Action::ToggleTodo => {
                 t.session_menu(a)
@@ -3969,12 +4190,21 @@ impl App {
                 Ok(())
             }
             Action::SendTo => {
-                let menu: Vec<_> =
-                    [18, 62, 36, 37, 60, 65, 19, 67, 69, 70, 71, 38, 39, 40, 41, 42, 13, 17, 22, 21, 31, 53, 89]
-                        .into_iter()
-                        .filter(|&id| Some(id) != t.selected)
-                        .map(|id| (id as u32, CARDS[id].2, false))
-                        .collect();
+                let mut preferred = launcher::recommendations(&t.draft.result);
+                preferred.truncate(5);
+                for id in [
+                    18, 62, 36, 37, 60, 65, 19, 67, 69, 70, 71, 38, 39, 40, 41, 42, 13, 17, 22, 21, 31, 53, 89, 119,
+                    121,
+                ] {
+                    if !preferred.contains(&id) {
+                        preferred.push(id)
+                    }
+                }
+                let menu: Vec<_> = preferred
+                    .into_iter()
+                    .filter(|&id| Some(id) != t.selected)
+                    .map(|id| (id as u32, CARDS[id].2, false))
+                    .collect();
                 let next = popup(t.h, &menu);
                 if next != 0 {
                     self.forward_result(next as usize)?
@@ -4022,6 +4252,14 @@ impl App {
         let h = t.h;
         let mut a = Action::None;
         let mut update = false;
+        if matches!(m.message, WM_LBUTTONUP | WM_KEYUP)
+            && matches!(t.selected, Some(3 | 121))
+            && !t.draft.translation.boxes.is_empty()
+            && (m.hwnd == t.edit[OUTPUT] || t.selected == Some(121) && m.hwnd == t.edit[SOURCE])
+        {
+            t.mark_ocr_line(if m.hwnd == t.edit[OUTPUT] { OUTPUT } else { SOURCE })?;
+            return Ok(false);
+        }
         // 按键/鼠标可先于排队的 EN_CHANGE 到达。使用或切换前同步焦点字段，避免复制旧结果。
         if matches!(m.message, WM_LBUTTONDOWN | WM_KEYDOWN)
             && (m.message != WM_KEYDOWN || pressed(17) || matches!(m.wParam, 13 | 27))
@@ -4033,6 +4271,11 @@ impl App {
         }
         match m.message {
             CLOSE if m.hwnd == h => {
+                if t.writing_files()
+                    && !confirm("局域网连接或文件写入尚未结束。停止任务并关闭工具箱吗？已生成的文件会保留。")
+                {
+                    return Ok(true);
+                }
                 if !t.separate {
                     self.persist_tools()?;
                 }
@@ -4074,6 +4317,25 @@ impl App {
                     update = true
                 }
                 DONE => update = t.finish()?,
+                lan::TIMER => update = t.poll_lan(),
+                BACKGROUND => {
+                    let mut active = false;
+                    for draft in t.drafts.values_mut() {
+                        if let Some(job) = &draft.parked {
+                            if job.worker.is_finished() {
+                                if draft.status != "处理结束，切回查看" {
+                                    draft.status = "处理结束，切回查看".into();
+                                    update = true
+                                }
+                            } else {
+                                active = true;
+                            }
+                        }
+                    }
+                    if !active {
+                        t.timer(BACKGROUND, 0);
+                    }
+                }
                 TICK => {
                     let resting = t.resting;
                     let before = t.clocks[1].ended;
@@ -4123,7 +4385,8 @@ impl App {
                             "csv" | "tsv" => 19,
                             "md" | "markdown" => 70,
                             "java" => 64,
-                            "txt" | "log" => 17,
+                            "log" => 95,
+                            "txt" => 17,
                             _ => 30,
                         }
                     };
@@ -4136,7 +4399,13 @@ impl App {
                         t.draft.mode = 1
                     }
                 }
-                if t.selected == Some(120) {
+                if t.selected == Some(128) {
+                    if let Err(e) = t.lan_files(paths) {
+                        t.info(&e.to_string(), true)
+                    } else {
+                        t.info("", false)
+                    }
+                } else if t.selected == Some(120) {
                     if let Err(e) = t.identify_table(paths, None) {
                         t.info(&e.to_string(), true)
                     }
@@ -4167,7 +4436,15 @@ impl App {
                 let (x, _) = signed(m.lParam);
                 let side = (t.frame.as_ref().map_or(0, |c| c.w) as f32 / t.ratio / 6.).clamp(182., 235.) * t.ratio;
                 let down = ((m.wParam >> 16) as i16) < 0;
-                if t.selected == Some(120) && !pressed(17) && (t.collapsed || x >= pos(h).x + side as i32) {
+                if t.selected == Some(119)
+                    && t.draft.flow_cards
+                    && !pressed(17)
+                    && m.hwnd == h
+                    && (t.collapsed || x >= pos(h).x + side as i32)
+                {
+                    t.draft.flow_scroll = t.draft.flow_scroll.saturating_add_signed(if down { 1 } else { -1 });
+                    update = true
+                } else if t.selected == Some(120) && !pressed(17) && (t.collapsed || x >= pos(h).x + side as i32) {
                     a = Action::TableScroll((if pressed(16) { 0 } else { 2 }) + usize::from(down))
                 } else if pressed(17) {
                     a = Action::Zoom(if down { -1 } else { 1 })
@@ -4182,6 +4459,11 @@ impl App {
                 let (px, py) = signed(m.lParam);
                 let (x, y) = ((px as f32 / t.ratio) as i32, (py as f32 / t.ratio) as i32);
                 let target = t.hits.iter().rev().find(|(rect, _)| rect.hit(x, y)).map_or(Action::None, |(_, a)| *a);
+                if m.message == WM_LBUTTONDOWN && matches!(target, Action::Cell(..)) {
+                    unsafe {
+                        SetFocus(h);
+                    }
+                }
                 if m.message == WM_LBUTTONDBLCLK && matches!(target, Action::Cell(..)) {
                     t.table_action(target)?;
                     t.table_action(Action::CellEdit)?;
@@ -4305,6 +4587,13 @@ impl App {
                         }
                         return Ok(true);
                     }
+                    90 if ctrl && t.selected == Some(120) && field != Some(SEARCH_BOX) => a = Action::TableUndo,
+                    37..=40 | 33 | 34 if t.selected == Some(120) && field.is_none() && !ctrl => {
+                        a = t.table_key(m.wParam);
+                    }
+                    13 | 113 if t.selected == Some(120) && field.is_none() && !ctrl => a = Action::CellEdit,
+                    67 if ctrl && t.selected == Some(120) && field.is_none() => a = Action::TableCopy,
+                    86 if ctrl && t.selected == Some(120) && field.is_none() => a = Action::Paste,
                     78 if ctrl && t.selected == Some(18) => a = Action::NewDocument,
                     83 if ctrl && t.selected.is_some() => a = Action::Save,
                     79 if ctrl && t.selected.is_some() && !matches!(t.selected, Some(55 | 56)) => a = Action::Open,
@@ -4333,6 +4622,8 @@ impl App {
                             a = Action::Run
                         }
                     }
+                    46 if t.selected == Some(128) && field == Some(OUTPUT) && !t.lan.active() => a = Action::RemoveFile,
+                    27 if t.selected == Some(128) && t.lan.active() => a = Action::Cancel,
                     27 if t.find => {
                         a = Action::Find;
                         t.focus(SOURCE)
@@ -5446,11 +5737,57 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     let t = app.toolbox.as_ref().unwrap();
     assert_ok(!t.draft.invalid && t.draft.result.lines().count() == 3, "工具组合未按顺序清理")?;
     t.snapshot(&root.join("工具-工具组合.png"))?;
+    let prior = t.draft.fields[1].clone();
+    click(app, Action::Flow(5))?;
+    click(app, Action::FlowLine(1))?;
+    click(app, Action::Flow(6))?;
+    assert_ok(app.toolbox.as_ref().unwrap().draft.fields[1].starts_with("去空行"), "未上移所选步骤")?;
+    click(app, Action::Flow(7))?;
+    assert_ok(app.toolbox.as_ref().unwrap().draft.fields[1] == prior, "下移顺序错误")?;
+    click(app, Action::Flow(9))?;
+    settle(app)?;
+    let t = app.toolbox.as_ref().unwrap();
+    assert_ok(t.draft.result.lines().count() == 4 && t.draft.status.contains("试运行"), "试运行未在所选步停止")?;
+    t.snapshot(&root.join("工具-步骤预览.png"))?;
+    click(app, Action::Flow(8))?;
+    assert_ok(app.toolbox.as_ref().unwrap().draft.fields[1].lines().count() == 2, "删除所选步骤失败")?;
+    click(app, Action::Flow(11))?;
+    assert_ok(app.toolbox.as_ref().unwrap().draft.fields[1] == prior, "撤销步骤没有恢复")?;
     app.direct_tool(120)?;
     click(app, Action::Sample)?;
     let t = app.toolbox.as_ref().unwrap();
     assert_ok(t.draft.sheet.cells.len() == 5, "表格编辑示例行数错误")?;
     t.snapshot(&root.join("工具-截图转表格.png"))?;
+    assert_ok(CARDS[128].2 == "局域网传输" && !session::eligible(128), "局域网传输入口或工作恢复范围错误")?;
+    app.direct_tool(128)?;
+    let t = app.toolbox.as_mut().unwrap();
+    assert_ok(!t.lan.active() && t.hits.iter().any(|(_, a)| *a == Action::Lan(0)), "打开工具不应自动监听")?;
+    t.snapshot(&root.join("工具-局域网传输.png"))?;
+    t.lan_files(vec![root.join("工具-局域网传输.png").to_string_lossy().into_owned()])?;
+    t.render()?;
+    assert_ok(t.draft.result.contains("工具-局域网传输.png") && !t.lan.active(), "加入文件时意外联网或文件名缺失")?;
+    t.snapshot(&root.join("工具-发送清单.png"))?;
+    lan::verify_windows(t, root)?;
+    assert_ok(!t.writing_files(), "完成后仍阻止退出")?;
+    writeln!(report, "通过 独立工具窗口本机回环，两端配对、逐次确认、清单显示、两页交替和保存回读")?;
+    app.pop_out(Action::Detach)?;
+    assert_ok(
+        app.detached.last().is_some_and(|win| !win.lan.active() && win.draft.result.contains("工具-局域网传输.png")),
+        "独立窗口没有保留待发送清单",
+    )?;
+    app.detached.clear();
+    app.direct_tool(119)?;
+    let t = app.toolbox.as_mut().unwrap();
+    t.set_flow("JSON格式化\nExcel 明细");
+    t.replace_source(r#"[{"name":"合成资料","total":2}]"#.into());
+    t.start()?;
+    settle(app)?;
+    let result = app.toolbox.as_ref().unwrap().workbook.clone().filter(|v| v.starts_with(b"PK"));
+    assert_ok(result.is_some(), "工具组合未生成工作簿")?;
+    app.direct_tool(120)?;
+    app.direct_tool(119)?;
+    let t = app.toolbox.as_ref().unwrap();
+    assert_ok(!t.busy() && t.workbook == result && !t.draft.result.is_empty(), "切换标签后丢失已完成的组合结果")?;
     writeln!(report, "通过 开发和日常新增 17 个示例、番茄计时、组合执行与表格校对")?;
     writeln!(
         report,
@@ -5520,60 +5857,74 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     writeln!(report, "通过 连续重绘中的倒计时正常结束，耗时 {} ms", start.elapsed().as_millis())?;
 
     // 不启动系统程序或读取交互剪贴板。编辑剪贴板在独立窗口站验收。
-    let mut pages = 0;
-    let mut variants = 0;
-    for (id, (_, _, label, _, _)) in CARDS.iter().enumerate() {
-        if shortcut(id) || id == 12 {
-            continue;
-        }
-        app.direct_tool(id)?;
-        pages += 1;
-        let t = app.toolbox.as_mut().unwrap();
-        t.cancel();
-        for mode in 0..modes(id).len().max(1) {
-            t.draft.mode = mode;
-            t.render()?;
-            variants += 1;
-            let frame = t.frame.as_ref().unwrap();
-            let mut origin = POINT { x: 0, y: 0 };
-            unsafe {
-                ClientToScreen(h, &mut origin);
+    let original_language = app.s.language;
+    for language in 0..=1 {
+        app.s.language = language;
+        lang::set(language);
+        let mut pages = 0;
+        let mut variants = 0;
+        for (id, (_, _, label, _, _)) in CARDS.iter().enumerate() {
+            if shortcut(id) || id == 12 {
+                continue;
             }
-            let visible = t
-                .edit
-                .iter()
-                .filter(|&&e| unsafe { IsWindowVisible(e) != 0 })
-                .map(|&e| pos(e).shifted(-origin.x, -origin.y))
-                .collect::<Vec<_>>();
-            for (i, e) in visible.iter().enumerate() {
-                assert_ok(
-                    e.x >= 0 && e.y >= 0 && e.w > 0 && e.h > 0 && e.x + e.w <= frame.w && e.y + e.h <= frame.h,
-                    &format!("编辑框越界 {label} {mode} {e:?}"),
-                )?;
-                for other in &visible[..i] {
+            app.direct_tool(id)?;
+            pages += 1;
+            let t = app.toolbox.as_mut().unwrap();
+            t.cancel();
+            for mode in 0..modes(id).len().max(1) {
+                t.draft.mode = mode;
+                t.render()?;
+                variants += 1;
+                if language == 1 && mode == 0 && matches!(id, 100 | 113 | 120 | 121 | 128) {
+                    t.snapshot(&root.join(format!("en-tool-{id}.png")))?;
+                }
+                let frame = t.frame.as_ref().unwrap();
+                let mut origin = POINT { x: 0, y: 0 };
+                unsafe {
+                    ClientToScreen(h, &mut origin);
+                }
+                let visible = t
+                    .edit
+                    .iter()
+                    .filter(|&&e| unsafe { IsWindowVisible(e) != 0 })
+                    .map(|&e| pos(e).shifted(-origin.x, -origin.y))
+                    .collect::<Vec<_>>();
+                for (i, e) in visible.iter().enumerate() {
                     assert_ok(
-                        e.x >= other.x + other.w
-                            || other.x >= e.x + e.w
-                            || e.y >= other.y + other.h
-                            || other.y >= e.y + e.h,
-                        &format!("编辑框重叠 {label} {mode}"),
+                        e.x >= 0 && e.y >= 0 && e.w > 0 && e.h > 0 && e.x + e.w <= frame.w && e.y + e.h <= frame.h,
+                        &format!("编辑框越界 {label} {mode} {e:?}"),
+                    )?;
+                    for other in &visible[..i] {
+                        assert_ok(
+                            e.x >= other.x + other.w
+                                || other.x >= e.x + e.w
+                                || e.y >= other.y + other.h
+                                || other.y >= e.y + e.h,
+                            &format!("编辑框重叠 {label} {mode}"),
+                        )?;
+                    }
+                }
+                for (box_, act) in &t.hits {
+                    let x = box_.x + box_.w / 2;
+                    let y = box_.y + box_.h / 2;
+                    let target = t.hits.iter().rev().find(|(b, _)| b.hit(x, y)).map(|(_, a)| a);
+                    let dx = (x as f32 * t.ratio) as i32;
+                    let dy = (y as f32 * t.ratio) as i32;
+                    assert_ok(
+                        target == Some(act) && !visible.iter().any(|r| r.hit(dx, dy)) && frame.area().hit(dx, dy),
+                        &format!("控件无法操作 {label} {mode} {act:?} 目标 {target:?}"),
                     )?;
                 }
             }
-            for (box_, act) in &t.hits {
-                let x = box_.x + box_.w / 2;
-                let y = box_.y + box_.h / 2;
-                let target = t.hits.iter().rev().find(|(b, _)| b.hit(x, y)).map(|(_, a)| a);
-                let dx = (x as f32 * t.ratio) as i32;
-                let dy = (y as f32 * t.ratio) as i32;
-                assert_ok(
-                    target == Some(act) && !visible.iter().any(|r| r.hit(dx, dy)) && frame.area().hit(dx, dy),
-                    &format!("控件无法操作 {label} {mode} {act:?} 目标 {target:?}"),
-                )?;
-            }
         }
+        writeln!(
+            report,
+            "通过 {}小窗口下 {pages} 个工作页、{variants} 种模式的输入区边界、互斥和按钮中心命中",
+            local("中文", "英文")
+        )?;
     }
-    writeln!(report, "通过 小窗口下 {pages} 个工作页、{variants} 种模式的输入区边界、互斥和按钮中心命中")?;
+    app.s.language = original_language;
+    lang::set(original_language);
     app.event(&MSG { hwnd: h, message: CLOSE, ..unsafe { zeroed() } })?;
     assert_ok(
         app.toolbox.is_none() && unsafe { IsWindow(h) == 0 && IsWindow(fields[SOURCE]) == 0 },
@@ -5634,6 +5985,20 @@ pub(super) fn verify_clip(app: &mut App, paste: impl Fn() -> String) -> io::Resu
         "二维码未交给图片剪贴板",
     )?;
     assert_ok(copy_text(app.h, "两行文字\r\n剪贴板编辑"), "未能恢复测试站剪贴板所有者")?;
+    app.direct_tool(119)?;
+    let flow = app.toolbox.as_mut().unwrap();
+    flow.set_flow("修剪\n复制");
+    flow.replace_source("  仅测试、不要复制  ".into());
+    flow.draft.flow_cards = true;
+    flow.draft.flow_step = 1;
+    app.tools_action(Action::Flow(9))?;
+    wait(app)?;
+    assert_ok(paste() == "两行文字\r\n剪贴板编辑", "试运行写入了隔离剪贴板")?;
+    app.tools_action(Action::Run)?;
+    app.direct_tool(121)?;
+    app.direct_tool(119)?;
+    wait(app)?;
+    assert_ok(paste() == "两行文字\r\n剪贴板编辑", "切换工具后后台任务改写剪贴板")?;
     app.event(&MSG { hwnd: h, message: CLOSE, ..unsafe { zeroed() } })?;
     Ok(())
 }
@@ -5761,7 +6126,33 @@ pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
         t.image.is_some() && text.contains("截图") && text.contains("2026"),
         "工具箱 OCR 图片预览或文字错误",
     )?;
+    crate::verify::assert_ok(t.draft.translation.boxes.len() >= 2, "图片提字缺少行坐标")?;
+    let line =
+        t.hits.iter().find(|(_, a)| *a == Action::OcrLine(1)).ok_or_else(|| io::Error::other("图片第二行不可点击"))?.0;
+    let point = |v: i32| (v as f32 * t.ratio).round() as i32;
+    let h = t.h;
+    let lp = point(line.x + line.w / 2) | (point(line.y + line.h / 2) << 16);
+    for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        app.event(&MSG { hwnd: h, message, lParam: lp as isize, ..unsafe { zeroed() } })?;
+    }
+    let t = app.toolbox.as_ref().unwrap();
+    let mut start = 0u32;
+    unsafe {
+        SendMessageW(t.edit[OUTPUT], 0xb0, (&mut start as *mut u32) as usize, 0);
+    }
+    crate::verify::assert_ok(start > 0 && t.draft.translation.highlight == Some(1), "点击图片没有选中对应文字")?;
     t.snapshot(&app.root.join("工具-提字.png"))?;
+    unsafe {
+        SendMessageW(t.edit[OUTPUT], EM_SEL, 0, 0);
+    }
+    let field = t.edit[OUTPUT];
+    app.event(&MSG { hwnd: field, message: WM_LBUTTONUP, ..unsafe { zeroed() } })?;
+    crate::verify::assert_ok(
+        app.toolbox.as_ref().unwrap().draft.translation.highlight == Some(0),
+        "点击文字没有定位到原图",
+    )?;
+    // 临时译文对比不占用普通对比标签，不得进入输入恢复文件。
+    app.send_text(41, "普通草稿".into(), Some("原对比值".into()))?;
     app.direct_tool(121)?;
     app.toolbox.as_mut().unwrap().open_path(path)?;
     let until = Instant::now() + Duration::from_secs(40);
@@ -5779,6 +6170,12 @@ pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
     while app.toolbox.as_ref().unwrap().busy() && Instant::now() < until {
         crate::verify::pump(app, 50)?
     }
+    app.tools_action(Action::OcrLine(1))?;
+    let t = app.toolbox.as_ref().unwrap();
+    crate::verify::assert_ok(
+        t.draft.translation.highlight == Some(1) && unsafe { SendMessageW(t.edit[SOURCE], 0xb0, 0, 0) } != 0,
+        "翻译原文与图片没有联动",
+    )?;
     app.tools_action(Action::Translate(5))?;
     let t = app.toolbox.as_ref().unwrap();
     crate::verify::assert_ok(
@@ -5786,7 +6183,53 @@ pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
         "离线译文覆盖失败",
     )?;
     t.snapshot(&app.root.join("工具-翻译.png"))?;
-    app.pop_out()?;
+    let original = t.draft.result.clone();
+    // 在隔离数据目录用确实损坏的词库触发工作线程失败，避免连接翻译服务。
+    let pack = app.root.join("translation.tsv");
+    fs::write(&pack, b"bad entry")?;
+    app.tools_action(Action::Run)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.toolbox.as_ref().unwrap().busy() && Instant::now() < until {
+        crate::verify::pump(app, 50)?
+    }
+    fs::remove_file(pack)?;
+    let t = app.toolbox.as_ref().unwrap();
+    crate::verify::assert_ok(
+        t.draft.invalid && t.draft.result == original && t.image.is_some() && !t.draft.translation.boxes.is_empty(),
+        "翻译失败后原译文或图片丢失",
+    )?;
+    let t = app.toolbox.as_mut().unwrap();
+    t.draft.result = "手动校对内容".into();
+    app.tools_action(Action::Run)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.toolbox.as_ref().unwrap().busy() && Instant::now() < until {
+        crate::verify::pump(app, 50)?
+    }
+    app.tools_action(Action::Translate(8))?;
+    crate::verify::assert_ok(app.toolbox.as_ref().unwrap().draft.result == "手动校对内容", "未保留上一版校对")?;
+    app.tools_action(Action::Translate(8))?;
+    crate::verify::assert_ok(app.toolbox.as_ref().unwrap().draft.result == original, "无法切回新译文")?;
+    app.tools_action(Action::Translate(9))?;
+    let normal = app.toolbox.as_ref().unwrap();
+    crate::verify::assert_ok(
+        normal.selected == Some(121)
+            && normal.drafts.get(&41).is_some_and(|d| d.fields[0] == "普通草稿" && d.fields[1] == "原对比值"),
+        "对比译文覆盖了普通对比草稿",
+    )?;
+    let compare = app.detached.last().ok_or_else(|| io::Error::other("未打开临时对比"))?;
+    crate::verify::assert_ok(
+        compare.separate
+            && compare.selected == Some(41)
+            && compare.draft.fields[0] == "手动校对内容"
+            && compare.draft.fields[1] == original,
+        "译文对比没有带入两个版本",
+    )?;
+    app.detached.clear();
+    crate::verify::assert_ok(
+        app.send_text(121, "a".repeat(64_001), None).is_err() && app.toolbox.as_ref().unwrap().draft.result == original,
+        "过长的原文替换了翻译校对稿",
+    )?;
+    app.pop_out(Action::Detach)?;
     let detached = app.detached.last().unwrap();
     crate::verify::assert_ok(
         detached.image.is_some() && detached.draft.result == app.toolbox.as_ref().unwrap().draft.result,
@@ -5797,8 +6240,24 @@ pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// 多图提字专项从实际窗口读取工作网格，确保表头只出现一次。
+/// 真实读取多图工作网格，确认相同首行在用户决定前不会删除。
 pub(super) fn check_ocr_table(app: &mut App) -> io::Result<()> {
+    // 消息泵尚未交还时切换两次，保证覆盖“线程已返回但尚未接收”以及“仍在运行”两条路径。
+    let token = app.toolbox.as_ref().unwrap().job.as_ref().unwrap().stop.clone();
+    app.direct_tool(21)?;
+    crate::verify::assert_ok(token.load(Ordering::Relaxed) != usize::MAX, "切换工具取消了进行中的表格识别")?;
+    let side = app.toolbox.as_mut().unwrap();
+    side.replace_source("中文 样例".into());
+    side.start()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.toolbox.as_ref().unwrap().busy() && Instant::now() < deadline {
+        crate::verify::pump(app, 40)?
+    }
+    crate::verify::assert_ok(
+        app.toolbox.as_ref().unwrap().draft.result == "%E4%B8%AD%E6%96%87%20%E6%A0%B7%E4%BE%8B",
+        "并行工具结果串页",
+    )?;
+    app.direct_tool(120)?;
     let until = Instant::now() + Duration::from_secs(60);
     while app.toolbox.as_ref().is_some_and(Toolbox::busy) && Instant::now() < until {
         crate::verify::pump(app, 60)?
@@ -5806,10 +6265,31 @@ pub(super) fn check_ocr_table(app: &mut App) -> io::Result<()> {
     let t = app.toolbox.as_ref().unwrap();
     let cells = &t.draft.sheet.cells;
     crate::verify::assert_ok(
-        t.image.is_some() && cells.len() == 3 && cells[1].get(1).is_some_and(|s| s == "3690") && cells[1] == cells[2],
-        "多图表头或第二行合并错误",
+        t.image.is_some()
+            && cells.len() == 4
+            && cells[1].get(1).is_some_and(|s| s == "3690")
+            && cells[0] == cells[2]
+            && cells[1] == cells[3],
+        "相同首行未经确认被当成表头删除",
     )?;
     t.snapshot(&app.root.join("工具-双图校对.png"))?;
+    let h = t.h;
+    for key in [40, 40, 39] {
+        app.event(&MSG { hwnd: h, message: WM_KEYDOWN, wParam: key, ..unsafe { zeroed() } })?;
+    }
+    crate::verify::assert_ok(
+        app.toolbox.as_ref().unwrap().draft.status.contains("第 2 张"),
+        "键盘移动表格光标没有跟随第二张图片",
+    )?;
+    app.tools_action(Action::Cell(3, 1))?;
+    let t = app.toolbox.as_ref().unwrap();
+    crate::verify::assert_ok(
+        t.draft.status.contains("第 2 张") && t.draft.status.contains("1 行"),
+        "选中第二张的行后未关联当前图片或标记疑似表头",
+    )?;
+    app.direct_tool(121)?;
+    app.direct_tool(120)?;
+    crate::verify::assert_ok(app.toolbox.as_ref().unwrap().image.is_some(), "切换标签后丢失表格原图")?;
     app.toolbox = None;
     Ok(())
 }

@@ -849,7 +849,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.direct_tool(120)?;
         app.toolbox.as_mut().unwrap().identify_table(vec![sample.to_string_lossy().into_owned(); 2], None)?;
         tools::check_ocr_table(&mut app)?;
-        writeln!(report, "通过 多张真实 OCR 表格合并、重复表头去除、原图与网格对照")?;
+        writeln!(report, "通过 多张真实 OCR 表格合并、相同首行保留、原图切换与网格对照")?;
         let mut redacted = Canvas::new(750, 250)?;
         redacted.clear(WHITE);
         redacted.text("138 0000 0000", rect(16, 30, 700, 100), 54, INK, true, false);
@@ -1238,6 +1238,10 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             app.paint()?;
             assert_ok(app.ui.list.is_empty() && app.ui.visible_images.is_empty(), "专注模式仍展示预览")?;
             let diagnostics = app.diagnostics();
+            assert_ok(
+                diagnostics.contains("工作集") && diagnostics.contains("GDI") && diagnostics.contains("挂架绘制"),
+                "缺少本地性能读数",
+            )?;
             assert_ok(
                 !diagnostics.contains(&app.s.texts[0].content)
                     && !diagnostics.contains(&app.s.images[0])
@@ -2076,6 +2080,17 @@ fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     let expected =
         panel_layout(work, screen(work.x, work.y, true).1, app.s.positions.get("settings").copied(), false).0;
     assert_ok(base == expected, "旧版坐标未优先沿用偏好设置")?;
+    app.key(9)?;
+    assert_ok(app.ui.setting_focus == Act::Switch(5), "按 Tab 未选中本页第一个控件")?;
+    app.key(9)?;
+    assert_ok(app.ui.setting_focus == Act::Autostart, "Tab 未按显示顺序导航")?;
+    app.key(39)?;
+    assert_ok(app.ui.preferences == 1 && pos(app.h) == base, "键盘切换分类时窗口移动")?;
+    app.key(39)?;
+    assert_ok(app.ui.preferences == 9, "键盘分类顺序与界面不符")?;
+    app.key(37)?;
+    app.key(37)?;
+    assert_ok(app.ui.preferences == 0 && pos(app.h) == base, "没有返回原始分类")?;
     let buffer = app.frame.as_ref().unwrap().pixels().as_ptr();
     let (display, _) = screen(base.x + base.w / 2, base.y + base.h / 2, true);
     let click = |app: &mut App, a: Act| -> io::Result<()> {
@@ -2324,6 +2339,9 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
             assert_ok(app.down.is_none(), "滑块松开仍然捕获鼠标")?;
         }
     }
+    assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::Compare(12)), "没有定位图片差异的入口")?;
+    app.action(Act::Compare(12))?;
+    app.frame.as_ref().unwrap().save(&root.join("定位差异.png"))?;
     app.action(Act::Compare(6))?;
     app.action(Act::Compare(9))?;
     app.key(27)?;
@@ -2371,6 +2389,12 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     assert_ok(app.pins.iter().all(|p| pos(p.hwnd).x == pos(app.pins[0].hwnd).x), "贴图左对齐失败")?;
     app.arrange_pins(32)?;
     assert_ok(app.pins.iter().all(|p| pos(p.hwnd).y == pos(app.pins[0].hwnd).y), "贴图顶部对齐失败")?;
+    app.arrange_pins(34)?;
+    let edges = app.pins.iter().map(|p| pos(p.hwnd)).collect::<Vec<_>>();
+    assert_ok(edges.iter().all(|p| p.x + p.w == edges[0].x + edges[0].w), "贴图右对齐失败")?;
+    app.arrange_pins(35)?;
+    let edges = app.pins.iter().map(|p| pos(p.hwnd)).collect::<Vec<_>>();
+    assert_ok(edges.iter().all(|p| p.y + p.h == edges[0].y + edges[0].h), "贴图底部对齐失败")?;
     app.arrange_pins(33)?;
     assert_ok(app.pins.iter().all(|p| unsafe { IsWindowVisible(p.hwnd) == 0 }), "一键收纳仍有可见贴图")?;
     app.pins_command(1)?;
@@ -2380,6 +2404,14 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     assert_ok(app.ui.chosen_pins.len() == 3 && app.ui.pin_cards.len() == 3, "管理页全选错误")?;
     app.frame.as_ref().unwrap().save(&root.join("贴图管理.png"))?;
     app.action(Act::PinOp(3))?;
+    app.pins[0].position_locked = true;
+    let original = app.pins[0].scale;
+    app.action(Act::PinOp(15))?;
+    assert_ok(
+        app.pins[0].scale == original && app.pins[1..].iter().all(|p| (p.scale - 0.5).abs() < 0.01),
+        "统一缩放未排除锁定贴图",
+    )?;
+    app.pins[0].position_locked = false;
     app.action(Act::PinOp(9))?;
     app.action(Act::PinOp(8))?;
     assert_ok(
@@ -2637,7 +2669,22 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     app.event(&MSG { hwnd: h, message: WM_MOUSEMOVE, lParam: xy as isize, ..unsafe { zeroed() } })?;
     let card = app.shot.as_mut().unwrap();
     assert_ok(shot::ACTIONS.iter().all(|(a, _)| card.hits.iter().any(|(_, b)| a == b)), "悬停没有展开完整操作")?;
+    for (i, &(b, a)) in card.hits.iter().enumerate() {
+        assert_ok(b.x >= 0 && b.x + b.w <= 308 && b.y >= 0, "卡片控件越界")?;
+        assert_ok(
+            !card.hits[..i].iter().any(|(r, other)| *other != a && r.hit(b.x + b.w / 2, b.y + b.h / 2)),
+            "卡片展开时操作遮挡",
+        )?;
+    }
     card.draw(&app.s, Some(&root.join("截图卡片展开.png")))?;
+    let mut config = app.s.clone();
+    config.shot_actions = [7, 8, 6];
+    card.draw(&config, Some(&root.join("截图卡片翻译脱敏.png")))?;
+    assert_ok(
+        [Act::Translate, Act::Review, Act::Table].iter().all(|a| card.hits.iter().any(|(r, b)| a == b && r.w == 43)),
+        "自定义操作卡未命中",
+    )?;
+    card.draw(&app.s, None)?;
     app.event(&MSG { hwnd: h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } })?;
     assert_ok(app.shot_until.is_none(), "截图卡片悬停没有暂停")?;
     app.event(&MSG { hwnd: app.h, message: WM_TIMER, wParam: SHOT, ..unsafe { zeroed() } })?;
@@ -4110,6 +4157,11 @@ fn verify_long_editor(app: &mut App, root: &Path, report: &mut fs::File) -> io::
     app.key(118)?;
     assert_ok(app.long.as_ref().unwrap().0.paused && unsafe { IsWindowVisible(app.h) } != 0, "F7 暂停未显示控制条")?;
     app.frame.as_ref().unwrap().save(&root.join("长图暂停.png"))?;
+    assert_ok(app.ui.hits.iter().any(|(_, a)| *a == Act::JoinEdit), "暂停后不能重调最后一段")?;
+    app.scroll_action(Act::JoinEdit)?;
+    app.scroll_action(Act::JoinShift(-10))?;
+    app.scroll_action(Act::JoinShift(0))?;
+    assert_ok(app.long.as_ref().unwrap().0.output()?.pixels() == source.pixels(), "重调后放弃没有保留原画面")?;
     let s = &mut app.long.as_mut().unwrap().0;
     s.unmatched = true;
     s.remember_mismatch(frame(720)?);

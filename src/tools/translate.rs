@@ -356,10 +356,13 @@ pub(super) struct PageData {
     pub source: String,
     pub boxes: Vec<Area>,
     pub png: Vec<u8>,
+    // 仅允许在本次同一段原文上来回切换，不进入会话恢复和备份。
+    pub previous: String,
+    pub highlight: Option<usize>,
     path: Option<String>,
 }
 
-fn read_image(file: Option<String>, bytes: Option<Arc<[u8]>>) -> io::Result<PageData> {
+pub(super) fn read_image(file: Option<String>, bytes: Option<Arc<[u8]>>) -> io::Result<PageData> {
     let img = match (file.as_deref(), bytes) {
         (_, Some(raw)) => Canvas::memory(&raw, 4096)?,
         (Some(path), _) => Canvas::load_size(path, 4096, 40_000_000)?.0,
@@ -371,7 +374,7 @@ fn read_image(file: Option<String>, bytes: Option<Arc<[u8]>>) -> io::Result<Page
     }
     let (boxes, rows): (Vec<_>, Vec<_>) = ocr.regions.into_iter().unzip();
     let source = rows.iter().map(|v| join_han(v)).collect::<Vec<_>>().join("\n");
-    Ok(PageData { boxes, source, png: img.png()?, path: file })
+    Ok(PageData { boxes, source, png: img.png()?, path: file, ..Default::default() })
 }
 /// Windows 中文识别常把一个词分成多个字。只去掉两个汉字之间的空格，保留英文边界。
 fn join_han(v: &str) -> String {
@@ -409,12 +412,114 @@ impl PageData {
     }
 }
 impl Toolbox {
-    pub(super) fn translate_image(&mut self, path: Option<String>, bytes: Option<Arc<[u8]>>) -> io::Result<()> {
-        if self.job.is_some() {
-            return Err(invalid("当前任务还未结束"));
+    /// 识别和翻译共享像素行框，原文被重新分行后不再按旧行号定位。
+    pub(super) fn show_ocr(&mut self, c: &mut Canvas, bounds: Area) {
+        let Some(img) = self.image.as_ref() else { return };
+        let view = bounds.fit(img.w, img.h);
+        c.blit(img, view);
+        let data = &self.draft.translation;
+        for (i, b) in data.boxes.iter().enumerate() {
+            let line = rect(
+                view.x + b.x * view.w / img.w,
+                view.y + b.y * view.h / img.h,
+                (b.w * view.w / img.w).max(1),
+                (b.h * view.h / img.h).max(1),
+            );
+            let action = Action::OcrLine(i);
+            if self.hot == action || data.highlight == Some(i) {
+                c.fill(line, 0x281267c2);
+                c.outline(line.inset(-1), false, 1.7, BLUE)
+            }
+            self.hits.push((line, action))
         }
-        if self.draft.dirty && !self.draft.fields[0].is_empty() && !confirm("识别图片将替换当前翻译，继续吗？")
-        {
+    }
+    pub(super) fn ocr_line(&mut self, index: usize) -> io::Result<()> {
+        let count = self.draft.translation.boxes.len();
+        if self.busy() || index >= count {
+            return Ok(());
+        }
+        let mut located = false;
+        for field in [OUTPUT, SOURCE] {
+            let text = if field == OUTPUT {
+                &self.draft.result
+            } else if self.selected == Some(121) {
+                &self.draft.fields[0]
+            } else {
+                continue;
+            };
+            if text.lines().count() != count {
+                continue;
+            }
+            let rich = field == OUTPUT && !self.rich.is_null();
+            let begin = text
+                .lines()
+                .take(index)
+                .map(|line| line.encode_utf16().count() + if rich { 1 } else { 2 })
+                .sum::<usize>();
+            let end = begin + text.lines().nth(index).unwrap_or("").encode_utf16().count();
+            unsafe {
+                SendMessageW(self.edit[field], EM_SEL, begin, end as isize);
+                SendMessageW(self.edit[field], 0xb7, 0, 0);
+            }
+            located = true;
+        }
+        if located {
+            self.draft.translation.highlight = Some(index);
+            let hint = if lang::english() {
+                format!("Source line {} of {count}", index + 1)
+            } else {
+                format!("对应原图第 {} 行，共 {count} 行", index + 1)
+            };
+            self.info(&hint, false)
+        } else {
+            self.info("当前行数与原图不一致，无法定位", true)
+        }
+        self.render()
+    }
+    pub(super) fn mark_ocr_line(&mut self, field: usize) -> io::Result<()> {
+        let text = if field == SOURCE { &self.draft.fields[0] } else { &self.draft.result };
+        let mut pos = 0u32;
+        unsafe {
+            SendMessageW(self.edit[field], 0xb0, (&mut pos as *mut u32) as usize, 0);
+        }
+        let sep = if field == OUTPUT && !self.rich.is_null() { 1 } else { 2 };
+        let mut offset = 0;
+        let row = if text.lines().count() == self.draft.translation.boxes.len() {
+            text.lines().position(|v| {
+                let end = offset + v.encode_utf16().count();
+                offset = end + sep;
+                pos as usize <= end
+            })
+        } else {
+            None
+        };
+        if row != self.draft.translation.highlight {
+            self.draft.translation.highlight = row;
+            if let Some(i) = row {
+                let hint = if lang::english() {
+                    format!("Source line {}", i + 1)
+                } else {
+                    format!("已定位原图第 {} 行", i + 1)
+                };
+                self.info(&hint, false)
+            }
+            self.render()?
+        }
+        Ok(())
+    }
+    /// 从信封、截图、粘贴或示例切换来源时，保护未保存的译文以及仍可切回的旧稿。
+    pub(super) fn can_replace_translation(&self) -> io::Result<bool> {
+        if self.job.is_some() {
+            return Err(invalid("请等上次任务结束或点击停止"));
+        }
+        let has_work = !self.draft.result.is_empty()
+            || !self.draft.translation.previous.is_empty()
+            || self.draft.dirty && (!self.draft.fields[0].is_empty() || !self.draft.translation.png.is_empty());
+        Ok(!has_work || confirm("替换当前原文和校对稿吗？未另存的译文会丢失。"))
+    }
+    pub(crate) fn translate_image(&mut self, path: Option<String>, bytes: Option<Arc<[u8]>>) -> io::Result<()> {
+        self.check_capacity()?;
+        if !self.can_replace_translation()? {
             return Ok(());
         }
         let stop = Arc::new(AtomicUsize::new(0));
@@ -422,7 +527,7 @@ impl Toolbox {
             let data = read_image(path, bytes)?;
             Ok(convert::Output { translation: Some(data), ..Default::default() })
         })?;
-        self.job = Some(Job { worker, stop, tag: self.tag });
+        self.job = Some(Job { worker, stop, tag: self.tag, resumed: false, writing: false });
         self.timer(DONE, 40);
         self.info("正在本机提取图片文字", false);
         self.render()
@@ -452,10 +557,10 @@ impl Toolbox {
             true,
         );
         let mut top = 152;
-        if let Some(img) = &self.image {
+        if self.image.is_some() {
             let slot = rect(x, top, w, ((h - 316) / 2).clamp(84, 294));
             c.rounded(slot, 9, HAIR);
-            c.blit(img, slot.inset(6).fit(img.w, img.h));
+            self.show_ocr(c, slot.inset(6));
             top += slot.h + 12;
         }
         let width = (w - 14) / 2;
@@ -464,7 +569,14 @@ impl Toolbox {
             let body = rect(left, top, width, h - top - 93);
             c.rounded(body, 10, HAIR);
             c.rounded(body.inset(1), 9, WHITE);
-            c.text(if i == 0 { "原文" } else { "译文" }, rect(left + 15, top + 3, 65, 39), 15, INK, true, false);
+            c.text(
+                if i == 0 { "原文" } else { "译文" },
+                rect(left + 15, top + 3, width - 205, 39),
+                15,
+                INK,
+                true,
+                false,
+            );
             let buttons = if i == 0 {
                 [("示例", Action::Sample), ("粘贴", Action::Paste), ("清空", Action::Clear)]
             } else {
@@ -481,12 +593,18 @@ impl Toolbox {
                 self.link(c, rect(x + i as i32 * 108, h - 83, 102, 29), title, Action::Translate(4 + i))
             }
         }
+        if !self.draft.translation.previous.is_empty() {
+            self.link(c, rect(x + w - 212, h - 83, 104, 29), "切换版本", Action::Translate(8));
+            if !self.draft.result.is_empty() && !self.separate {
+                self.link(c, rect(x + w - 106, h - 83, 106, 29), "对比译文", Action::Translate(9));
+            }
+        }
         let status = if self.draft.status.is_empty() {
             "离线词库会保留未匹配原文。联网翻译逐次确认，只发送文字。"
         } else {
             &self.draft.status
         };
-        c.literal(status, rect(x, h - 49, w, 38), 13, if self.draft.invalid { paint::RED } else { MUTED }, false, false)
+        c.text(status, rect(x, h - 49, w, 38), 13, if self.draft.invalid { paint::RED } else { MUTED }, false, false)
     }
     pub(super) fn translate_action(&mut self, a: Action, root: &Path) -> io::Result<()> {
         if self.job.is_some() {
@@ -577,6 +695,7 @@ impl Toolbox {
                 }
             }
             Action::Run | Action::Translate(2) => {
+                self.check_capacity()?;
                 let online = a != Action::Run;
                 let source = self.draft.fields[0].clone();
                 if source.trim().is_empty() || source.len() > 64_000 {
@@ -621,7 +740,7 @@ impl Toolbox {
                     };
                     Ok(convert::Output { text, ..Default::default() })
                 })?;
-                self.job = Some(Job { worker, stop, tag: self.tag });
+                self.job = Some(Job { worker, stop, tag: self.tag, resumed: false, writing: false });
                 self.timer(DONE, 40);
                 records::log(root, &format!("开始翻译 在线={online} 目标={mode}"));
                 self.info(
@@ -635,11 +754,24 @@ impl Toolbox {
             }
             Action::Translate(3) => {
                 if let Some(value) = input("校对译文 · 每行对应一个识别区域", &self.draft.result, true) {
-                    self.draft.result = value.replace("\r\n", "\n");
+                    let next = value.replace("\r\n", "\n");
+                    if next != self.draft.result && !self.draft.result.is_empty() {
+                        self.draft.translation.previous = std::mem::take(&mut self.draft.result);
+                    }
+                    self.draft.result = next;
                     self.show_output();
                     self.draft.dirty = true;
                     self.info("已更新译文，可重新覆盖", false)
                 }
+            }
+            Action::Translate(8) if !self.draft.translation.previous.is_empty() => {
+                std::mem::swap(&mut self.draft.result, &mut self.draft.translation.previous);
+                if !self.draft.translation.png.is_empty() {
+                    self.image = Some(Canvas::memory(&self.draft.translation.png, 4096)?)
+                }
+                self.show_output();
+                self.draft.dirty = true;
+                self.info("已切换译文版本 · 再点一次还原", false)
             }
             Action::Translate(4) => self.image = Some(Canvas::memory(&self.draft.translation.png, 4096)?),
             Action::Translate(k @ 5..=7) => {
@@ -678,7 +810,11 @@ impl Toolbox {
                 if source.len() > 64_000 {
                     return Err(invalid("请控制在 64 KB 以内"));
                 }
+                if !self.can_replace_translation()? {
+                    return Ok(());
+                }
                 self.draft.translation = PageData::default();
+                self.draft.result.clear();
                 self.image = None;
                 self.replace_source(source.replace("\r\n", "\n"));
             }

@@ -1,6 +1,6 @@
 [package]
 name = "clothesrack"
-version = "4.0.0"
+version = "4.4.0"
 edition = "2021"
 description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
 repository = "https://github.com/weisun23/ClothesRack-Rust"
@@ -21,6 +21,10 @@ name = "pack"
 path = "tools/pack.rs"
 
 [dependencies]
+# 手动配对的局域网文件传输只编译本机使用的 Noise 算法。
+snow = { version = "0.10.3", default-features = false, features = [
+    "std", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"
+] }
 pinyin = { version = "0.11", default-features = false, features = ["plain","with_tone"] }
 gif = "0.14"
 encoding_rs = "0.8"
@@ -31,7 +35,7 @@ resvg = { version = "0.51", default-features = false, features = ["text", "syste
 windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
     "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Com", "Win32_System_Memory",
-    "Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"
+    "Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"
 ] }
 calamine = { version = "0.38", default-features = false }
 rust_xlsxwriter = { version = "0.107", default-features = false }
@@ -60,7 +64,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_SystemServices", "Win32_System_Registry", "Win32_Storage_FileSystem","Win32_Storage_Xps",
     "Win32_UI_HiDpi", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Win32_UI_Controls", "Win32_UI_Shell_Common",
-    "Win32_UI_Accessibility", "Win32_System_Variant", "Win32_Networking_WinHttp"
+    "Win32_UI_Accessibility", "Win32_System_Variant", "Win32_Networking_WinHttp", "Win32_NetworkManagement_IpHelper"
 ] }
 
 [profile.release]

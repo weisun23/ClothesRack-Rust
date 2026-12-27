@@ -50,7 +50,12 @@ pub(crate) fn recommendations(text: &str) -> Vec<usize> {
         vec![18, 62, 60, 37, 36, 65, 69]
     } else if model::web(s) {
         vec![47, 53, 21]
-    } else if matches!(s.len(), 10 | 13) && s.bytes().all(|b| b.is_ascii_digit()) {
+    } else if (matches!(s.len(), 10 | 13) && s.bytes().all(|b| b.is_ascii_digit()))
+        || (s.len() <= 25
+            && s.contains(':')
+            && s.as_bytes().get(4).is_some_and(|b| matches!(b, b'-' | b'/'))
+            && tools::convert::date_ms(s, true).is_ok())
+    {
         vec![24]
     } else if s.starts_with('#') && matches!(s.len(), 4 | 7 | 9) && s[1..].bytes().all(|c| c.is_ascii_hexdigit())
         || ["rgb(", "hsl(", "hsv("].iter().any(|p| s.get(..4).is_some_and(|v| v.eq_ignore_ascii_case(p)))
@@ -60,9 +65,51 @@ pub(crate) fn recommendations(text: &str) -> Vec<usize> {
         s.split_whitespace().next().unwrap_or("").to_ascii_lowercase().as_str(),
         "select" | "with" | "insert" | "delete" | "update" | "create" | "alter" | "drop" | "explain"
     ) {
-        vec![38]
+        if s.contains('?') {
+            vec![98, 38]
+        } else if s.get(..12).is_some_and(|v| v.eq_ignore_ascii_case("create table")) {
+            vec![97, 96, 38]
+        } else {
+            vec![38]
+        }
     } else if s.starts_with('<') && s.ends_with('>') {
-        vec![39]
+        if s.contains("#{") && (s.contains("<select") || s.contains("<mapper")) {
+            vec![99, 39]
+        } else {
+            vec![39]
+        }
+    } else if s.contains("Caused by:")
+        || s.lines().take(20).any(|v| v.trim_start().starts_with("at ") && v.contains(".java:"))
+    {
+        vec![94, 95]
+    } else if s
+        .lines()
+        .take(16)
+        .filter(|v| {
+            v.split_whitespace()
+                .take(6)
+                .any(|w| matches!(w.trim_matches(['[', ']']), "INFO" | "DEBUG" | "TRACE" | "WARN" | "ERROR" | "FATAL"))
+        })
+        .take(2)
+        .count()
+        >= 2
+    {
+        vec![95, 94, 102]
+    } else if s
+        .lines()
+        .take(12)
+        .filter(|v| {
+            v.trim_start().split_once(':').is_some_and(|(name, value)| {
+                !name.is_empty()
+                    && !name.contains([' ', '\t', '"', '{'])
+                    && (value.is_empty() || value.starts_with(' '))
+            })
+        })
+        .take(2)
+        .count()
+        >= 2
+    {
+        vec![65, 18]
     } else if s.contains('\n') && s.lines().next().is_some_and(|x| x.contains([',', '\t'])) {
         vec![19, 71, 67]
     } else if s.contains("class ") && s.contains('{') {
@@ -89,7 +136,9 @@ pub fn category(v: &str) -> &'static str {
         Some(47) => "链接",
         Some(24) => "时间戳",
         Some(25) => "颜色",
-        Some(38) => "SQL",
+        Some(38 | 96..=99) => "SQL",
+        Some(94 | 95) => "日志",
+        Some(65) => "YAML",
         Some(39 | 64) => "代码",
         Some(19) => "表格",
         Some(70) => "Markdown",
@@ -374,5 +423,14 @@ mod tests {
         assert_eq!(recommendations("https://example.invalid")[0], 47);
         assert_eq!(recommendations("1660000000")[0], 24);
         assert_eq!(recommendations("#99aabb")[0], 25);
+        assert_eq!(
+            recommendations("2026-04-03 11:02:12 ERROR [main] java.io.IOException\n    at demo.Test.run(Test.java:4)")
+                [0],
+            94
+        );
+        assert_eq!(recommendations("2026-02-01 16:29:00 INFO ready\n2026-02-01 16:29:04 WARN queue full")[0], 95);
+        assert_eq!(recommendations("id: 48\nname: '示例'\nitems:\n  - A")[0], 65);
+        assert_eq!(recommendations("UPDATE demo SET done=? WHERE id=?")[0], 98);
+        assert_eq!(recommendations("2026-12-27 12:00:00")[0], 24);
     }
 }

@@ -351,6 +351,11 @@ pub(super) struct Mixer {
     inputs: Vec<Input>,
     written: i64,
 }
+/// 只显示瞬时混音峰值，采样正文不进入日志或诊断。
+pub(super) fn peak_percent(samples: &[i16]) -> u8 {
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    ((u32::from(peak) * 100 + 16384) / 32768) as u8
+}
 impl Mixer {
     pub fn start(&mut self, mic: bool, system: bool) -> io::Result<()> {
         if mic {
@@ -365,7 +370,7 @@ impl Mixer {
         self.inputs.clear()
     }
     /// 以排除暂停的录制时钟为准。系统静音时仍补齐位置，避免后续声音提前。
-    pub fn pump(&mut self, writer: &Writer, until: i64) -> io::Result<()> {
+    pub fn pump(&mut self, writer: &Writer, until: i64, meter: &AtomicU8) -> io::Result<()> {
         let Writer::Mp4(movie) = writer else { return Ok(()) };
         if self.inputs.is_empty() {
             return Ok(());
@@ -382,6 +387,7 @@ impl Mixer {
                     *value = value.saturating_add(input.samples.pop_front().unwrap_or(0))
                 }
             }
+            meter.fetch_max(peak_percent(&samples), Ordering::Relaxed);
             movie.sound(&samples, self.written * SECOND / RATE as i64)?;
             self.written += count as i64;
         }
@@ -500,7 +506,7 @@ fn bytes(sample: &IMFSample) -> io::Result<Vec<u8>> {
 }
 
 /// 解码一帧供裁剪器查看。音轨在此阶段始终关闭，拖动过程中不逐帧解码。
-pub(super) fn still(path: &Path, at: i64) -> io::Result<trim::View> {
+fn decode_at(path: &Path, at: i64) -> io::Result<(Canvas, i64)> {
     let (frame, duration) = if is_gif(path) {
         let mut gif = paint::Gif::read(&path.to_string_lossy()).ok_or_else(|| fail("请选择 64 MB 以内的动态 GIF"))?;
         let (img, total) = gif.at_time(at / 10000)?;
@@ -543,9 +549,22 @@ pub(super) fn still(path: &Path, at: i64) -> io::Result<trim::View> {
     if duration <= 0 {
         return Err(fail("没有可裁剪的时长"));
     }
+    Ok((frame, duration))
+}
+
+pub(super) fn save_cover(path: &Path, dest: &Path, at: i64, plan: &trim::Plan) -> io::Result<()> {
+    let (frame, _) = decode_at(path, at)?;
+    let area = verify_crop(frame.w, frame.h, plan.crop)?;
+    let mut cropped = frame.crop(area)?;
+    plan.cover(&mut cropped, area);
+    cropped.save_copy(dest, path.to_str())
+}
+
+pub(super) fn still(path: &Path, at: i64) -> io::Result<trim::View> {
+    let (frame, duration) = decode_at(path, at)?;
     let size = (frame.w, frame.h);
     let preview = Canvas::thumbnail(frame.pixels(), frame.w as usize, frame.area(), rect(0, 0, 1200, 680))?;
-    Ok(trim::View { duration, size, pixels: preview.pixels().to_vec(), w: preview.w, h: preview.h })
+    Ok(trim::View { at, duration, size, pixels: preview.pixels().to_vec(), w: preview.w, h: preview.h })
 }
 pub(super) fn verify_crop(w: i32, h: i32, crop: Option<Area>) -> io::Result<Area> {
     let r = crop.unwrap_or_else(|| rect(0, 0, w & !1, h & !1));
@@ -567,13 +586,13 @@ pub(super) fn verify_crop(w: i32, h: i32, crop: Option<Area>) -> io::Result<Area
 pub(super) fn trim(
     path: &Path,
     dest: &Path,
-    begin: i64,
-    end: i64,
-    crop: Option<Area>,
+    plan: &trim::Plan,
     stop: &std::sync::atomic::AtomicU8,
 ) -> io::Result<usize> {
     let active =
         || if stop.load(std::sync::atomic::Ordering::Relaxed) == ABORT { Err(fail("裁剪已取消")) } else { Ok(()) };
+    let Some(&(_, end)) = plan.ranges.last() else { return Err(fail("没有可导出时段")) };
+    let crop = plan.crop;
     let mut frames = 0;
     if is_gif(path) {
         let mut gif =
@@ -591,9 +610,10 @@ pub(super) fn trim(
                 img = gif.step(false)?
             }
             let next = at + gif.delay() as i64 * 10000;
-            let duration = next.min(end) - at.max(begin);
-            if duration > 0 {
-                encoder.frame(&img.crop(area)?, at.saturating_sub(begin), duration)?;
+            for (a, b, dst) in plan.pieces(at, next - at) {
+                let mut frame = img.crop(area)?;
+                plan.cover(&mut frame, area);
+                encoder.frame(&frame, dst, b - a)?;
                 frames += 1
             }
             at = next
@@ -624,29 +644,31 @@ pub(super) fn trim(
             let Some(sample) = frame else { continue };
             if slot == 0 {
                 let duration = unsafe { sample.GetSampleDuration() }.unwrap_or(SECOND / src.fps as i64).max(1);
-                let a = at.max(begin);
-                let b = at.saturating_add(duration).min(end);
-                if b <= a {
-                    continue;
+                for (a, b, time) in plan.pieces(at, duration) {
+                    let mut img = src.decode(&sample, area)?;
+                    plan.cover(&mut img, area);
+                    output.frame(&img, time, b - a)?;
+                    frames += 1
                 }
-                let img = src.decode(&sample, area)?;
-                output.frame(&img, a - begin, b - a)?;
-                frames += 1
             } else {
                 let data = bytes(&sample)?;
                 let offset =
                     |time: i64| (time.saturating_sub(at).clamp(0, 60 * SECOND) * RATE as i64 / SECOND) as usize;
-                let a = offset(begin);
-                let b = offset(end).min(data.len() / 4);
-                if b > a {
-                    let samples = data[a * 4..b * 4]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(i16::from_le_bytes)
-                        .collect::<Vec<_>>();
-                    output.sound(&samples, at.max(begin) - begin)?
+                let sample_count = data.len() / 4;
+                let length = (sample_count as i64 * SECOND + RATE as i64 - 1) / RATE as i64;
+                for (from, to, time) in plan.pieces(at, length) {
+                    let a = offset(from);
+                    let b = offset(to).min(sample_count);
+                    if b > a {
+                        let samples = data[a * 4..b * 4]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(i16::from_le_bytes)
+                            .collect::<Vec<_>>();
+                        output.sound(&samples, time)?
+                    }
                 }
             }
         }
@@ -682,7 +704,59 @@ pub(super) fn verify(root: &Path) -> io::Result<()> {
             }
         }
         out.finish()?;
-        let n = trim(&path, &cut, SECOND / 5, SECOND + SECOND / 5, Some(rect(16, 16, 256, 160)), &stop)?;
+        let joined = root.join(format!("合成多段-{ext}.{ext}"));
+        fs::File::create_new(&joined)?;
+        let plan = trim::Plan {
+            ranges: vec![(0, SECOND * 4 / 10), (SECOND, SECOND * 14 / 10)],
+            crop: Some(rect(16, 16, 256, 160)),
+            masks: vec![rect(26, 26, 60, 60)],
+        };
+        let total = trim(&path, &joined, &plan, &stop)?;
+        if !(8..=10).contains(&total) {
+            return Err(fail("多段保留没有正确连接帧"));
+        }
+        let (still, duration) = decode_at(&joined, SECOND / 2)?;
+        if (still.w, still.h) != (256, 160)
+            || (duration - SECOND * 8 / 10).abs() > SECOND / 8
+            || !dark_pixel(still.pixels()[32 * 256 + 32])
+        {
+            return Err(fail("剪辑后时长、尺寸或遮挡不正确"));
+        }
+        if ext == "mp4" {
+            let src = Reader::open(&joined)?;
+            if src.audio.is_none() {
+                return Err(fail("多段剪辑丢失音轨"));
+            }
+            for stream in [VIDEO, AUDIO] {
+                let mut total = 0;
+                loop {
+                    let (_, stamp, sample, eos) = src.read(stream)?;
+                    if let Some(frame) = sample {
+                        if stamp + SECOND / 25 < total {
+                            return Err(fail("时间戳倒退"));
+                        }
+                        total = stamp + unsafe { frame.GetSampleDuration() }.unwrap_or(0);
+                    }
+                    if eos {
+                        break;
+                    }
+                }
+                if (total - SECOND * 8 / 10).abs() > SECOND / 8 {
+                    return Err(fail("多段剪辑音画时间不齐"));
+                }
+            }
+        }
+        let cover = root.join(format!("遮挡封面-{ext}.png"));
+        let target = super::OutputFile::new(&cover, "png")?;
+        save_cover(&path, &target.temp, SECOND / 2, &plan)?;
+        let cover = target.commit()?;
+        let poster = Canvas::load(&cover.to_string_lossy(), 4096)?;
+        if (poster.w, poster.h) != (256, 160) || poster.pixels()[20 * 256 + 20] != 0xff000000 {
+            return Err(fail("封面没有应用遮挡和裁剪"));
+        }
+        let simple =
+            trim::Plan { ranges: vec![(SECOND / 5, SECOND + SECOND / 5)], crop: plan.crop, ..Default::default() };
+        let n = trim(&path, &cut, &simple, &stop)?;
         if !(9..=12).contains(&n) {
             return Err(io::Error::other(format!("{ext} 裁剪帧数异常 {n}")));
         }

@@ -380,6 +380,9 @@ pub struct State {
     pub line_color: u32,
     pub line_width: i32,
     pub line_curve: i32,
+    /// 自定义绳线的夹子和编织纹理，旧配置保持青瓷光面。
+    pub line_clip: usize,
+    pub line_braid: bool,
     pub reduce_motion: bool,
     pub clear_sparks: bool,
     pub motion_speed: i32,
@@ -561,6 +564,8 @@ impl Default for State {
             line_color: 0xff24897f,
             line_width: 7,
             line_curve: 36,
+            line_clip: 0,
+            line_braid: false,
             reduce_motion: false,
             clear_sparks: true,
             motion_speed: 100,
@@ -1247,6 +1252,9 @@ impl State {
         self.line_color |= 0xff000000;
         self.line_width = self.line_width.clamp(2, 16);
         self.line_curve = self.line_curve.clamp(-45, 65);
+        if self.line_clip > 3 {
+            self.line_clip = 0
+        }
         self.motion_speed = self.motion_speed.clamp(50, 200);
         self.rack_opacity = self.rack_opacity.clamp(35, 100);
         if self.panel_zoom != 0 {
@@ -1763,6 +1771,8 @@ impl State {
             line_color,
             line_width,
             line_curve,
+            line_clip,
+            line_braid,
             reduce_motion,
             clear_sparks,
             motion_speed,
@@ -2097,6 +2107,17 @@ mod tests {
         std::fs::remove_file(file).unwrap();
     }
     #[test]
+    fn shot_quick_actions_keep_old_ids_and_accept_translate_and_review() {
+        let mut config = State { shot_actions: [7, 8, 6], ..State::default() };
+        config.validate().unwrap();
+        assert_eq!(config.shot_actions, [7, 8, 6]);
+        let names = config.shot_actions.map(|n| crate::shot::ACTIONS[n as usize].1);
+        assert_eq!(names, ["翻译", "脱敏", "转表格"]);
+        config.shot_actions = [8, 8, 0];
+        config.validate().unwrap();
+        assert_eq!(config.shot_actions, [1, 2, 3]);
+    }
+    #[test]
     fn new_hover_and_toolbar_preserve_explicit_settings() {
         assert!(State::default().hover);
         let mut old = State { hover: false, ..State::default() };
@@ -2297,6 +2318,15 @@ mod tests {
         let before = s.clone();
         assert!(!s.place(a, 1, 0));
         assert_eq!(s, before)
+    }
+    #[test]
+    fn custom_rope_style_roundtrips_and_invalid_clip_resets() {
+        let custom = State { theme: 11, line_clip: 3, line_braid: true, ..Default::default() };
+        let next = State::default().with_preferences(custom.preferences()).unwrap();
+        assert!(next.line_braid && next.line_clip == 3);
+        let mut old = custom.preferences();
+        old["line_clip"] = 99.into();
+        assert_eq!(custom.with_preferences(old).unwrap().line_clip, 0);
     }
     #[test]
     fn preferences_omit_text_paths_and_local_permissions() {
