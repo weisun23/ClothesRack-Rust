@@ -10,9 +10,48 @@ pub(super) fn expand_template(value: &str) -> String {
     let d = local_time(at);
     let time = format!("{:02}:{:02}:{:02}", d.wHour, d.wMinute, d.wSecond);
     let day = date(at);
-    value.replace("{{日期}}", &day).replace("{{date}}", &day).replace("{{时间}}", &time).replace("{{time}}", &time)
+    let weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.wDayOfWeek as usize];
+    value
+        .replace("{{日期}}", &day)
+        .replace("{{date}}", &day)
+        .replace("{{时间}}", &time)
+        .replace("{{time}}", &time)
+        .replace("{{星期}}", weekday)
+        .replace("{{年}}", &d.wYear.to_string())
+        .replace("{{月}}", &format!("{:02}", d.wMonth))
+        .replace("{{日}}", &format!("{:02}", d.wDay))
 }
 
+/// 常用模板只在明确调用时征询变量。取消保留当前连续粘贴队列，不读写系统剪贴板。
+pub(super) fn fill_template(value: &str) -> io::Result<Option<String>> {
+    let text = expand_template(value);
+    if !text.contains("{{") {
+        return Ok(Some(text));
+    }
+    let pattern = regex::Regex::new(r"\{\{\s*([^{}\r\n]{1,36}?)\s*\}\}").unwrap();
+    let mut fields = std::collections::HashMap::new();
+    let mut output = String::new();
+    let mut pos = 0;
+    for cap in pattern.captures_iter(&text) {
+        let whole = cap.get(0).unwrap();
+        let key = cap[1].trim();
+        if !fields.contains_key(key) {
+            if fields.len() >= 12 {
+                return Err(io::Error::other("超过 12 个变量，请使用工具箱里的文字模板"));
+            }
+            let Some(v) = input(&format!("填写模板变量 · {key}"), "", false) else { return Ok(None) };
+            fields.insert(key.to_owned(), v);
+        }
+        output.push_str(&text[pos..whole.start()]);
+        output.push_str(&fields[key]);
+        if output.len() > 1_000_000 {
+            return Err(io::Error::other("模板填充结果过长"));
+        }
+        pos = whole.end()
+    }
+    output.push_str(&text[pos..]);
+    Ok(Some(output))
+}
 /// 按本地日历找下一个日期边界，跨夏令时时不固定假设当天有 24 小时。
 fn midnight(at: u64) -> u64 {
     let today = date(at);
@@ -143,13 +182,7 @@ impl App {
         Ok(())
     }
     pub(super) fn used(&mut self, it: &Item) -> io::Result<()> {
-        if self.s.rack().temporary.iter().any(|t| t.item == *it && t.until == 0) {
-            self.remember(self.s.clone());
-            self.s.rack_mut().remove(it);
-            self.change()?;
-            records::log(&self.root, "使用后取下挂件，保留原件")
-        }
-        Ok(())
+        self.used_set(std::slice::from_ref(it))
     }
     pub(super) fn check_organize(&mut self) -> io::Result<()> {
         if self.smart_tick.elapsed() < Duration::from_secs(1)
@@ -304,7 +337,10 @@ impl App {
             self.ocr_reader = None;
             hide(self.tip);
             self.timer(LATER, 0);
-            if let Some(win) = &self.toolbox {
+            for win in &mut self.detached {
+                win.hide_for_presentation()
+            }
+            if let Some(win) = &mut self.toolbox {
                 win.hide_for_presentation()
             }
             self.s.presenting = true;
@@ -371,7 +407,7 @@ impl App {
                 self.s.merge_separator = v.replace(r"\n", "\n").replace(r"\t", "\t");
             }
             Act::Template => {
-                let Some(v) = input("新建常用模板 · {{日期}} 和 {{时间}} 在使用时替换", "{{日期}} {{时间}}  ", true)
+                let Some(v) = input("新建常用模板 · 双花括号内填写变量名", "{{日期}} {{星期}}  {{姓名}}，你好", true)
                 else {
                     return Ok(());
                 };
@@ -384,6 +420,232 @@ impl App {
         }
         records::log(&self.root, &format!("剪贴板偏好 操作={a:?}"));
         self.change()
+    }
+}
+
+impl App {
+    /// 以杆和杆内顺序为准，避免 HashSet 的遍历顺序影响复制、插入和分组。
+    pub(super) fn picked_rack(&self) -> Vec<Item> {
+        self.s
+            .rack()
+            .rods
+            .iter()
+            .flat_map(|r| &r.items)
+            .filter(|v| self.ui.rack_selection.contains(*v))
+            .cloned()
+            .collect()
+    }
+    pub(super) fn pick_card(&mut self, row: usize, index: usize, range: bool) -> io::Result<()> {
+        let Some(rod) = self.s.rack().rods.get(row) else { return Ok(()) };
+        let Some(it) = rod.items.get(index) else { return Ok(()) };
+        if let Some(first) =
+            self.ui.anchor_item.as_ref().filter(|_| range).and_then(|v| rod.items.iter().position(|it| it == v))
+        {
+            self.ui.rack_selection.extend(rod.items[first.min(index)..=first.max(index)].iter().cloned());
+        } else if !self.ui.rack_selection.insert(it.clone()) {
+            self.ui.rack_selection.remove(it);
+        }
+        self.ui.anchor_item = Some(it.clone());
+        self.stop_hover();
+        self.ui.hot = Act::None;
+        self.paint()
+    }
+    /// 只从命中矩形选择可见挂件，后排被前排遮住的卡片不会被误选。
+    pub(super) fn select_rect(&mut self, r: Area) {
+        for &(b, a) in &self.ui.hits {
+            let Act::Card(row, index) = a else { continue };
+            if b.h < 1 || b.x >= r.x + r.w || b.y >= r.y + r.h || b.x + b.w <= r.x || b.y + b.h <= r.y {
+                continue;
+            }
+            let left = r.x.max(b.x);
+            let top = r.y.max(b.y);
+            let right = (r.x + r.w).min(b.x + b.w);
+            let bottom = (r.y + r.h).min(b.y + b.h);
+            let visible=[top,(top+bottom)/2,bottom-1].into_iter().any(|y|
+                [left,(left+right)/2,right-1].into_iter().any(|x|matches!(hit(&self.ui.hits,x,y),Act::Card(rr,i)|Act::Clip(rr,i)|Act::Remove(rr,i) if rr==row && i==index)));
+            if !visible {
+                continue;
+            }
+            if let Some(it) = self.s.rack().rods.get(row).and_then(|v| v.items.get(index)) {
+                self.ui.rack_selection.insert(it.clone());
+            }
+        }
+    }
+    pub(super) fn rack_menu(&mut self) -> io::Result<()> {
+        let picked = self.picked_rack();
+        if picked.is_empty() {
+            return Ok(());
+        }
+        let mut menu = vec![(1, "复制所选    Ctrl+C", false), (2, "移到其他杆…", false), (5, "发送到工具", false)];
+        if picked.len() > 1 {
+            menu.push((3, "叠放为一组    Ctrl+G", false))
+        }
+        if self.s.rack().bundles.iter().any(|g| g.iter().any(|it| self.ui.rack_selection.contains(it))) {
+            menu.push((7, "取消叠放    Ctrl+Shift+G", false))
+        }
+        menu.extend([(4, "取下所选，保留原件", false), (6, "取消选择    Esc", false)]);
+        self.rack_action(popup(self.h, &menu) as usize)
+    }
+    pub(super) fn text_for(&self, items: &[Item]) -> String {
+        items
+            .iter()
+            .map(|it| if matches!(it, Item::Note(_)) { it.name(&self.s) } else { it.path() })
+            .collect::<Vec<_>>()
+            .join(&self.s.merge_separator)
+    }
+    pub(super) fn copy_rack(&mut self, items: &[Item]) -> io::Result<()> {
+        if let [one @ (Item::Image(_) | Item::Note(_))] = items {
+            return self.copy(one);
+        }
+        let files = items.iter().all(|it| matches!(it, Item::Image(_) | Item::File(_)));
+        let ok = if files {
+            copy_paths(self.h, &items.iter().map(Item::path).collect::<Vec<_>>())
+        } else {
+            copy_text(self.h, &self.text_for(items))
+        };
+        if ok {
+            self.notified = unsafe { GetClipboardSequenceNumber() };
+            self.used_set(items)?;
+        }
+        if !ok || if files { self.s.image_feedback } else { self.s.text_feedback } {
+            self.flash(&if ok {
+                format!("已复制 {} 项", items.len())
+            } else {
+                "剪贴板暂时无法写入，请重试".into()
+            })
+        }
+        Ok(())
+    }
+    /// 拖回篮子或信封仅取下，绝不走删除截图和文字的流程。
+    pub(super) fn unmount_set(&mut self, items: &[Item], target: Option<Page>) -> io::Result<()> {
+        if target.is_some_and(|page| {
+            !items.iter().all(|it| matches!((page, it), (Page::Images, Item::Image(_)) | (Page::Texts, Item::Note(_))))
+        }) {
+            self.flash("图片放回篮子，文字放回信封");
+            return self.paint();
+        }
+        let previous = self.s.clone();
+        for it in items {
+            if let Item::Image(path) = it {
+                if !self.s.images.contains(path) {
+                    self.s.collect(path.clone(), false, false);
+                }
+            }
+            self.s.rack_mut().remove(it)
+        }
+        self.remember(previous);
+        self.stop_hover();
+        self.ui.rack_selection.clear();
+        self.ui.hovered = None;
+        self.change()?;
+        records::log(&self.root, &format!("挂件取下 已保留原件 数量={}", items.len()));
+        Ok(())
+    }
+    pub(super) fn move_cards(&mut self, items: &[Item], to: usize, x: Option<i32>) -> io::Result<()> {
+        let Some(row) = self.s.rack().rods.get(to) else { return self.paint() };
+        let slot = x.filter(|_| self.ui.order_x.iter().any(|p| p.0 == to)).map_or(usize::MAX, |x| {
+            self.ui
+                .order_x
+                .iter()
+                .filter(|&&(r, i, center)| {
+                    r == to && center < x && row.items.get(i).is_some_and(|it| !items.contains(it))
+                })
+                .count()
+        });
+        let before = self.s.clone();
+        // 手动移动单个成员时从叠放中分离。整组拖动则保留原分组。
+        if !self.s.rack_mut().move_set(items, to, slot) {
+            self.flash("目标杆空间不足，已全部留在原位");
+            return self.paint();
+        }
+        for group in &mut self.s.rack_mut().bundles {
+            if !group.iter().all(|m| items.contains(m)) {
+                group.retain(|it| !items.contains(it))
+            }
+        }
+        if self.s.rack() != before.rack() {
+            self.remember(before);
+            self.ui.row = to;
+            self.ui.target = to;
+            self.ui.rack_selection.clear();
+            self.ui.offset = self.ui.offsets.get(&(self.s.rack().id, to)).copied().unwrap_or(0);
+            self.ui.hovered = None;
+            self.save()?;
+            records::log(&self.root, &format!("移动挂件 目标杆={to} 数量={}", items.len()));
+        }
+        self.paint()
+    }
+    pub(super) fn rack_action(&mut self, op: usize) -> io::Result<()> {
+        let picked = self.picked_rack();
+        if picked.is_empty() || self.recycling.is_some() {
+            return self.paint();
+        }
+        match op {
+            1 => return self.copy_rack(&picked),
+            2 => {
+                if let Some(to) = self.pick_row() {
+                    return self.move_cards(&picked, to, None);
+                }
+            }
+            3 | 7 => {
+                let previous = self.s.clone();
+                let scene = self.s.rack_mut();
+                if op == 3 {
+                    if picked.len() < 2 {
+                        self.flash("请先选择两件或更多挂件");
+                        return Ok(());
+                    }
+                    let (to, slot) = scene.locate(&picked[0]).unwrap();
+                    if !picked.iter().all(|it| scene.rods[to].items.contains(it)) {
+                        self.flash("请将挂件移到同一杆后叠放");
+                        return Ok(());
+                    }
+                    if !scene.move_set(&picked, to, slot) {
+                        return Ok(());
+                    }
+                }
+                scene.bundles.retain(|g| !g.iter().any(|it| picked.contains(it)));
+                if op == 3 {
+                    scene.bundles.push(picked)
+                }
+                if scene != previous.rack() {
+                    self.remember(previous);
+                    self.ui.rack_selection.clear();
+                    self.ui.hovered = None;
+                    self.stop_hover();
+                    records::log(
+                        &self.root,
+                        &format!("调整叠放 创建={} 组数={}", op == 3, self.s.rack().bundles.len()),
+                    );
+                    return self.change();
+                }
+            }
+            4 => return self.unmount_set(&picked, None),
+            5 => return self.send_items(picked),
+            6 => {
+                self.ui.rack_selection.clear();
+                self.ui.anchor_item = None;
+            }
+            _ => {}
+        }
+        self.paint()
+    }
+    pub(super) fn used_set(&mut self, items: &[Item]) -> io::Result<()> {
+        if let Some(last) = items.last() {
+            self.ui.last_used = Some((last.clone(), Instant::now()))
+        }
+        let remove = self
+            .s
+            .rack()
+            .temporary
+            .iter()
+            .filter(|t| t.until == 0 && items.contains(&t.item))
+            .map(|t| t.item.clone())
+            .collect::<Vec<_>>();
+        if !remove.is_empty() {
+            self.unmount_set(&remove, None)?
+        }
+        Ok(())
     }
 }
 
@@ -401,6 +663,7 @@ mod tests {
             name: "测试".into(),
             items: vec![],
             pull_locked: false,
+            collapsed: false,
             rule: "文字\n图片\napp:edge\nfolder:D:\\demo".into(),
         });
         assert_eq!(s.route(&item, ""), Some(0));

@@ -10,23 +10,34 @@ use std::{
 };
 use windows_sys::Win32::Security::Cryptography::*;
 
+/// 不让后台线程持有窗口指针。已经显示的预览只通过来源、原始尺寸和修改时间校验。
+#[derive(Clone, Copy)]
+pub(super) enum Photo {
+    Copy,
+    Pin(Option<(i32, i32)>),
+    Read(Option<(u32, u32, std::time::SystemTime)>),
+    Edit,
+}
 pub(super) enum Task {
     Convert(&'static str, i32, u32),
     Rename(String),
+    Stamp(editor::Stamp),
     Montage(bool),
     Pdf,
     Compare,
     Duplicates,
+    Scan(PathBuf, HashSet<String>, usize, bool),
     Archive(PathBuf, Box<State>),
     Restore(PathBuf),
     Repair,
-    Photo(bool, Option<(i32, i32)>, u32, u64),
+    Photo(Photo, u32, u64, usize),
 }
 enum Output {
-    Photo { pic: Thumb, png: Option<Vec<u8>>, pin: bool, point: Option<(i32, i32)>, sequence: u32, scene: u64 },
+    Photo { pic: Thumb, png: Option<Vec<u8>>, mode: Photo, sequence: u32, scene: u64, group: usize },
     Directory(PathBuf),
     Compared(Box<[Thumb; 3]>),
     Duplicates(HashSet<String>, usize),
+    Disk(Box<storage::Disk>),
     Imported(Box<State>, PathBuf, Vec<PathBuf>),
     Relink(Vec<(String, String)>, usize),
 }
@@ -235,6 +246,9 @@ fn pdf(dir: &Path, paths: &[String], done: &AtomicUsize) -> io::Result<()> {
 fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize) -> io::Result<Output> {
     let directory = || dir.as_deref().ok_or_else(|| io::Error::other("请选择资料目录"));
     match task {
+        Task::Scan(root, refs, mode, similar) => {
+            return storage::scan(&root, &refs, mode, similar, done).map(|d| Output::Disk(Box::new(d)))
+        }
         Task::Archive(root, state) => return export_archive(&root, directory()?, &state, done),
         Task::Restore(root) => return stage_archive(directory()?, &root, done),
         Task::Repair => return relinks(directory()?, paths, done),
@@ -244,13 +258,23 @@ fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize)
         return Err(io::Error::other("请先选择图片"));
     }
     match task {
-        Task::Photo(pin, point, sequence, scene) => {
+        Task::Photo(mode, sequence, scene, group) => {
             let path = paths.into_iter().next().unwrap();
             let info = fs::metadata(&path)?;
             let modified = info.modified().ok();
-            let image = Canvas::load_size(&path, 32768, if pin { 24_000_000 } else { 80_000_000 })?.0;
+            let image = Canvas::load_size(
+                &path,
+                32768,
+                if matches!(mode, Photo::Pin(_) | Photo::Read(_)) { 24_000_000 } else { 80_000_000 },
+            )?
+            .0;
             check(done)?;
-            let png = if pin { None } else { image.png().ok() };
+            if let Photo::Read(Some((w, h, stamp))) = mode {
+                if modified != Some(stamp) || (w, h) != (image.w as u32, image.h as u32) {
+                    return Err(io::Error::other("预览原件已更改，请重新选择"));
+                }
+            }
+            let png = if matches!(mode, Photo::Copy) { image.png().ok() } else { None };
             check(done)?;
             let pic = Thumb {
                 width: image.w,
@@ -260,7 +284,7 @@ fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize)
                 info: (image.w as u32, image.h as u32, info.len(), String::new()),
                 pixels: image.pixels().into(),
             };
-            return Ok(Output::Photo { pic, png, pin, point, sequence, scene });
+            return Ok(Output::Photo { pic, png, mode, sequence, scene, group });
         }
         Task::Compare => return compare(&paths, done),
         Task::Duplicates => return duplicates(&paths, done),
@@ -276,7 +300,12 @@ fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize)
                 for (i, path) in paths.iter().enumerate() {
                     advance(done, i)?;
                     let source = Path::new(path);
-                    if let Task::Rename(ref name) = task {
+                    if let Task::Stamp(ref stamp) = task {
+                        let mut image = Canvas::load_size(path, 32768, 40_000_000)?.0;
+                        stamp.apply(&mut image)?;
+                        check(done)?;
+                        image.save_copy(&dest.join(format!("批注-{:03}.png", i + 1)), Some(path))?
+                    } else if let Task::Rename(ref name) = task {
                         let ext = source
                             .extension()
                             .and_then(|s| s.to_str())
@@ -597,12 +626,15 @@ impl App {
 impl App {
     /// 大图只在后台解码，复制额外准备 PNG。明确落点时按当时所在的显示器定位，不跟随之后的指针。
     pub(super) fn request_photo(&mut self, path: &str, pin: bool, point: Option<(i32, i32)>) -> io::Result<()> {
+        self.load_photo(path, if pin { Photo::Pin(point) } else { Photo::Copy })
+    }
+    pub(super) fn load_photo(&mut self, path: &str, mode: Photo) -> io::Result<()> {
         if self.file_job.is_some() {
             self.flash("正在处理上一张图片，请稍后再试");
             return Ok(());
         }
         let seq = unsafe { GetClipboardSequenceNumber() };
-        self.start_files(vec![path.to_owned()], Task::Photo(pin, point, seq, self.s.rack().id))
+        self.start_files(vec![path.to_owned()], Task::Photo(mode, seq, self.s.rack().id, self.group))
     }
 
     pub(super) fn place_last_pin(&mut self, px: i32, py: i32) {
@@ -626,7 +658,7 @@ impl App {
         }
         let total = match &task {
             Task::Archive(_, s) => s.images.len().max(1),
-            Task::Restore(_) => 1,
+            Task::Restore(_) | Task::Scan(..) => 1,
             _ => paths.len(),
         };
         if total == 0 {
@@ -634,13 +666,17 @@ impl App {
             return Ok(());
         }
         let dir = match task {
-            Task::Duplicates | Task::Compare | Task::Photo(..) => None,
+            Task::Duplicates | Task::Compare | Task::Photo(..) | Task::Scan(..) => None,
             _ => {
-                let Some(dir) = directory() else { return Ok(()) };
+                let Some(dir) = select_directory("选择输出或资料目录") else { return Ok(()) };
                 Some(PathBuf::from(dir))
             }
         };
-        let quick = matches!(task, Task::Photo(..));
+        if matches!(task, Task::Stamp(..)) {
+            // 选择输出位置之后才离开编辑器；取消选择仍可接着编辑。
+            self.open(Page::Images)?;
+        }
+        let quick = matches!(task, Task::Photo(..) | Task::Scan(..));
         self.stop_hover();
         let done = Arc::new(AtomicUsize::new(0));
         let counter = done.clone();
@@ -671,6 +707,7 @@ impl App {
         self.timer(FILE_RESULT, 0);
         let job = self.file_job.take().unwrap();
         self.ui.file_progress = None;
+        self.ui.disk.scanning = false;
         self.paint()?;
         let result = job.worker.join().map_err(|_| io::Error::other("文件处理意外中断"))?;
         let stopped = check(&job.done).is_err();
@@ -682,6 +719,12 @@ impl App {
             return Ok(());
         }
         match result? {
+            Output::Disk(disk) => {
+                if self.ui.page == Page::Storage {
+                    self.ui.disk = *disk;
+                    self.paint()?
+                }
+            }
             Output::Relink(pairs, n) => return self.apply_relinks(pairs, n),
             Output::Imported(state, dir, files) => {
                 let result = self.apply_import(*state, &dir);
@@ -690,8 +733,8 @@ impl App {
                     self.open(Page::Scenes)?
                 }
             }
-            Output::Photo { pic, png, pin, point, sequence, scene } => {
-                if self.captured || self.s.presenting || self.s.rack().id != scene {
+            Output::Photo { pic, png, mode, sequence, scene, group } => {
+                if self.captured || self.s.presenting || self.s.rack().id != scene || self.group != group {
                     return Ok(());
                 }
                 let meta = fs::metadata(&pic.path)?;
@@ -699,7 +742,7 @@ impl App {
                     self.flash("来源图片已变化，请重试");
                     return Ok(());
                 }
-                if !pin && unsafe { GetClipboardSequenceNumber() } != sequence {
+                if matches!(mode, Photo::Copy) && unsafe { GetClipboardSequenceNumber() } != sequence {
                     self.flash("剪贴板已有新内容，已取消复制");
                     return Ok(());
                 }
@@ -707,12 +750,25 @@ impl App {
                 image.data().copy_from_slice(&pic.pixels);
                 let item = Item::Image(pic.path);
                 drop(pic.pixels);
-                if pin {
+                if let Photo::Pin(point) = mode {
                     self.pin(image, None, Some(item.clone()), false)?;
                     if let Some((x, y)) = point {
                         self.place_last_pin(x, y)
                     }
                     self.used(&item)?;
+                } else if matches!(mode, Photo::Read(_)) {
+                    self.pin(image, None, Some(item.clone()), true)?;
+                    if let Some(p) = self.pins.last_mut() {
+                        p.fixed();
+                        p.draw(false)?
+                    }
+                    self.dirty_pins();
+                    self.used(&item)?;
+                } else if matches!(mode, Photo::Edit) {
+                    self.edit(image, true)?;
+                    self.edit_file = Some(item.path().to_owned());
+                    self.ed.as_mut().unwrap().file_mode = true;
+                    self.paint()?
                 } else {
                     let ok = copy_ready(self.h, &image, Some(item.path()), png.as_deref(), sequence);
                     if ok {
@@ -778,6 +834,11 @@ impl App {
             (12, "竖向拼接…", false),
             (13, "横向拼接…", false),
             (14, "合并为 PDF…", false),
+            (0, "", false),
+            (15, "按目标大小压缩…", false),
+            (16, "添加文字水印…", false),
+            (17, "九宫格切图…", false),
+            (18, "多图标注…", false),
         ];
         let k = popup(self.h, options);
         if k == 0 {
@@ -864,6 +925,7 @@ impl App {
             10 => Task::Convert("webp", 16383, 100),
             12 | 13 => Task::Montage(k == 12),
             14 => Task::Pdf,
+            15..=18 => return self.picture_export([83, 84, 85, 90][k as usize - 15], paths),
             _ => return Ok(()),
         };
         if k >= 8
@@ -946,6 +1008,18 @@ pub(super) fn verify_archive(app: &mut App) -> io::Result<()> {
 }
 
 /// 验收程序传入独立桌面的合成样本，不弹出目录对话框或打开资源管理器。
+pub(super) fn verify_stamp(root: &Path, paths: &[String], stamp: editor::Stamp) -> io::Result<()> {
+    let done = AtomicUsize::new(0);
+    let Output::Directory(dir) = run(Task::Stamp(stamp), paths.to_vec(), Some(root.to_owned()), &done)? else {
+        return Err(io::Error::other("未生成批注目录"));
+    };
+    for (i, p) in paths.iter().enumerate() {
+        let before = Canvas::load(p, 4096)?;
+        let after = Canvas::load(&dir.join(format!("批注-{:03}.png", i + 1)).to_string_lossy(), 4096)?;
+        verify::assert_ok(before.area() == after.area() && before.pixels() != after.pixels(), "批量批注覆盖或遗漏")?
+    }
+    Ok(())
+}
 pub(super) fn verify_export(root: &Path, paths: &[String]) -> io::Result<()> {
     let done = AtomicUsize::new(0);
     let dir = root.join("静态导出");
@@ -971,7 +1045,7 @@ struct Manifest {
     state: String,
 }
 
-fn ordinary(path: &Path) -> io::Result<fs::Metadata> {
+pub(crate) fn ordinary(path: &Path) -> io::Result<fs::Metadata> {
     use std::os::windows::fs::MetadataExt;
     let data = fs::symlink_metadata(path)?;
     if data.file_attributes() & 0x400 != 0 {
@@ -980,7 +1054,12 @@ fn ordinary(path: &Path) -> io::Result<fs::Metadata> {
     Ok(data)
 }
 
-fn verified_copy(source: &Path, to: &Path, expected: Option<&str>, done: &AtomicUsize) -> io::Result<String> {
+pub(crate) fn verified_copy(
+    source: &Path,
+    to: &Path,
+    expected: Option<&str>,
+    done: &AtomicUsize,
+) -> io::Result<String> {
     check(done)?;
     if !ordinary(source)?.is_file() {
         return Err(io::Error::other("备份文件不可读"));
@@ -1187,6 +1266,7 @@ fn stage_archive(folder: &Path, root: &Path, done: &AtomicUsize) -> io::Result<O
                 .rods
                 .iter_mut()
                 .flat_map(|r| &mut r.items)
+                .chain(scene.bundles.iter_mut().flatten())
                 .chain(&mut scene.locked)
                 .chain(scene.temporary.iter_mut().map(|t| &mut t.item))
             {

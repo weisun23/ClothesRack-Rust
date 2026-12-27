@@ -81,6 +81,13 @@ pub fn copy_legacy_images(source: &Path, archive: &Path, state: &mut State) -> i
 }
 /// 只统计本应用管理的文件，跳过符号链接与目录联接，不遍历挂载的外部目标。
 pub fn usage(root: &Path) -> io::Result<[u64; 6]> {
+    visit_data(root, |_, _, _| Ok(()))
+}
+/// 磁盘提醒与文件清单共用一次遍历，确保子目录、本机配置文件和分类大小一致。
+pub(crate) fn visit_data(
+    root: &Path,
+    mut visit: impl FnMut(usize, &Path, &fs::Metadata) -> io::Result<()>,
+) -> io::Result<[u64; 6]> {
     use std::os::windows::fs::MetadataExt;
     let mut total = [0; 6];
     let mut dirs = vec![(root.to_owned(), 5usize)];
@@ -106,6 +113,7 @@ pub fn usage(root: &Path) -> io::Result<[u64; 6]> {
                 };
                 dirs.push((entry.path(), k))
             } else {
+                visit(group, &entry.path(), &m)?;
                 total[group] += m.len()
             }
         }

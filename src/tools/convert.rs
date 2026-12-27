@@ -1,6 +1,7 @@
 //! 工具箱的本机转换。工作线程只接收本次用户明确提供的输入，不碰应用窗口、剪贴板和历史记录。
 use super::*;
 use regex::RegexBuilder;
+mod formats;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -21,6 +22,8 @@ pub(super) struct Output {
     pub image: Option<(i32, i32, Vec<u32>)>,
     pub color: Option<u32>,
     pub preview: Grid,
+    pub workbook: Option<Vec<u8>>,
+    pub exported: Option<PathBuf>,
 }
 
 fn repeat(s: &str, max: usize) -> io::Result<usize> {
@@ -35,6 +38,41 @@ pub(super) fn quality(s: &str) -> io::Result<u32> {
     s.trim().parse::<u32>().ok().filter(|v| (1..=100).contains(v)).ok_or_else(|| invalid("JPEG 质量应在 1～100 之间"))
 }
 
+/// 截图选区沿用图片调整流程，只在内存保留用户确认过的裁剪结果。
+pub(super) fn picture(path: &str, png: Option<&[u8]>, m: usize, a: &str, b: &str) -> io::Result<Output> {
+    let mut out = Output::default();
+    let side = a
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|x| (0..=16383).contains(x))
+        .ok_or_else(|| invalid("长边应在 0～16383 之间"))?;
+    quality(b)?;
+
+    let limit = if side == 0 { 32768 } else { side };
+    let (img, w, h) = if let Some(data) = png {
+        let w = u32::from_be_bytes(data.get(16..20).ok_or_else(|| invalid("选区图片尺寸无效"))?.try_into().unwrap());
+        let h = u32::from_be_bytes(data.get(20..24).ok_or_else(|| invalid("选区图片尺寸无效"))?.try_into().unwrap());
+        if u64::from(w) * u64::from(h) > 24_000_000 {
+            return Err(invalid("请缩小到 2400 万像素以内"));
+        }
+        (Canvas::memory(data, limit)?, w, h)
+    } else {
+        Canvas::load_size(path, limit, 24_000_000)?
+    };
+    let img = if m == 0 { img } else { img.rotate((m - 1) as u8)? };
+    out.text = format!("{w} × {h} px    →    {} × {} px", img.w, img.h);
+    out.image = Some((img.w, img.h, img.pixels().to_vec()));
+    Ok(out)
+}
+pub(super) fn png_data(bytes: &[u8], m: usize) -> io::Result<Output> {
+    if bytes.len() > 2_950_000 {
+        return Err(invalid("选区超过 2.95 MB，请缩小后再试"));
+    }
+    let code = encode_bytes(bytes)?;
+    Ok(Output { text: if m == 0 { format!("data:image/png;base64,{code}") } else { code }, ..Default::default() })
+}
+
 /// 只对明确选择的文件读盘，防止把用户粘贴的普通文本解读成路径。
 pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &AtomicUsize) -> io::Result<Output> {
     let mut out = Output::default();
@@ -42,28 +80,14 @@ pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &Ato
     if v.len() > 1_000_000 || a.len() > 1_000_000 || b.len() > 65536 {
         return Err(invalid("单项文字不能超过 1 MB"));
     }
-    if v.is_empty() && !matches!(id, 41 | 31) {
+    if v.is_empty() && !matches!(id, 41 | 31 | 63 | 73) && !(id == 75 && m == 1) {
         return Err(invalid("请先填写输入内容"));
     }
     if v.contains('\0') || a.contains('\0') || b.contains('\0') {
         return Err(invalid("输入含空字符，请使用纯文本"));
     }
     out.text = match id {
-        2 => {
-            let side = a
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .filter(|x| (0..=16383).contains(x))
-                .ok_or_else(|| invalid("长边应在 0～16383 之间"))?;
-            quality(b)?;
-            // 显式限制解码像素上限，预览和另存共用同一份缩放、旋转后的图像。
-            let (img, w, h) = Canvas::load_size(v, if side == 0 { 32768 } else { side }, 24_000_000)?;
-            let img = if m == 0 { img } else { img.rotate((m - 1) as u8)? };
-            let msg = format!("{w} × {h} px    →    {} × {} px", img.w, img.h);
-            out.image = Some((img.w, img.h, img.pixels().to_vec()));
-            msg
-        }
+        2 => return picture(v, None, m, a, b),
         3 | 4 => {
             let img = Canvas::load(v, 2560).map_err(|_| invalid("无法解码图片，请检查图片格式和尺寸"))?;
             let text = if id == 4 {
@@ -346,6 +370,8 @@ pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &Ato
             out.image = Some((w as i32, w as i32, pixels));
             format!("{w} × {w} px")
         }
+        61 => launcher::calculate(s)?,
+        62..=77 | 89 => formats::run(id, m, v, a, b, &mut out, stop)?,
         54 => aspect(s, a, m)?,
         57 => money(s, m)?,
         58 if m == 0 => quick_xml::escape::escape(v).into_owned(),
@@ -372,6 +398,19 @@ fn uuid() -> io::Result<String> {
     ))
 }
 
+fn encode_bytes(bytes: &[u8]) -> io::Result<String> {
+    let mut len = 0;
+    let call = |p, n| unsafe {
+        CryptBinaryToStringW(bytes.as_ptr(), bytes.len() as u32, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, p, n)
+    };
+    if call(null_mut(), &mut len) != 0 {
+        let mut buf = vec![0u16; len as usize];
+        if call(buf.as_mut_ptr(), &mut len) != 0 {
+            return Ok(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+    }
+    Err(invalid("无法进行 Base64 编码"))
+}
 fn base64(s: &str, inverse: bool) -> io::Result<String> {
     let mut len = 0;
     unsafe {
@@ -396,15 +435,7 @@ fn base64(s: &str, inverse: bool) -> io::Result<String> {
                 }
             }
         } else {
-            let call = |p, n| {
-                CryptBinaryToStringW(s.as_ptr(), s.len() as u32, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, p, n)
-            };
-            if call(null_mut(), &mut len) != 0 {
-                let mut buf = vec![0u16; len as usize];
-                if call(buf.as_mut_ptr(), &mut len) != 0 {
-                    return Ok(String::from_utf16_lossy(&buf[..len as usize]));
-                }
-            }
+            return encode_bytes(s.as_bytes());
         }
     }
     Err(io::Error::other("请检查 Base64 格式"))
@@ -1821,7 +1852,7 @@ mod tests {
     fn each_offline_tool_runs_with_its_sample() {
         let _rt = paint::Runtime::start().unwrap();
         for id in 0..super::super::CARDS.len() {
-            if matches!(id,0..=11|23|30|32..=35|55|56) {
+            if super::super::shortcut(id) || super::super::from_file(id) || matches!(id, 55 | 56) {
                 continue;
             }
             for m in 0..super::super::modes(id).len().max(1) {

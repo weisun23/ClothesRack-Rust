@@ -173,7 +173,7 @@ pub fn note_kind(s: &str) -> &'static str {
     if s.contains('\t') && s.contains('\n') {
         return "表格";
     }
-    if s.contains("{{日期}}") || s.contains("{{时间}}") || s.contains("{{date}}") || s.contains("{{time}}") {
+    if s.contains("{{") && s.contains("}}") {
         return "模板";
     }
     "文字"
@@ -196,11 +196,17 @@ pub struct Rod {
     /// 仅保护这根杆免于下拉清空，不影响手动整理或外部文件。
     #[serde(default)]
     pub pull_locked: bool,
+    /// 收起挂件时杆名仍可选中，拖到杆名上仍可投放。
+    #[serde(default)]
+    pub collapsed: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Scene {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub temporary: Vec<Temporary>,
+    /// 以内容身份记录叠放关系，拖动或接收新截图不依赖旧下标。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<Vec<Item>>,
     #[serde(default)]
     pub trigger_key: (u32, u32),
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -249,9 +255,16 @@ impl Scene {
         Self {
             name,
             temporary: Vec::new(),
+            bundles: Vec::new(),
             trigger_key: (0, 0),
             foreground: String::new(),
-            rods: vec![Rod { rule: String::new(), name: "默认绳子".into(), items: vec![], pull_locked: false }],
+            rods: vec![Rod {
+                rule: String::new(),
+                name: "默认绳子".into(),
+                items: vec![],
+                pull_locked: false,
+                collapsed: false,
+            }],
             default: 0,
             locked: vec![],
             id: now(),
@@ -263,6 +276,47 @@ impl Scene {
     }
     pub fn locate(&self, item: &Item) -> Option<(usize, usize)> {
         self.rods.iter().enumerate().find_map(|(r, rod)| rod.items.iter().position(|i| i == item).map(|i| (r, i)))
+    }
+    /// 按原有阅读顺序整体插入；先验证容量和成员，避免满杆时只移动一半。
+    pub fn move_set(&mut self, items: &[Item], target: usize, slot: usize) -> bool {
+        let Some(dest) = self.rods.get(target) else { return false };
+        let set: HashSet<_> = items.iter().collect();
+        if set.len() != items.len()
+            || set.is_empty()
+            || items.iter().any(|it| self.locate(it).is_none())
+            || dest.items.iter().filter(|it| !set.contains(it)).count() + items.len() > CAPACITY
+        {
+            return false;
+        }
+        for rod in &mut self.rods {
+            rod.items.retain(|it| !set.contains(it))
+        }
+        let dest = &mut self.rods[target];
+        dest.collapsed = false;
+        let pos = slot.min(dest.items.len());
+        dest.items.splice(pos..pos, items.iter().cloned());
+        true
+    }
+    /// 同一挂件只在一组中，组员必须属于同一根杆。仅留下有效组，避免旧路径留在配置或导出包。
+    pub fn prune_bundles(&mut self) {
+        if self.bundles.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        self.bundles.retain_mut(|members| {
+            let Some(rod) = self.rods.iter().find(|r| r.items.iter().filter(|p| members.contains(p)).count() >= 2)
+            else {
+                return false;
+            };
+            let group =
+                rod.items.iter().filter(|it| members.contains(it) && !seen.contains(*it)).cloned().collect::<Vec<_>>();
+            if group.len() < 2 {
+                return false;
+            }
+            seen.extend(group.iter().cloned());
+            *members = group;
+            true
+        });
     }
     /// 插入位置按排除被拖动项后的序列计算，操作失败前不修改原行。
     pub fn place(&mut self, item: Item, row: usize, slot: usize) -> bool {
@@ -366,6 +420,9 @@ pub struct State {
     pub edge_band: i32,
     pub last_regions: HashMap<String, [i32; 4]>,
     pub positions: HashMap<String, [i32; 2]>,
+    /// 主工具箱还原时的工作区坐标（左上、右下）及最大化状态。最小化和临时工具窗口不参与恢复。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_window: Option<([i32; 4], bool)>,
     pub basket_filter: usize,
     pub basket_days: usize,
     pub basket_pending: bool,
@@ -397,6 +454,8 @@ pub struct State {
     /// 默认杆右侧的工具箱入口。只保存工具编号，不存用户输入和结果。
     pub toolbox: bool,
     pub favorite_tools: Vec<usize>,
+    /// 最近工具只存编号，不记录曾经输入或打开的内容。
+    pub recent_tools: Vec<usize>,
     pub click_copy: bool,
     pub click_open: bool,
     pub double_open: bool,
@@ -422,6 +481,19 @@ pub struct State {
     pub plain_key: (u32, u32),
     pub sequence_key: (u32, u32),
     pub find_key: (u32, u32),
+    /// 工具箱和快捷启动单独登记，保留旧版快捷键的顺序和含义。
+    pub toolbox_key: (u32, u32),
+    pub launcher_key: (u32, u32),
+    /// 图片筛选、分月与列表统一使用加入日期，允许改回文件修改日期。
+    pub use_file_date: bool,
+    /// 只在本机设置后生效，禁止通过导入文件静默开启历史留存。
+    pub tool_recovery: bool,
+    pub trash_days: u32,
+    pub disk_limit_mb: u64,
+    pub accent: u32,
+    pub font_scale: i32,
+    pub compact_panel: bool,
+    pub rack_focus: bool,
     pub clip_exclusions: Vec<String>,
     pub compact_tools: bool,
     pub pen_custom: Option<u32>,
@@ -499,6 +571,7 @@ impl Default for State {
             edge_band: 4,
             last_regions: HashMap::new(),
             positions: HashMap::new(),
+            tool_window: None,
             basket_filter: 0,
             basket_days: 0,
             basket_pending: false,
@@ -526,6 +599,7 @@ impl Default for State {
             envelope: true,
             toolbox: true,
             favorite_tools: Vec::new(),
+            recent_tools: Vec::new(),
             click_copy: true,
             click_open: true,
             double_open: true,
@@ -546,6 +620,16 @@ impl Default for State {
             plain_key: (0, 0),
             sequence_key: (0, 0),
             find_key: (0, 0),
+            toolbox_key: (0, 0),
+            launcher_key: (0, 0),
+            use_file_date: false,
+            tool_recovery: false,
+            trash_days: 0,
+            disk_limit_mb: 0,
+            accent: 0,
+            font_scale: 100,
+            compact_panel: false,
+            rack_focus: false,
             clip_exclusions: vec![],
             compact_tools: true,
             pen_custom: None,
@@ -576,7 +660,7 @@ impl Default for State {
         }
     }
 }
-pub const SHORTCUTS: [(&str, usize); 20] = [
+pub const SHORTCUTS: [(&str, usize); 22] = [
     ("展开挂架", 14),
     ("区域截图", 1),
     ("搜索全部", 13),
@@ -597,6 +681,8 @@ pub const SHORTCUTS: [(&str, usize); 20] = [
     ("纯文本粘贴", 17),
     ("连续粘贴", 18),
     ("快速搜索", 19),
+    ("工具箱", 20),
+    ("快捷启动", 21),
 ];
 impl State {
     /// 滑动、数值录入与恢复默认共用同一组上下限。
@@ -671,6 +757,8 @@ impl State {
             17 => self.plain_key,
             18 => self.sequence_key,
             19 => self.find_key,
+            20 => self.toolbox_key,
+            21 => self.launcher_key,
             _ => self.extra_keys[index - 2],
         }
     }
@@ -682,6 +770,8 @@ impl State {
             17 => self.plain_key = binding,
             18 => self.sequence_key = binding,
             19 => self.find_key = binding,
+            20 => self.toolbox_key = binding,
+            21 => self.launcher_key = binding,
             _ => self.extra_keys[index - 2] = binding,
         }
     }
@@ -872,6 +962,7 @@ impl State {
             }
             scene.locked.retain(keep);
             scene.temporary.retain(|t| keep(&t.item));
+            scene.prune_bundles();
         }
     }
     /// 沿用旧程序写入文件名的本机截图时间。外部图片即使同名也不信任其文件名。
@@ -985,6 +1076,7 @@ impl State {
                 .rods
                 .iter_mut()
                 .flat_map(|r| r.items.iter_mut())
+                .chain(scene.bundles.iter_mut().flatten())
                 .chain(scene.locked.iter_mut())
                 .chain(scene.temporary.iter_mut().map(|t| &mut t.item))
             {
@@ -1030,6 +1122,19 @@ impl State {
         }
         let mut tools = HashSet::new();
         self.favorite_tools.retain(|&i| i < crate::tools::CARDS.len() && tools.insert(i));
+        tools.clear();
+        self.recent_tools.retain(|&i| i < crate::tools::CARDS.len() && tools.insert(i));
+        self.recent_tools.truncate(12);
+        self.font_scale = self.font_scale.clamp(90, 115);
+        if !matches!(self.trash_days, 0 | 1 | 7 | 14 | 30) {
+            self.trash_days = 0;
+        }
+        if self.disk_limit_mb > 1_000_000 {
+            self.disk_limit_mb = 0
+        }
+        if !crate::desk::ACCENTS.iter().any(|&(_, c)| c == self.accent) {
+            self.accent = 0
+        }
         for w in &mut self.pen_widths {
             *w = (*w).clamp(1, 48)
         }
@@ -1085,7 +1190,7 @@ impl State {
         }
         self.basket_filter = self.basket_filter.min(2);
         self.basket_days = self.basket_days.min(6);
-        self.basket_view = self.basket_view.min(3);
+        self.basket_view = self.basket_view.min(crate::desk::VIEW_SIZES.len() - 1);
         self.basket_page = self.basket_page.min(self.images.len());
         self.screenshots.extend(self.owned.iter().cloned());
         let note_ids: HashSet<_> = self.texts.iter().map(|t| &t.id).collect();
@@ -1117,7 +1222,11 @@ impl State {
             if scene.basket_target.is_some_and(|n| n >= scene.rods.len()) {
                 scene.basket_target = None
             }
-            if scene.rods.len() > MAX_ROPES || scene.default >= scene.rods.len() {
+            if scene.rods.len() > MAX_ROPES
+                || scene.default >= scene.rods.len()
+                || scene.bundles.len() > MAX_ROPES * CAPACITY / 2
+                || scene.bundles.iter().any(|b| b.len() > CAPACITY)
+            {
                 return Err(io::Error::other("无效的杆布局"));
             }
             if scene.foreground.len() > 260
@@ -1170,12 +1279,17 @@ impl State {
     /// 外部备份不能自行授予剪贴板、屏幕和自动收集权限，也不接管本机显示器及自启。
     pub fn keep_local(&mut self, prior: &State) {
         self.daily_backup = prior.daily_backup;
+        self.trash_days = prior.trash_days;
+        self.disk_limit_mb = prior.disk_limit_mb;
+        self.tool_recovery = prior.tool_recovery;
+        self.recent_tools.clone_from(&prior.recent_tools);
         self.draft_enabled = prior.draft_enabled;
         self.ocr_cache = prior.ocr_cache;
         self.home_images = prior.home_images;
         self.home_notes = prior.home_notes;
         self.folded = prior.folded;
         self.panel_zoom = prior.panel_zoom;
+        self.tool_window = prior.tool_window;
         self.preferred_display.clone_from(&prior.preferred_display);
         self.disabled_displays.clone_from(&prior.disabled_displays);
         self.watch = prior.watch;
@@ -1223,6 +1337,11 @@ impl State {
         if import {
             // 通过备份导入时不继承自动清理，需在本机重新选择。
             state.retention_days = 0;
+            state.tool_recovery = false;
+            state.trash_days = 0;
+            state.disk_limit_mb = 0;
+            state.recent_tools.clear();
+            state.tool_window = None;
             state.note_retention = None;
             state.image_retention = None;
             state.image_added.clear();
@@ -1386,7 +1505,13 @@ impl State {
                     }
                     items.push(it);
                 }
-                scene.rods.push(Rod { rule: String::new(), name: string(&r["Name"]), items, pull_locked: false });
+                scene.rods.push(Rod {
+                    rule: String::new(),
+                    name: string(&r["Name"]),
+                    items,
+                    pull_locked: false,
+                    collapsed: false,
+                });
             }
             s.scenes.push(scene)
         }
@@ -1481,6 +1606,9 @@ impl State {
     }
     /// 清掉已完全移除的文件与网址别名，不影响仍被其他场景引用的同一项目。
     pub fn prune_labels(&mut self) {
+        for scene in &mut self.scenes {
+            scene.prune_bundles()
+        }
         if !self.tags.is_empty() {
             let paths: HashSet<_> = self.images.iter().collect();
             self.tags
@@ -1574,6 +1702,13 @@ impl State {
             plain_key,
             sequence_key,
             find_key,
+            toolbox_key,
+            launcher_key,
+            use_file_date,
+            accent,
+            font_scale,
+            compact_panel,
+            rack_focus,
             compact_tools,
             pen_custom,
             stroke_style,
@@ -1776,6 +1911,47 @@ mod tests {
         s.validate().unwrap();
         assert_eq!(s.retention(false), Retention::default());
         assert_eq!(s.retention(true), Retention::default());
+    }
+    #[test]
+    fn group_move_capacity_and_import_privacy() {
+        let mut s = State {
+            trash_days: 14,
+            tool_recovery: true,
+            draft_enabled: true,
+            disk_limit_mb: 500,
+            ..Default::default()
+        };
+        assert!(!State::default().tool_recovery && State::default().trash_days == 0 && !State::default().draft_enabled);
+        let a = Item::Note(s.add_text("组员一".into()).unwrap());
+        let b = Item::Note(s.add_text("组员二".into()).unwrap());
+        s.rack_mut().rods[0].items = vec![a.clone(), b.clone()];
+        s.rack_mut().bundles.push(vec![a.clone(), b.clone()]);
+        let mut rod = s.rack().rods[0].clone();
+        rod.items = (0..CAPACITY - 1).map(|i| Item::Link(format!("https://example.invalid/{i}"))).collect();
+        rod.collapsed = true;
+        s.rack_mut().rods.push(rod);
+        let items = [a.clone(), b.clone()];
+        let before = s.rack().clone();
+        assert!(!s.rack_mut().move_set(&items, 1, 1));
+        assert_eq!(&before, s.rack());
+        s.rack_mut().rods[1].items.pop();
+        assert!(s.rack_mut().move_set(&items, 1, 1));
+        s.validate().unwrap();
+        assert_eq!(&s.rack().rods[1].items[1..3], &items);
+        assert!(!s.rack().rods[1].collapsed);
+        let file = std::env::temp_dir().join(format!("rack-import-{}-{}.json", std::process::id(), now()));
+        s.save(&file).unwrap();
+        let imported = State::read(&file, true).unwrap();
+        assert!(
+            !imported.draft_enabled
+                && !imported.tool_recovery
+                && imported.trash_days == 0
+                && imported.disk_limit_mb == 0
+        );
+        assert_eq!(imported.rack().bundles[0], items);
+        s.forget(&[a]);
+        assert!(s.rack().bundles.is_empty() && s.rack().locate(&b).is_some());
+        fs::remove_file(file).unwrap()
     }
     #[test]
     fn migrate_toolbar_only_once_and_restore_all_bindings() {
@@ -2029,6 +2205,21 @@ mod tests {
         assert_eq!((restored.line_curve, restored.shot_seconds), (-25, 17));
         pref["collect_text"] = true.into();
         assert!(old.with_preferences(pref).is_err());
+    }
+    #[test]
+    fn toolbox_placement_is_local_and_independent_of_recovery() {
+        let mut state = State::default();
+        let old = serde_json::to_value(&state).unwrap();
+        assert!(old.get("tool_window").is_none());
+        assert_eq!(serde_json::from_value::<State>(old).unwrap().tool_window, None);
+        state.tool_window = Some(([-1500, 100, -240, 980], true));
+        let json = serde_json::to_string(&state).unwrap();
+        let restored = serde_json::from_str::<State>(&json).unwrap();
+        assert_eq!(restored.tool_window, state.tool_window);
+        assert!(!restored.tool_recovery && restored.preferences().get("tool_window").is_none());
+        let mut other = State::default();
+        other.keep_local(&restored);
+        assert_eq!(other.tool_window, state.tool_window);
     }
     #[test]
     fn old_rack_preferences_enable_the_toolbox_without_losing_choices() {

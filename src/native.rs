@@ -34,6 +34,7 @@ pub const PANEL_CLASS: *const u16 = w!("ClothesRack.Rust.2");
 pub const OUTSIDE_SHOT: u32 = WM_APP + 35;
 pub const PANEL_DEACTIVATED: u32 = WM_APP + 36;
 pub const PANEL_SIZE: u32 = WM_APP + 37;
+pub const PANEL_ACTIVATED: u32 = WM_APP + 38;
 
 /// 卡片存活期间只接收鼠标按下事件，既不拦截输入也不记录按键和轨迹。
 pub fn shot_input(hwnd: HWND, on: bool) -> io::Result<()> {
@@ -49,25 +50,65 @@ pub fn shot_input(hwnd: HWND, on: bool) -> io::Result<()> {
     }
     Ok(())
 }
-pub fn error(msg: &str) {
+/// 与安装器使用同一套系统对话框和程序图标，危险操作默认停在取消。旧主题下回退到系统消息框。
+fn message(content: &str, question: bool) -> bool {
+    use windows_sys::Win32::UI::Controls::{
+        TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+        TDF_POSITION_RELATIVE_TO_WINDOW, TDF_USE_HICON_MAIN,
+    };
+    let title = wide(&crate::lang::label("晾衣架"));
+    let header = wide(&crate::lang::label(if question { "请确认操作" } else { "操作未完成" }));
+    let body = wide(&crate::lang::label(content));
+    let proceed = wide(&crate::lang::label(if question { "继续" } else { "知道了" }));
+    let cancel = wide(&crate::lang::label("取消"));
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: IDOK, pszButtonText: proceed.as_ptr() },
+        TASKDIALOG_BUTTON { nButtonID: IDCANCEL, pszButtonText: cancel.as_ptr() },
+    ];
     unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide(&crate::lang::label(msg)).as_ptr(),
-            wide(&crate::lang::label("晾衣架 · Rust")).as_ptr(),
-            MB_OK | MB_ICONWARNING | MB_TOPMOST,
-        );
+        let owner = GetActiveWindow();
+        let mut result = 0;
+        let icon = LoadIconW(GetModuleHandleW(null()), 1 as _);
+        let show = !owner.is_null() && IsWindowVisible(owner) != 0 && IsIconic(owner) == 0;
+        let cfg = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: if show { owner } else { null_mut() },
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
+                | TDF_USE_HICON_MAIN
+                | if show { TDF_POSITION_RELATIVE_TO_WINDOW } else { 0 },
+            Anonymous1: TASKDIALOGCONFIG_0 { hMainIcon: icon },
+            pszWindowTitle: title.as_ptr(),
+            pszMainInstruction: header.as_ptr(),
+            pszContent: body.as_ptr(),
+            cButtons: if question { 2 } else { 1 },
+            pButtons: buttons.as_ptr(),
+            nDefaultButton: if question { IDCANCEL } else { IDOK },
+            cxWidth: 278,
+            ..zeroed()
+        };
+        // 未嵌入清单的开发版使用 Comctl32 5。静态导入仅在版本 6 提供的入口会让加载器在 main 前终止。
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        let controls = LoadLibraryExW(w!("comctl32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if !controls.is_null() {
+            type Dialog = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> i32;
+            let shown = GetProcAddress(controls, c"TaskDialogIndirect".as_ptr().cast()).is_some_and(|callback| {
+                let open: Dialog = std::mem::transmute(callback);
+                open(&cfg, &mut result, null_mut(), null_mut()) >= 0
+            });
+            FreeLibrary(controls);
+            if shown {
+                return result == IDOK;
+            }
+        }
+        let flags = if question { MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 } else { MB_OK | MB_ICONWARNING };
+        MessageBoxW(if show { owner } else { null_mut() }, body.as_ptr(), title.as_ptr(), flags) == IDYES
     }
 }
+pub fn error(msg: &str) {
+    message(msg, false);
+}
 pub fn confirm(s: &str) -> bool {
-    unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide(&crate::lang::label(s)).as_ptr(),
-            wide(&crate::lang::label("晾衣架")).as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
-        ) == IDYES
-    }
+    message(s, true)
 }
 pub fn cursor() -> (i32, i32) {
     unsafe {
@@ -376,6 +417,8 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isiz
             PostMessageW(h, PANEL_SIZE, a, 0);
         } else if a as u16 == WA_INACTIVE as u16 {
             PostMessageW(h, PANEL_DEACTIVATED, 0, b);
+        } else {
+            PostMessageW(h, PANEL_ACTIVATED, 0, b);
         }
     }
     let event = match m {
@@ -620,7 +663,16 @@ pub fn append_commands(menu: HMENU, items: &[(u32, &str, bool)]) {
             MF_STRING
         };
         unsafe {
-            AppendMenuW(menu, flags, id as usize, wide(&crate::lang::label(title).replace('&', "&&")).as_ptr());
+            let label = crate::lang::label(title).replace('&', "&&");
+            // 菜单快捷键统一按 Windows 的制表符右对齐，正文里的单个空格保持原样。
+            let label = if let Some((name, key)) =
+                label.rsplit_once("    ").filter(|(_, s)| s.is_ascii() && !s.contains(' '))
+            {
+                format!("{name}\t{key}")
+            } else {
+                label
+            };
+            AppendMenuW(menu, flags, id as usize, wide(&label).as_ptr());
         }
     }
 }
@@ -752,6 +804,10 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
             "sql" => "SQL 文件\0*.sql\0",
             "ts" => "TypeScript 文件\0*.ts\0",
             "java" => "Java 源文件\0*.java\0",
+            "xlsx" => "Excel 工作簿\0*.xlsx\0",
+            "yaml" => "YAML 文件\0*.yaml;*.yml\0",
+            "rackshot" => "晾衣架可编辑截图\0*.rackshot\0",
+            "rackparts" => "晾衣架分片清单\0*.rackparts\0",
             "pdf"=>"PDF 文档\0*.pdf\0",
             "png" => "PNG 图片（保留透明）\0*.png\0JPEG 图片（白底）\0*.jpg;*.jpeg\0BMP 图片（白底）\0*.bmp\0无损 WebP\0*.webp\0",
             _ => "所有文件\0*.*\0",
@@ -791,13 +847,46 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
 fn utf(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|&v| v == 0).unwrap_or(buf.len())])
 }
-pub fn directory() -> Option<String> {
+/// 批量选择仍然通过原生文件框授权。多选结果首项是共同目录，单选则是完整路径。
+pub fn choose_many(images: bool) -> io::Result<Vec<String>> {
     unsafe {
-        let info = BROWSEINFOW {
-            lpszTitle: w!("选择挂载目录"),
-            ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS,
+        let mut buf = vec![0u16; 512 * 1024];
+        let filter = wide(if images {
+            "图片\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff;*.ico\0"
+        } else {
+            "所有文件\0*.*\0"
+        });
+        let mut dlg = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            lpstrFile: buf.as_mut_ptr(),
+            nMaxFile: buf.len() as u32,
+            lpstrFilter: filter.as_ptr(),
+            Flags: OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST,
             ..zeroed()
         };
+        if GetOpenFileNameW(&mut dlg) == 0 {
+            if CommDlgExtendedError() != 0 {
+                return Err(io::Error::other("文件选择失败，请分批选择"));
+            }
+            return Ok(Vec::new());
+        }
+        let mut parts = buf.split(|&ch| ch == 0).take_while(|a| !a.is_empty()).map(String::from_utf16_lossy);
+        let Some(dir) = parts.next() else { return Ok(Vec::new()) };
+        let mut paths: Vec<_> = parts.map(|p| Path::new(&dir).join(p).to_string_lossy().into_owned()).collect();
+        if paths.is_empty() {
+            paths.push(dir)
+        }
+        Ok(paths)
+    }
+}
+pub fn directory() -> Option<String> {
+    select_directory("选择文件夹")
+}
+pub fn select_directory(label: &str) -> Option<String> {
+    let title = wide(label);
+    unsafe {
+        let info =
+            BROWSEINFOW { lpszTitle: title.as_ptr(), ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS, ..zeroed() };
         let id = SHBrowseForFolderW(&info);
         if id.is_null() {
             return None;
@@ -1355,6 +1444,23 @@ pub fn copy_text(owner: HWND, s: &str) -> bool {
         true
     }
 }
+/// 批量复制同时提供文件列表与路径文字，资源管理器与编辑器可各自取用。
+pub fn copy_paths(owner: HWND, paths: &[&str]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let data = file_list(paths);
+    let text = wide(&paths.join("\r\n"));
+    unsafe {
+        let Some(_lock) = clipboard(owner) else { return false };
+        if EmptyClipboard() == 0 || !put(CF_HDROP as u32, &data) {
+            return false;
+        }
+        put(CF_UNICODETEXT as u32, bytes(&text));
+        put(own(), &[1]);
+        true
+    }
+}
 /// DROPFILES 的宽字符列表以双空字符结束，剪贴板和系统拖放共用同一数据布局。
 pub fn file_list(paths: &[&str]) -> Vec<u8> {
     let mut v = vec![0u8; 20];
@@ -1642,8 +1748,41 @@ pub enum Collected {
     Image(i32, i32, Vec<u32>),
     Text(String),
 }
+/// 快捷启动只判断格式。选择具体操作时才在后台解码，避免展开窗口就读取图片或文件。
+pub(super) fn image_offer(excluded: &[String]) -> Option<u32> {
+    unsafe {
+        let _guard = clipboard(null_mut())?;
+        let source = clipboard_app();
+        if !excluded.is_empty() && (source.is_empty() || excluded.iter().any(|v| v.eq_ignore_ascii_case(&source))) {
+            return None;
+        }
+        if IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))) != 0
+        {
+            return None;
+        }
+        [
+            CF_BITMAP as u32,
+            CF_DIB as u32,
+            CF_DIBV5 as u32,
+            RegisterClipboardFormatW(w!("PNG")),
+            RegisterClipboardFormatW(w!("image/png")),
+        ]
+        .iter()
+        .any(|&v| IsClipboardFormatAvailable(v) != 0)
+        .then(|| GetClipboardSequenceNumber())
+    }
+}
 pub fn clipboard_read(
     sequence: u32,
+    excluded: Vec<String>,
+    pictures: bool,
+    text: bool,
+) -> io::Result<std::thread::JoinHandle<Option<Collected>>> {
+    read_worker(sequence, true, excluded, pictures, text)
+}
+pub(super) fn read_worker(
+    sequence: u32,
+    auto: bool,
     excluded: Vec<String>,
     pictures: bool,
     text: bool,
@@ -1653,7 +1792,7 @@ pub fn clipboard_read(
             return None;
         }
         let result = if sequence == GetClipboardSequenceNumber() {
-            read_clip_filtered(true, pictures, text, &excluded).map(|clip| match clip {
+            read_clip_filtered(auto, pictures, text, &excluded).map(|clip| match clip {
                 Clip::Image(img) => Collected::Image(img.w, img.h, img.pixels().to_vec()),
                 Clip::Text(s) => Collected::Text(s),
             })
@@ -1668,7 +1807,7 @@ pub fn read_clip(auto: bool, pictures: bool, text: bool) -> Option<Clip> {
     read_clip_filtered(auto, pictures, text, &[])
 }
 /// 在锁定同一份剪贴板后核对来源，避免先复制正文再判定排除应用。
-fn read_clip_filtered(auto: bool, pictures: bool, text: bool, excluded: &[String]) -> Option<Clip> {
+pub(super) fn read_clip_filtered(auto: bool, pictures: bool, text: bool, excluded: &[String]) -> Option<Clip> {
     unsafe {
         let lock = clipboard(null_mut())?;
         if auto && !excluded.is_empty() {
@@ -1691,7 +1830,7 @@ fn read_clip_filtered(auto: bool, pictures: bool, text: bool, excluded: &[String
         let mut fallback = None;
         if has(CF_HDROP as u32) {
             let files = files(GetClipboardData(CF_HDROP as u32));
-            if !auto {
+            if !auto && !(has_image && has(own())) {
                 drop(lock);
                 if files.len() == 1 && pictures && crate::model::is_image(&files[0]) {
                     if let Ok(img) = Canvas::load(&files[0], 32768) {
@@ -1700,14 +1839,15 @@ fn read_clip_filtered(auto: bool, pictures: bool, text: bool, excluded: &[String
                 }
                 return (text && !files.is_empty()).then(|| Clip::Text(files.join("\n")));
             }
-            if !pictures
-                || !has_image
-                || !chat_image(
-                    &clipboard_app(),
-                    &files,
-                    has(formats[1]) && has(CF_DIB as u32),
-                    has_text || has(html) || rich,
-                )
+            if auto
+                && (!pictures
+                    || !has_image
+                    || !chat_image(
+                        &clipboard_app(),
+                        &files,
+                        has(formats[1]) && has(CF_DIB as u32),
+                        has_text || has(html) || rich,
+                    ))
             {
                 return None;
             }
@@ -1783,6 +1923,17 @@ fn read_clip_filtered(auto: bool, pictures: bool, text: bool, excluded: &[String
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+    #[test]
+    fn file_list_is_unicode_and_double_terminated() {
+        let paths = [r"C:\合成目录\图 1.png", r"C:\合成目录\文件 2.txt"];
+        let bytes = file_list(&paths);
+        assert_eq!(bytes[0], 20);
+        assert_eq!(bytes[16], 1);
+        let (pairs, rest) = bytes[20..].as_chunks::<2>();
+        assert!(rest.is_empty());
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), format!("{}\0{}\0\0", paths[0], paths[1]));
+    }
     #[test]
     fn tidy_preview_keeps_order_and_json_literals() {
         let lines = " A \r\n\r\nB\r\n A ";

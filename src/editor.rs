@@ -1,12 +1,14 @@
 //! 截图标注在原始像素坐标中完成。保留操作记录而不为每步保存整张屏幕。
+mod project;
 use crate::native::{self, HWND};
 use crate::{
     desk::{button, Act, Hits},
     paint::*,
 };
+pub(crate) use project::{watermark, Stamp};
 use std::{io, rc::Rc};
 const COLORS: [u32; 6] = [0xffe74d44, 0xff2973db, 0xff219563, 0xffedb12c, WHITE, 0xff202e3d];
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Mark {
     kind: usize,
     ink: u32,
@@ -16,6 +18,7 @@ struct Mark {
     bold: bool,
     stroke: usize,
     turn: i32,
+    #[serde(skip)]
     image: Option<Rc<Canvas>>,
 }
 impl Mark {
@@ -74,6 +77,7 @@ impl Mark {
         let r = Area::between(a, b);
         let thick = self.size as f32;
         match self.kind {
+            17..=19 => self.focus(c, r),
             16 => {
                 // 直接覆写全部像素，避免抗锯齿和透明边缘使被遮挡的内容残留。
                 let stride = c.w as usize;
@@ -369,6 +373,8 @@ pub struct Editor {
     moving: Option<(usize, Mark)>,
     pub lens: bool,
     pub pick_only: bool,
+    pub ruler: bool,
+    pub measuring: Option<((i32, i32), (i32, i32))>,
     /// 吸管在现有选区内取色一次，保留选区和当前标注工具。
     pub eyedropper: bool,
     /// 取色反馈单独绘制，不受文字提醒开关影响，也不进入导出图。
@@ -391,6 +397,8 @@ pub struct Editor {
     pub history_label: String,
     pub history_path: Option<String>,
     pub file_mode: bool,
+    /// 仅批注模式使用。工程文件和恢复草稿均不包含待处理的本地路径。
+    pub batch: Vec<String>,
     pub long_mode: bool,
     changed: bool,
     // 位图操作会重建预览。单独保留首次框选的屏幕坐标，防止误认成历史图片。
@@ -443,6 +451,8 @@ impl Editor {
             moving: None,
             lens: false,
             pick_only: false,
+            ruler: false,
+            measuring: None,
             eyedropper: false,
             picked: None,
             scroll_pick: false,
@@ -461,6 +471,7 @@ impl Editor {
             history_label: String::new(),
             history_path: None,
             file_mode: false,
+            batch: Vec::new(),
             long_mode: false,
             changed: false,
             capture_region: None,
@@ -852,6 +863,15 @@ impl Editor {
             self.size = *width;
         }
         self.flash.clear();
+        if matches!(tool, 17..=19) {
+            self.size = if tool == 19 { 6 } else { 2 };
+            self.flash = if tool == 19 {
+                "拖动框出高亮区域，− / ＋ 调整暗度"
+            } else {
+                "拖动画出放大区域，− / ＋ 调整倍率"
+            }
+            .into()
+        }
         if matches!(tool, 11 | 13) {
             self.flash = "单击添加顶点，双击或 Enter 完成".into()
         }
@@ -1083,19 +1103,25 @@ impl Editor {
     /// 按当前选中的标注调整，否则只改变接下来新建的笔画。
     pub fn width(&mut self, delta: i32) {
         let kind = self.selected.map_or(self.tool, |i| self.marks[i].kind);
-        if !matches!(kind, 1..=9 | 11 | 13 | 15) {
+        if !matches!(kind, 1..=9 | 11 | 13 | 15 | 17..=19) {
             return;
         }
         let current = self.selected.map_or(self.size, |i| self.marks[i].size);
-        let size = (current + delta).clamp(if kind == 15 { 9 } else { 1 }, 48);
+        let (lo, hi) = match kind {
+            15 => (9, 48),
+            17 | 18 => (2, 8),
+            19 => (1, 9),
+            _ => (1, 48),
+        };
+        let size = (current + delta).clamp(lo, hi);
         if let Some(i) = self.selected.filter(|_| size != current) {
             self.remember();
             self.marks[i].size = size;
         }
         if kind == 15 {
             self.badge_size = size
-        } else {
-            self.widths[kind] = size
+        } else if let Some(value) = self.widths.get_mut(kind) {
+            *value = size
         }
         if self.tool == kind {
             self.size = size
@@ -1175,7 +1201,7 @@ impl Editor {
         }
         let old_selected = self.selected.take();
         if self.tool == 0 {
-            if let Some(i) = old_selected.filter(|&i| matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14 | 16)) {
+            if let Some(i) = old_selected.filter(|&i| matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14 | 16..=19)) {
                 let b = self.marks[i].bounds();
                 if let Some(side) = Self::edge(b, pos) {
                     self.selected = Some(i);
@@ -1595,7 +1621,9 @@ impl Editor {
                 }
                 let ratio = if mode < 2 { to.h as f32 / from.w as f32 } else { to.w as f32 / from.w as f32 };
                 let base = if mark.kind == 7 { 8 } else { 0 };
-                mark.size = (((mark.size + base) as f32 * ratio).round() as i32 - base).clamp(1, 256);
+                if !matches!(mark.kind, 17..=19) {
+                    mark.size = (((mark.size + base) as f32 * ratio).round() as i32 - base).clamp(1, 256);
+                }
             }
         }
         if self.pristine.is_none() || !self.editing {
@@ -1620,38 +1648,18 @@ impl Editor {
         self.flash.clear();
         Ok(())
     }
+    /// 先裁出原始像素再做取样类标注，防止放大镜或模糊笔刷带入框选以外的画面。
     pub fn export(&self) -> io::Result<Canvas> {
-        if let Some((src, view)) = &self.original {
-            let rx = src.w as f64 / view.w as f64;
-            let ry = src.h as f64 / view.h as f64;
-            let point = |(x, y): (i32, i32)| {
-                (((x - view.x) as f64 * rx).round() as i32, ((y - view.y) as f64 * ry).round() as i32)
-            };
-            let a = self.area;
-            let crop = Area::between(point((a.x, a.y)), point((a.x + a.w, a.y + a.h)));
-            if self.marks.is_empty() && !self.white {
-                return src.crop(crop);
-            }
-            let mut canvas = src.crop(src.area())?;
-            if self.white {
-                canvas.fill(crop, WHITE)
-            }
-            for mark in &self.marks {
-                let mut m = mark.clone();
-                m.points = mark.points.iter().copied().map(point).collect();
-                // 字号包含固定的 16 像素基数，导出时基数也要按原图放大。
-                let base = if mark.kind == 7 { 8 } else { 0 };
-                m.size = (((mark.size + base) as f64 * rx).round() as i32 - base).max(1);
-                m.draw(&mut canvas);
-            }
-            return canvas.crop(crop);
+        let mut out = self.background()?;
+        if self.white {
+            out.clear(WHITE)
         }
-        if !self.drawn() && !self.show_pointer {
-            return self.source.crop(self.area);
+        if !self.marks.is_empty() || self.pending.is_some() {
+            let marks: Vec<_> =
+                self.marks.iter().chain(self.pending.iter()).map(|mark| mark.project(self.area, out.area())).collect();
+            project::draw_layers(&mut out, &marks, None)
         }
-        let mut c = self.source.crop(self.source.area())?;
-        self.apply(&mut c);
-        c.crop(self.area)
+        Ok(out)
     }
     fn apply(&self, c: &mut Canvas) {
         if self.show_pointer {
@@ -1662,9 +1670,7 @@ impl Editor {
         if self.white {
             c.fill(self.area, WHITE)
         }
-        for mark in self.marks.iter().chain(self.pending.iter()) {
-            mark.draw(c)
-        }
+        project::draw_layers(c, &self.marks, self.pending.as_ref())
     }
     pub fn sampled_color(&self, rgb: bool) -> Option<(u32, String)> {
         let (x, y) = self.pointer;
@@ -1701,6 +1707,10 @@ impl Editor {
     fn draw_content(&self, c: &mut Canvas, hits: &mut Hits, hot: Act, dpi: f32) {
         hits.clear();
         c.blit(&self.source, c.area());
+        if self.ruler {
+            self.draw_ruler(c, dpi);
+            return;
+        }
         if let Some(p) = &self.preview {
             if !self.comparing {
                 c.fill(self.area, INK);
@@ -1750,7 +1760,7 @@ impl Editor {
         if let Some(i) = self.selected.filter(|_| self.guide && !self.busy() && !self.previewing()) {
             let m = &self.marks[i];
             c.outline(m.bounds().inset(-3), false, 1., BLUE);
-            if self.tool == 0 && matches!(m.kind, 1 | 2 | 8 | 9 | 14 | 16) {
+            if self.tool == 0 && matches!(m.kind, 1 | 2 | 8 | 9 | 14 | 16..=19) {
                 handles(c, m.bounds())
             }
         }
@@ -2074,8 +2084,8 @@ impl Editor {
         let x = x.min(w - 611).max(7);
         let bw = bw.max(535).min(w - x - 7);
         let kind = selected.map_or(self.tool, |v| v.kind);
-        let colors = matches!(kind, 1..=7 | 11 | 13 | 15);
-        let adjustable = colors || matches!(kind, 8 | 9);
+        let colors = matches!(kind, 1..=7 | 11 | 13 | 15 | 17 | 18);
+        let adjustable = colors || matches!(kind, 8 | 9 | 19);
         let line = matches!(kind, 3..=5 | 11 | 13);
         if selected.is_some() || adjustable {
             let actions = [
@@ -2137,6 +2147,8 @@ impl Editor {
                     8 | 9 => format!("强度 {amount}"),
                     6 => format!("{} px", amount * 5),
                     15 => format!("直径 {}", amount * 2),
+                    17 | 18 => format!("放大 {amount}×"),
+                    19 => format!("暗度 {}%", amount * 10),
                     _ => format!("{} px", amount),
                 };
                 c.fill(rect(bx, bar_y + 8, 1, 24), HAIR);

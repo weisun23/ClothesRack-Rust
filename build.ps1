@@ -30,12 +30,15 @@ foreach ($package in $metadata.packages) {
     $folder = Split-Path -Parent $package.manifest_path
     $licenses += "$($package.name) $($package.version)   $($package.license)"
     # similar 以及 CSV 的数字格式化依赖 ryu 随包使用 Apache 2.0，其他依赖仍逐项核对 MIT 许可。
-    if ($package.name -in @('similar','ryu') -and $package.license -match '\bApache-2\.0\b') {
-        $filename = if ($package.name -eq 'similar') { 'LICENSE' } else { 'LICENSE-APACHE' }
+    if ($package.name -in @('similar','ryu','constant_time_eq','zopfli') -and $package.license -match '\bApache-2\.0\b') {
+        $filename = if ($package.name -eq 'similar') { 'LICENSE' } elseif ($package.name -eq 'zopfli') { 'COPYING' } else { 'LICENSE-APACHE' }
         $files = @(Get-Item -LiteralPath (Join-Path $folder $filename))
         $notice = [IO.File]::ReadAllText($files[0].FullName)
         if ($notice -notmatch 'Apache License\s+Version 2\.0' -or $notice -notmatch 'END OF TERMS AND CONDITIONS') { throw "需要复核 $($package.name) 许可" }
         if (Test-Path -LiteralPath (Join-Path $folder 'NOTICE')) { $files += Get-Item -LiteralPath (Join-Path $folder 'NOTICE') }
+    } elseif ($package.name -eq 'zlib-rs' -and $package.license -eq 'Zlib') {
+        $files = @(Get-Item -LiteralPath (Join-Path $folder 'LICENSE'))
+        if ([IO.File]::ReadAllText($files[0].FullName) -notmatch 'This notice may not be removed') { throw 'zlib-rs 许可不完整' }
     } elseif ($package.license -notmatch '\bMIT\b') {
         throw "需要复核第三方许可 $($package.name) $($package.license)"
     } elseif ($package.name -eq 'quircs') {
@@ -46,8 +49,12 @@ foreach ($package in $metadata.packages) {
             throw 'quircs 许可声明发生变化，需要复核'
         }
     } else {
-        $files = Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match '^license-(mit|unicode)(\.(txt|md))?$' }
-        if (!($files.Name -match '^LICENSE-MIT(\.(txt|md))?$')) { throw "缺少 $($package.name) 的 MIT 许可文件" }
+        $files = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match '^license[-_](mit|unicode|whatwg)(\.(txt|md))?$' })
+        if (!($files.Name -match '^LICENSE[-_]MIT(\.(txt|md))?$')) {
+            $files = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match '^LICENSE(\.(txt|md))?$' })
+            if ($files.Count -ne 1 -or [IO.File]::ReadAllText($files[0].FullName) -notmatch 'Permission is hereby granted') { throw "缺少 $($package.name) 的 MIT 许可文件" }
+        }
+        if ($package.name -eq 'encoding_rs') { $files += Get-Item -LiteralPath (Join-Path $folder 'COPYRIGHT') }
     }
     if ($package.license -match 'Unicode-3.0' -and $files.Name -notcontains 'LICENSE-UNICODE') { throw "缺少 $($package.name) 的 Unicode 许可文件" }
     foreach ($f in $files) { $licenses += [IO.File]::ReadAllText($f.FullName) }

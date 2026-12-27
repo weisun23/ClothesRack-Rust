@@ -1,4 +1,5 @@
 //! 内置验收仅在指定参数下运行。使用合成窗口和临时数据，取色专项另用非交互窗口站的剪贴板。
+mod plus;
 use super::*;
 use std::io::Write;
 use windows_sys::Win32::System::{ProcessStatus::*, StationsAndDesktops::*};
@@ -633,6 +634,29 @@ fn verify_color() -> io::Result<()> {
             app.s.rack().locate(&item).is_none() && app.s.images.contains(&path) && Path::new(&path).exists(),
             "使用后取下误删原件或未取下",
         )?;
+        let settle = |app: &mut App| -> io::Result<()> {
+            let start = Instant::now();
+            while app.paste_job.is_some() && start.elapsed() < Duration::from_secs(8) {
+                app.finish_paste()?;
+                std::thread::sleep(Duration::from_millis(3))
+            }
+            assert_ok(app.paste_job.is_none(), "异步粘贴超时")
+        };
+        assert_ok(image_offer(&[]).is_some(), "剪贴板图片没有推荐")?;
+        app.paste()?;
+        settle(&mut app)?;
+        assert_ok(app.pins.len() == 1 && app.pins[0].img.pixels() == demo.pixels(), "后台图片贴出像素不一致")?;
+        app.pin_action(0, Act::Destroy)?;
+        app.paste()?;
+        assert_ok(copy_text(app.h, "已经更换剪贴板"), "测试剪贴板变化失败")?;
+        settle(&mut app)?;
+        assert_ok(app.pins.is_empty(), "异步贴出使用过期结果")?;
+        assert_ok(
+            copy_paths(app.h, &[&path, &path])
+                && IsClipboardFormatAvailable(windows_sys::Win32::System::Ole::CF_HDROP as u32) != 0,
+            "批量文件复制格式不正确",
+        )?;
+        writeln!(report, "通过 隔离剪贴板图像推荐、异步贴出、变更丢弃、批量文件格式")?;
         app.s = original;
         writeln!(report, "通过 左右键拖出独立配置、右键贴图、移动不复制、Esc、拖回与取消区、原挂件和外部原件保留")?;
 
@@ -803,7 +827,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         assert_ok(app.ocr_task.is_none() && app.s.texts.is_empty(), "单图取消改变了历史")?;
         return writeln!(report, "通过 本机 OCR 中文、数字、多行文字、带空格路径、双关键词检索和单图取消");
     }
-    if let Some(path) = std::env::args_os().nth(2).filter(|v| !stress && v != "--panel-test") {
+    if let Some(path) = std::env::args_os().nth(2).filter(|v| !stress && v != "--panel-test" && v != "--plus-test") {
         if path == "--upgrade-test" {
             // 测试子进程只接收自己隐藏窗口的消息。安装器异常退出时也能超时结束。
             fs::write(root.join("window-id"), (app.h as usize).to_string())?;
@@ -879,7 +903,13 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.s.collect(file, true, true);
     }
     for name in ["工作资料", "常用工具"] {
-        app.s.rack_mut().rods.push(Rod { rule: String::new(), name: name.into(), items: vec![], pull_locked: false })
+        app.s.rack_mut().rods.push(Rod {
+            rule: String::new(),
+            name: name.into(),
+            items: vec![],
+            pull_locked: false,
+            collapsed: false,
+        })
     }
     let files = app.s.images.clone();
     for (i, p) in files.iter().enumerate() {
@@ -891,6 +921,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     app.save()?;
     if stress {
         return stability(&mut app, &mut report);
+    }
+    if std::env::args_os().nth(2).is_some_and(|v| v == "--plus-test") {
+        return plus::run(&mut app, &mut report);
     }
     verify_search_storage(&mut app, &root, &mut report)?;
     if std::env::args_os().nth(2).is_some_and(|v| v == "--panel-test") {
@@ -980,7 +1013,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         assert_ok(
             children == 7
                 && count <= 24
-                && [3, 26, 5, 63, 7, 8, 17, 20, 18, 70, 75, 77, 80, 100].iter().all(|i| ids.contains(i)),
+                && [2, 3, 26, 5, 63, 7, 8, 17, 20, 18, 66, 67, 70, 75, 77, 78, 79, 80, 100]
+                    .iter()
+                    .all(|i| ids.contains(i)),
             "托盘分组缺少常用命令",
         )?;
         assert_ok(
@@ -1521,6 +1556,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     assert_ok(app.pins_dirty, "有未保存贴图时仍允许升级")?;
     app.root = root.clone();
     app.pin_item(item.clone(), false)?;
+    plus::files_ready(&mut app)?;
     pump(&mut app, 100)?;
     assert_ok(unsafe { IsWindowVisible(app.pins[0].hwnd) } != 0, "贴图不可见")?;
     app.pin_action(0, Act::Number(0))?;
@@ -1698,6 +1734,7 @@ fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> i
     }
     let original = Canvas::load(app.pins[0].item.as_ref().unwrap().path(), 32768)?;
     app.pin_action(0, Act::Lock)?;
+    plus::files_ready(app)?;
     app.stop_hover();
     assert_ok(
         app.pins[0].side.is_none() && !app.pins[0].preview && app.pins[0].img.pixels() == original.pixels(),
@@ -1838,6 +1875,7 @@ fn verify_retention(app: &mut App, root: &Path, report: &mut fs::File) -> io::Re
     app.s.favorites.insert(Item::Note(app.s.texts[103].id.clone()));
     app.save()?;
     app.pin_item(files[2].clone(), false)?;
+    plus::files_ready(app)?;
     app.save_pins();
     app.pins.clear();
     let (_, restored) = pin::restore(root, &app.s, &mut app.deferred_pins)?;
@@ -1961,8 +1999,29 @@ fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         if let Act::Go(page) = a {
             if page == Page::Tools {
                 assert_ok(app.toolbox.as_ref().is_some_and(tools::Toolbox::visible), "侧栏未打开工具箱")?;
-                app.toolbox = None;
+                // 预览是独立置顶窗口，工具箱已打开不等同于预览已经收起。
+                let preview = app.theme_rack.ok_or_else(|| io::Error::other("进入工具箱前缺少参数预览"))?;
+                let tool = unsafe { GetActiveWindow() };
+                assert_ok(app.toolbox.as_ref().is_some_and(|win| win.owns(tool)), "工具箱未激活")?;
+                let visible = || unsafe { IsWindowVisible(preview) != 0 };
+                assert_ok(!visible(), "工具箱仍被挂架预览遮住")?;
+                let leave = windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+                app.event(&MSG { hwnd: app.h, message: leave, ..unsafe { zeroed() } })?;
                 app.paint()?;
+                settle_thumbs(app)?;
+                assert_ok(!visible(), "后台重绘重新显示了挂架预览")?;
+                unsafe { SetActiveWindow(app.h) };
+                pump(app, 80)?;
+                assert_ok(visible(), "切回外观页未恢复挂架预览")?;
+                unsafe { SetActiveWindow(tool) };
+                pump(app, 80)?;
+                assert_ok(!visible(), "再次切至工具箱未自动隐藏预览")?;
+                unsafe { SendMessageW(tool, WM_CLOSE, 0, 0) };
+                pump(app, 100)?;
+                assert_ok(app.toolbox.is_none() && visible() == app.panel_active(), "工具箱关闭时预览与焦点不符")?;
+                unsafe { SetActiveWindow(app.h) };
+                pump(app, 80)?;
+                assert_ok(visible(), "回到原面板未恢复挂架预览")?;
             } else {
                 assert_ok(app.ui.page == page, "侧栏点击未进入目标页面")?;
             }
@@ -2048,6 +2107,32 @@ fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         click(app, Act::Preferences(tab))?;
         assert_ok(pos(app.h) == base && app.theme_rack.is_some() == (tab == 1), "切换设置分类后位置或预览异常")?;
     }
+    let preview = app.theme_rack.unwrap();
+    app.action(Act::Number(0))?;
+    pump(app, 80)?;
+    let input = app.search_field.ok_or_else(|| io::Error::other("缺少数值框"))?.0;
+    assert_ok(unsafe { IsWindowVisible(preview) != 0 }, "输入挂架参数时预览消失")?;
+    app.event(&MSG { hwnd: input, message: WM_KEYDOWN, wParam: 27, ..unsafe { zeroed() } })?;
+    pump(app, 80)?;
+    // 从参数输入框直接切到其他窗口，不经过主面板，预览也必须收起。
+    app.action(Act::Number(0))?;
+    pump(app, 90)?;
+    let other = window("验收 · 切换焦点", 0)?;
+    show(other, true);
+    unsafe { SetActiveWindow(other) };
+    pump(app, 240)?;
+    let (hidden, active) = unsafe { (IsWindowVisible(preview) == 0, GetActiveWindow() == other) };
+    unsafe {
+        DestroyWindow(other);
+        SetActiveWindow(app.h);
+    }
+    pump(app, 100)?;
+    assert_ok(active, "焦点未切换到其他窗口")?;
+    assert_ok(hidden, "数值输入框直接失焦后预览仍在前台")?;
+    assert_ok(unsafe { IsWindowVisible(preview) != 0 }, "返回数值设置时预览没有恢复")?;
+    click(app, Act::Go(Page::Tools))?;
+    assert_ok(pos(app.h) == base && app.ui.page == Page::Settings && app.ui.preferences == 1, "返回时挂架页变化")?;
+    writeln!(report, "通过 外观与挂架设置进入工具箱、后台刷新、往返激活、关闭和数值编辑的预览显隐")?;
     // 将拖动终点限定在测试桌面的工作区左上角，不移动用户的系统指针。
     let (mx, my) = cursor();
     app.moving = Some((mx - work.x, my - work.y));
@@ -2395,7 +2480,22 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     }
     let preview = app.pins[0].img.w;
     assert_ok(preview <= 4800 && app.pins[0].pending_size.is_some(), "大图预览未缩小")?;
-    app.pin_action(0, Act::Lock)?;
+    let pin = &app.pins[0];
+    let hwnd = pin.hwnd;
+    let b = pin.hits.iter().find(|(_, a)| *a == Act::Lock).ok_or_else(|| io::Error::other("大图固定按钮缺失"))?.0;
+    for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        app.event(&MSG {
+            hwnd,
+            message,
+            lParam: ((b.x + b.w / 2) | ((b.y + b.h / 2) << 16)) as isize,
+            ..unsafe { zeroed() }
+        })?;
+        if message == WM_LBUTTONDOWN {
+            assert_ok(app.pins[0].pending_size.is_some(), "仅按下按钮就阻塞读取原图")?
+        }
+    }
+    assert_ok(app.file_job.is_some(), "没有后台解码固定大图")?;
+    plus::files_ready(app)?;
     assert_ok(
         !app.pins[0].preview && app.pins[0].pending_size.is_none() && app.pins[0].img.pixels() == large.pixels(),
         "固定预览使用了低清图",
@@ -2408,7 +2508,7 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     let (h, _, ref hits) = *app.shot.as_ref().unwrap();
     assert_ok(
         unsafe { IsWindowVisible(h) } != 0
-            && [Act::Copy, Act::Pin, Act::Edit, Act::Ocr, Act::Qr, Act::Save]
+            && [Act::Copy, Act::Pin, Act::Edit, Act::Ocr, Act::Qr, Act::Save, Act::SendTool]
                 .iter()
                 .all(|a| hits.iter().any(|(_, b)| a == b)),
         "截图操作卡不完整",
@@ -2672,6 +2772,7 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     assert_ok(app.s.rack_mut().group_name(1, "设计校对"), "贴图组新建失败")?;
     app.select_group(1)?;
     app.pin_item(source.clone(), false)?;
+    plus::files_ready(app)?;
     let hwnd = app.pins[0].hwnd;
     let visible = || unsafe { IsWindowVisible(hwnd) != 0 };
     app.pin_action(0, Act::Hide)?;
@@ -2946,6 +3047,7 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     writeln!(report, "通过 折线、文字、滤镜撤销重做、调整尺寸、编辑副本、原件保护、跨场景锁定项与撤销")?;
 
     app.read_image(source.clone())?;
+    plus::files_ready(app)?;
     let p = &mut app.pins[0];
     assert_ok(p.reader && !p.preview, "固定阅读状态异常")?;
     p.scale = 5.;
@@ -3203,6 +3305,7 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
         rule: String::new(),
         name: "目标杆".into(),
         pull_locked: false,
+        collapsed: false,
         items: vec![Item::Link("https://example.org/last".into())],
     });
     app.open(Page::Rack)?;

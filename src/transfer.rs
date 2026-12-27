@@ -182,13 +182,22 @@ pub unsafe fn send(data: Obj, right: bool, cancel: (crate::Area, crate::Area)) -
     }
     Ok(result == DRAGDROP_S_DROP && effect & DROPEFFECT_COPY != 0)
 }
-pub fn drag_text(value: &str, link: bool, right: bool, cancel: (crate::Area, crate::Area)) -> io::Result<bool> {
+pub fn drag_selection(
+    value: &str,
+    files: &[&str],
+    link: bool,
+    right: bool,
+    cancel: (crate::Area, crate::Area),
+) -> io::Result<bool> {
     unsafe {
         let mut obj = null_mut();
         if SHCreateDataObject(null(), 0, null(), null_mut(), &DATA, &mut obj) < 0 {
             return Err(io::Error::other("无法创建拖放对象"));
         }
         let result = (|| {
+            if !files.is_empty() {
+                set_data(obj, CF_HDROP, &file_list(files))?
+            }
             set_text(obj, CF_UNICODETEXT, value)?;
             if link {
                 set_text(obj, url_format(), value)?

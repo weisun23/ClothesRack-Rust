@@ -254,6 +254,8 @@ pub fn read_qr((width, mut pixels): (usize, Vec<u8>)) -> Vec<String> {
 pub struct Canvas {
     // 仅界面层切换颜色，源图像、标注、像素读取和文件输出不参与变色。
     pub dark: bool,
+    accent: u32,
+    font_scale: i32,
     pub w: i32,
     pub h: i32,
     dc: HDC,
@@ -304,7 +306,28 @@ fn check(ok: bool) -> io::Result<()> {
     }
 }
 impl Canvas {
+    /// 设置的主题色只作用于面板，原图、标注和材质样板不参与换色。
+    pub fn style(&mut self, color: u32, scale: i32) {
+        self.accent = color;
+        self.font_scale = scale.clamp(90, 115)
+    }
+    fn tint_accent(&self, bg: u32, weight: u32) -> u32 {
+        let channel = |n: u32| ((((self.accent >> n) & 255) * weight + ((bg >> n) & 255) * (100 - weight)) / 100) << n;
+        0xff000000 | channel(16) | channel(8) | channel(0)
+    }
     fn ui_color(&self, col: u32) -> u32 {
+        if self.accent != 0 {
+            match col {
+                BLUE | 0xff2165db => return 0xff000000 | self.accent,
+                0xff1356c1 | 0xff1459ab => return self.tint_accent(0xff101828, 80),
+                0xff92ceff | 0xff86c3ff | 0xff89c7ff if self.dark => return self.tint_accent(WHITE, 42),
+                0xff2469ae | 0xff38668e => return self.tint_accent(INK, 80),
+                PALE | 0xffdbeafe | 0xffdcecff | 0xffd7e9ff | 0xffedf5ff => {
+                    return if self.dark { self.tint_accent(0xff152135, 33) } else { self.tint_accent(WHITE, 12) }
+                }
+                _ => (),
+            }
+        }
         if !self.dark {
             return col;
         }
@@ -356,6 +379,8 @@ impl Canvas {
             let dc = CreateCompatibleDC(null_mut());
             let mut c = Self {
                 dark: false,
+                accent: 0,
+                font_scale: 100,
                 w,
                 h,
                 dc,
@@ -652,6 +677,26 @@ impl Canvas {
     }
     /// 原始 PNG 和系统位图一起复制，透明区域不经过白底扁平化。
     pub fn png(&self) -> io::Result<Vec<u8>> {
+        self.encode(&PNG, null())
+    }
+    /// 在内存试算 JPEG 体积。对透明区域先填白，与正常另存图片的结果保持一致。
+    pub fn jpeg(&self, mut quality: u32) -> io::Result<Vec<u8>> {
+        let mut flat = Self::new(self.w, self.h)?;
+        flat.clear(WHITE);
+        flat.overlay(self, 0, 0);
+        quality = quality.clamp(1, 100);
+        let settings = EncoderParameters {
+            Count: 1,
+            Parameter: [EncoderParameter {
+                Guid: EncoderQuality,
+                NumberOfValues: 1,
+                Type: EncoderParameterValueTypeLong as u32,
+                Value: (&mut quality as *mut u32).cast(),
+            }],
+        };
+        flat.encode(&JPEG, &settings)
+    }
+    fn encode(&self, encoder: &GUID, params: *const EncoderParameters) -> io::Result<Vec<u8>> {
         unsafe {
             use windows_sys::Win32::System::{Com::StructuredStorage::*, Memory::*};
             let mut stream = null_mut();
@@ -660,11 +705,14 @@ impl Canvas {
                 let mut handle = null_mut();
                 GdipFlush(self.g, FlushIntentionSync);
                 check(
-                    GdipSaveImageToStream(self.image.cast(), stream, &PNG, null()) == 0
+                    GdipSaveImageToStream(self.image.cast(), stream, encoder, params) == 0
                         && GetHGlobalFromStream(stream, &mut handle) >= 0,
                 )?;
-                let size = GlobalSize(handle);
-                check(size > 0 && size <= 64 * 1024 * 1024)?;
+                // GlobalSize 是对齐后的容量，可能包含流末尾未写入的字节。
+                let mut len = 0;
+                check(IStream_Size(stream, &mut len) >= 0)?;
+                let size = len as usize;
+                check(size > 0 && size <= 64 * 1024 * 1024 && size <= GlobalSize(handle))?;
                 let p = GlobalLock(handle);
                 check(!p.is_null())?;
                 let bytes = std::slice::from_raw_parts(p.cast::<u8>(), size).to_vec();
@@ -1009,6 +1057,11 @@ impl Canvas {
                 GdipSetStringFormatLineAlign(self.fmt, StringAlignmentCenter);
                 GdipSetStringFormatTrimming(self.fmt, StringTrimmingEllipsisCharacter);
             }
+            let px = if self.font_scale != 100 {
+                ((px * self.font_scale + 50) / 100).min((r.h * 4 / 5).max(10)).max(9)
+            } else {
+                px
+            };
             let f = *self.fonts.entry((px, bold)).or_insert_with(|| {
                 let mut f = null_mut();
                 GdipCreateFont(self.family, px as f32, bold as i32, UnitPixel, &mut f);
@@ -1018,7 +1071,7 @@ impl Canvas {
             let color = if self.dark {
                 match color {
                     WHITE => WHITE,
-                    BLUE => 0xff86c3ff,
+                    BLUE => self.ui_color(0xff86c3ff),
                     RED => 0xffff938a,
                     0xff078469 => 0xff65d4bb,
                     0xff966318 | 0xffb25627 => 0xffffbc75,
@@ -1026,7 +1079,7 @@ impl Canvas {
                     _ => self.ui_color(color),
                 }
             } else {
-                color
+                self.ui_color(color)
             };
             GdipCreateSolidFill(color, &mut b);
             let label = wide(text);

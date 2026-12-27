@@ -921,24 +921,12 @@ pub fn restore(
     deferred: &mut Vec<SavedPin>,
 ) -> io::Result<(usize, Vec<Pin>)> {
     let dir = root.join("Pins");
-    let file = dir.join("pins.json");
-    if !file.exists() {
-        return Ok((0, vec![]));
-    }
-    let (group, rows): (usize, Vec<SavedPin>) = serde_json::from_slice(&fs::read(file)?)?;
+    let (group, rows) = read_rows(&dir, state)?;
     let mut pins = vec![];
     let mut pixels = 0u64;
     let mut bytes = 0u64;
     let mut groups = std::collections::HashMap::new();
-    let group = state.rack().active_group.unwrap_or(group).min(state.rack().groups.len() - 1);
-    for mut row in rows {
-        // 旧版快照的原文不再写回，只恢复静态像素。
-        row.label = None;
-        row.source = row.source.filter(|it| match it {
-            crate::model::Item::Image(path) => state.images.contains(path),
-            crate::model::Item::Note(id) => state.texts.iter().any(|n| &n.id == id),
-            _ => false,
-        });
+    for row in rows {
         if pins.len() >= 128 || !state.scenes.iter().any(|s| s.id == row.scene && row.group < s.groups.len()) {
             deferred.push(row);
             continue;
@@ -955,7 +943,6 @@ pub fn restore(
             deferred.push(row);
             continue;
         };
-        let max = 4096. / img.w.max(img.h) as f32;
         let n = img.w as u64 * img.h as u64;
         let count = groups.entry((row.scene, row.group)).or_insert(0u64);
         if n > 24_000_000 || *count + n > 64_000_000 || pixels + n > 256 * 1024 * 1024 / 4 {
@@ -966,33 +953,156 @@ pub fn restore(
         *count += n;
         pixels += n;
         bytes += size;
-        let mut p = Pin::new(img, None, false, state.preview, row.group, None)?;
-        p.item = row.source;
-        p.reader = row.reader;
-        p.dark = dark_mode(state.appearance);
-        if state.pin_auto_hide {
-            unsafe {
-                SetTimer(p.hwnd, 20, 2500, None);
-            }
-        }
-        p.smooth = row.smooth.unwrap_or(true);
-        p.scene = row.scene;
-        p.snapshot = Some(row.snapshot);
-        p.placement = row.placement;
-        p.scale = row.scale.clamp(0.001, max);
-        p.alpha = row.alpha.clamp(40, 255);
-        p.mini = row.mini;
-        p.position_locked = row.position_locked;
-        p.draw(false)?;
-        let area = screen(row.x, row.y, true).0;
-        let bounds = pos(p.hwnd);
-        let x = row.x.clamp(area.x, (area.x + area.w - bounds.w).max(area.x));
-        let y = row.y.clamp(area.y, (area.y + area.h - bounds.h).max(area.y));
-        move_to(p.hwnd, x, y);
-        p.visible(row.visible && p.group == group && p.scene == state.rack().id);
-        pins.push(p)
+        pins.push(create_pin(img, row, state, group)?)
     }
     Ok((group, pins))
+}
+
+fn read_rows(dir: &Path, state: &crate::model::State) -> io::Result<(usize, Vec<SavedPin>)> {
+    let file = dir.join("pins.json");
+    let (group, mut rows): (usize, Vec<SavedPin>) =
+        if file.try_exists()? { serde_json::from_slice(&fs::read(file)?)? } else { (0, vec![]) };
+    for row in &mut rows {
+        // 旧版快照的原文不再写回，只恢复静态像素。
+        row.label = None;
+        row.source = row.source.take().filter(|it| match it {
+            crate::model::Item::Image(path) => state.images.contains(path),
+            crate::model::Item::Note(id) => state.texts.iter().any(|n| &n.id == id),
+            _ => false,
+        });
+    }
+    Ok((state.rack().active_group.unwrap_or(group).min(state.rack().groups.len() - 1), rows))
+}
+fn create_pin(img: Canvas, row: SavedPin, state: &crate::model::State, group: usize) -> io::Result<Pin> {
+    let max = 4096. / img.w.max(img.h) as f32;
+    let mut p = Pin::new(img, None, false, state.preview, row.group, None)?;
+    p.item = row.source;
+    p.reader = row.reader;
+    p.dark = dark_mode(state.appearance);
+    if state.pin_auto_hide {
+        unsafe {
+            SetTimer(p.hwnd, 20, 2500, None);
+        }
+    }
+    p.smooth = row.smooth.unwrap_or(true);
+    p.scene = row.scene;
+    p.snapshot = Some(row.snapshot);
+    p.placement = row.placement;
+    p.scale = row.scale.clamp(0.001, max);
+    p.alpha = row.alpha.clamp(40, 255);
+    p.mini = row.mini;
+    p.position_locked = row.position_locked;
+    p.draw(false)?;
+    let area = screen(row.x, row.y, true).0;
+    let bounds = pos(p.hwnd);
+    let x = row.x.clamp(area.x, (area.x + area.w - bounds.w).max(area.x));
+    let y = row.y.clamp(area.y, (area.y + area.h - bounds.h).max(area.y));
+    move_to(p.hwnd, x, y);
+    p.visible(row.visible && p.group == group && p.scene == state.rack().id);
+    Ok(p)
+}
+
+/// 解码在后台进行，只在主线程创建原生窗口。索引中未处理或损坏的快照始终留在待恢复清单。
+pub(super) struct Restoring {
+    ready: Option<std::sync::mpsc::Receiver<(u64, crate::Thumb)>>,
+    task: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        self.ready = None;
+        if let Some(worker) = self.task.take() {
+            let _ = worker.join();
+        }
+    }
+}
+impl crate::App {
+    pub(super) fn begin_restore_pins(&mut self) -> io::Result<()> {
+        let dir = self.root.join("Pins");
+        let (group, rows) = read_rows(&dir, &self.s)?;
+        self.group = group;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut queue = rows
+            .iter()
+            .filter(|row| self.s.scenes.iter().any(|s| s.id == row.scene && row.group < s.groups.len()))
+            .map(|row| (row.snapshot, row.scene == self.s.rack().id && row.group == self.group && row.visible))
+            .collect::<Vec<_>>();
+        queue.sort_by_key(|p| !p.1);
+        self.deferred_pins = rows;
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::Builder::new().name("restore-pins".into()).spawn(move || {
+            let mut bytes = 0;
+            let mut budget = 256 * 1024 * 1024 / 4;
+            for (id, _) in queue.into_iter().take(128) {
+                let Ok(path) = crate::records::legacy_file(&dir, &format!("{id}.png")) else { continue };
+                let Ok(meta) = path.metadata() else { continue };
+                if meta.len() > 64 * 1024 * 1024 || bytes + meta.len() > 256 * 1024 * 1024 {
+                    continue;
+                }
+                let Ok(image) = crate::decode_image(path.to_string_lossy().into_owned(), 32768) else { continue };
+                if image.pixels.len() > budget {
+                    continue;
+                }
+                bytes += meta.len();
+                budget -= image.pixels.len();
+                if tx.send((id, image)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        self.restoring = Some(Restoring { ready: Some(rx), task: Some(worker) });
+        self.timer(crate::RESTORE_PIN, 18);
+        Ok(())
+    }
+    pub(super) fn restore_next_pin(&mut self) -> io::Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        if self.captured || self.s.presenting || self.down.is_some() {
+            return Ok(());
+        }
+        let Some(rx) = self.restoring.as_ref().and_then(|j| j.ready.as_ref()) else {
+            self.timer(crate::RESTORE_PIN, 0);
+            return Ok(());
+        };
+        let (id, data) = match rx.try_recv() {
+            Ok(v) => v,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                self.timer(crate::RESTORE_PIN, 0);
+                self.restoring = None;
+                crate::records::log(&self.root, &format!("贴图恢复结束 保留待恢复={}", self.deferred_pins.len()));
+                if !self.deferred_pins.is_empty() {
+                    self.flash("部分贴图暂时无法恢复，已保留快照")
+                }
+                return Ok(());
+            }
+        };
+        let Some(i) = self.deferred_pins.iter().position(|row| row.snapshot == id) else { return Ok(()) };
+        let row = self.deferred_pins[i].clone();
+        if !self.s.scenes.iter().any(|s| s.id == row.scene && row.group < s.groups.len()) {
+            return Ok(());
+        }
+        let mut img = Canvas::new(data.width, data.height)?;
+        img.data().copy_from_slice(&data.pixels);
+        drop(data);
+        if self.pin_capacity(&img, row.group, None, false).is_err() {
+            return Ok(());
+        }
+        let pin = create_pin(img, row, &self.s, self.group)?;
+        self.pins.push(pin);
+        self.deferred_pins.remove(i);
+        if self.ui.page == crate::Page::Pins {
+            self.update_pin_panel()?;
+            self.paint()?
+        }
+        Ok(())
+    }
+    pub(super) fn pending_visibility(&mut self, visible: bool) {
+        let id = self.s.rack().id;
+        for p in self.deferred_pins.iter_mut().filter(|p| p.scene == id && p.group == self.group) {
+            p.visible = visible
+        }
+    }
 }
 
 // 仅保存用户主动记忆的位置，不保存原文、不复制第二份图像。贴图关闭后布局随快照一起移除。

@@ -15,11 +15,21 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
+## Local preview 3.8.1
+
+These features are in the current source tree. The download links above point to published releases.
+
+- Press **Ctrl+K** in the main panel for the launcher. Search tools, tags and records or enter a calculation. Assign global shortcuts for the launcher and toolbox in Settings.
+- Ctrl-click or Ctrl-drag on the rack to select multiple items. Press **Ctrl+G** to stack items on one rod. Drag images and notes back to the basket or envelope to detach them.
+- In the capture menu, use a magnifier, spotlight, frame or watermark. **Ctrl+Shift+E** saves an editable project. It can expose the original selection under masks. Share a checked, flattened PNG instead.
+- The toolbox opens in a centered window and remembers its size, position and maximized state. The rack preview hides when you switch away from appearance settings and returns when you switch back.
+- Use tabs or separate tool windows for local XLSX, JSON, Markdown, YAML, image and file processing. History recovery and text workspace recovery are separate opt-in features.
+
 ## Common tasks
 
 | Task | How to do it |
 | --- | --- |
-| Preview a search result | In the 3.3 preview, hover over an image to see it beside the panel. Switch rows or leave to dismiss it. Use the taskbar to return to the main panel. |
+| Preview a search result | Hover over an image to see it beside the panel. Switch rows or leave to dismiss it. Use the taskbar to return to the main panel. |
 | Manage history | Under **Settings → Data**, set image and note retention separately. You can require the list to exceed a count before removing old entries. Both rules default to off. Image files stay on disk. |
 | Drag an item out | Left-drag to another app or Explorer. Right-drag to pin at the pointer. Files become path labels when pinned. Change either button under **Settings → Mouse**. Press **Esc**, drag back or drop on Cancel to stop. |
 | Dismiss the capture card | The default is four seconds. Hover to pause, leave to restart, or click outside to dismiss. Choose 1–60 seconds, toggle outside clicks, or turn cards off under **Settings → Capture**. |
@@ -29,7 +39,7 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 | Manage pins | **Ctrl+Alt+V** pins clipboard content. Manage groups, locate pins, select multiple pins and save layouts in the pin manager. Shift-drag moves unlocked visible pins in the same group. |
 | Compare or convert images | Select images in the basket and choose **Image tools**. Compare two images with a slider or a difference overlay. Create copies in PNG, JPEG or lossless WebP, combine images or export a PDF. Animated files export as a still frame. |
 | Automate the rack | Right-click a rod to configure matching rules. Manual drops take precedence. Right-click an item to remove it after one use, after a delay or at midnight. Expiry only detaches the item. |
-| Use a local utility | In 3.2, click the toolbox on the default rod or open **Tools** in the sidebar. Right-click the toolbox for favorites. Press **Ctrl+K** to search and **Ctrl+Enter** to run. Drag the divider to resize the editors. Save or copy results before closing the window. |
+| Use a local utility | Click the toolbox on the default rod or open **Tools** in the sidebar. Right-click the toolbox for favorites. Press **Ctrl+K** to search and **Ctrl+Enter** to run. Drag the divider to resize the editors. Save or copy results before closing the window. |
 
 ![Local tools](docs/images/en-tools.png)
 

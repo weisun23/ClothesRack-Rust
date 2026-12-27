@@ -4,6 +4,7 @@ mod desk;
 mod editor;
 mod files;
 mod lang;
+mod launcher;
 mod model;
 mod native;
 mod organize;
@@ -12,6 +13,7 @@ mod pin;
 mod records;
 mod startup;
 mod stitch;
+mod storage;
 mod tools;
 mod transfer;
 mod update;
@@ -58,6 +60,10 @@ const CLICK_COPY: usize = 29;
 const QR: usize = 30;
 const FILE_RESULT: usize = 31;
 const SELECTION_OCR: usize = 32;
+const QUOTA: usize = 33;
+const QUOTA_DONE: usize = 34;
+const PASTE_READY: usize = 35;
+const RESTORE_PIN: usize = 36;
 const DEFER: usize = 7;
 const SNIP: usize = 8;
 const CACHE: usize = 9;
@@ -151,17 +157,14 @@ fn run() -> io::Result<()> {
             records::log(&app.root, "OLE 拖放不可用，使用系统文件拖放")
         }
         app.sync();
-        match pin::restore(&app.root, &app.s, &mut app.deferred_pins) {
-            Ok((group, pins)) => {
-                app.pins = pins;
-                app.group = app.s.rack().active_group.unwrap_or(group).min(app.s.rack().groups.len() - 1);
-            }
-            Err(e) => {
-                records::log(&app.root, &format!("贴图恢复失败 {e}"));
-                app.flash("贴图恢复失败，原始数据仍保留")
-            }
+        if let Err(e) = app.begin_restore_pins() {
+            records::log(&app.root, &format!("贴图恢复启动失败 类型={:?}", e.kind()));
+            app.flash("贴图恢复失败，原始数据仍保留")
         }
         app.timer(CLEAN, 60000);
+        if app.s.disk_limit_mb > 0 {
+            app.timer(QUOTA, 30000)
+        }
         if app.s.daily_backup {
             app.timer(DAILY, 3000);
         }
@@ -187,7 +190,7 @@ fn run() -> io::Result<()> {
         }
         if app.s.draft_enabled
             && draft
-            && confirm("检测到上次未完成的截图。现在打开吗？选择否可稍后从偏好设置的截图页找回。")
+            && confirm("检测到上次未完成的截图。现在打开吗？取消后可稍后从偏好设置的截图页找回。")
         {
             app.recover_draft()?
         }
@@ -197,11 +200,21 @@ fn run() -> io::Result<()> {
         loop {
             match app.dispatch(None) {
                 Ok(true) => {}
-                Ok(false) => break,
+                Ok(false) => match app.persist_tools() {
+                    Ok(()) => break,
+                    // 退出时与点关闭使用同一套保护，写入失败后仍允许另存或关闭恢复开关。
+                    Err(e) => app.report(&e),
+                },
                 Err(e) => app.report(&e),
             }
         }
         app.remember_window();
+        // 最近工具只记录编号，正常退出时合并提交，避免每次切换工具重写整个资料库。
+        if app.recent_changed {
+            if let Err(e) = app.save() {
+                records::log(&app.root, &format!("保存最近工具失败 类型={:?}", e.kind()))
+            }
+        }
         while app.recycling.is_some() {
             app.poll_recycle(true)?;
         }
@@ -437,6 +450,22 @@ fn decode_image(path: String, limit: i32) -> io::Result<Thumb> {
     })
 }
 type FolderScan = std::thread::JoinHandle<(records::Watch, Vec<(PathBuf, u64)>)>;
+#[derive(Clone, Copy)]
+enum PasteTarget {
+    New,
+    Edit,
+    Qr,
+    Replace(HWND),
+    Insert,
+    Cancelled,
+}
+struct PasteJob {
+    sequence: u32,
+    scene: u64,
+    group: usize,
+    target: PasteTarget,
+    task: std::thread::JoinHandle<Option<Collected>>,
+}
 struct SelectionResult {
     mode: usize,
     frame: Area,
@@ -459,6 +488,8 @@ struct App {
     theme_rack: Option<HWND>,
     /// 工具箱只在第一次打开时分配，独立于托盘和截图面板的生命周期。
     toolbox: Option<tools::Toolbox>,
+    recent_changed: bool,
+    detached: Vec<tools::Toolbox>,
     ico: HICON,
     root: PathBuf,
     s: State,
@@ -504,6 +535,7 @@ struct App {
     // 剪贴板读取串行进行，切换场景或暂停收集时废弃尚未提交的结果。
     reading: Option<(u32, std::thread::JoinHandle<Option<Collected>>)>,
     read_cancelled: bool,
+    paste_job: Option<PasteJob>,
     search_field: Option<(HWND, HFONT)>,
     paste_queue: std::collections::VecDeque<String>,
     draft_active: bool,
@@ -527,6 +559,7 @@ struct App {
     pin_finished: usize,
     pin_worker: Option<std::thread::JoinHandle<()>>,
     file_job: Option<files::Job>,
+    quota_job: Option<std::thread::JoinHandle<io::Result<[u64; 6]>>>,
     pin_done: usize,
     preview_wanted: Option<Item>,
     last_outside: Option<(i32, i32)>,
@@ -556,10 +589,13 @@ struct App {
     captured: bool,
     pins_dirty: bool,
     deferred_pins: Vec<pin::SavedPin>,
+    restoring: Option<pin::Restoring>,
 }
 impl Drop for App {
     fn drop(&mut self) {
         self.toolbox = None;
+        self.detached.clear();
+        self.restoring = None;
         if let Some(job) = self.updates.take() {
             job.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -584,6 +620,9 @@ impl Drop for App {
         }
         if let Some(task) = self.scanning.take() {
             let _ = task.join();
+        }
+        if let Some(job) = self.paste_job.take() {
+            let _ = job.task.join();
         }
         if let Some((_, job)) = self.reading.take() {
             let _ = job.join();
@@ -637,6 +676,8 @@ impl App {
             tip,
             theme_rack: None,
             toolbox: None,
+            recent_changed: false,
+            detached: vec![],
             ico,
             root,
             s,
@@ -684,6 +725,7 @@ impl App {
             notified: 0,
             reading: None,
             read_cancelled: false,
+            paste_job: None,
             search_field: None,
             paste_queue: Default::default(),
             draft_active: false,
@@ -704,6 +746,7 @@ impl App {
             pin_finished: 0,
             pin_worker: None,
             file_job: None,
+            quota_job: None,
             pin_done: 0,
             preview_wanted: None,
             last_outside: None,
@@ -735,6 +778,7 @@ impl App {
             captured: false,
             pins_dirty: false,
             deferred_pins: Vec::new(),
+            restoring: None,
         })
     }
     fn timer(&self, id: usize, ms: u32) {
@@ -839,8 +883,10 @@ impl App {
         if let Ok(mut c) = Canvas::new(w, h) {
             c.clear(0);
             c.scale(k);
+            c.style(self.s.accent, self.s.font_scale);
             c.rounded(rect(6, 6, 346, 52), 14, 0xf51a3045);
-            c.text(msg, rect(13, 6, 332, 52), 15, WHITE, false, true);
+            c.rounded(rect(14, 19, 4, 26), 2, if self.s.accent == 0 { 0xff74bdff } else { paint::BLUE });
+            c.text(msg, rect(21, 6, 322, 52), 14, WHITE, false, true);
             if c.present(self.tip, work.x + work.w - w - 22, work.y + work.h - h - 18, 255).is_ok() {
                 show(self.tip, false);
                 self.timer(INFO, 1650);
@@ -866,6 +912,7 @@ impl App {
             self.ui.refresh(&self.s);
             return Err(e);
         }
+        self.recent_changed = false;
         if !self.ui.recognized.is_empty() {
             let before = self.ui.recognized.len();
             let allowed: std::collections::HashSet<_> = self.s.images.iter().collect();
@@ -939,6 +986,9 @@ impl App {
             self.redo.push(saved)
         }
         self.stop_hover();
+        self.ui.rack_selection.clear();
+        self.ui.hovered = None;
+        self.ui.hot = Act::None;
         self.change()?;
         self.flash(if redo { "已重做" } else { "已撤销" });
         records::log(
@@ -963,6 +1013,7 @@ impl App {
         }
     }
     fn switch_pins(&mut self) {
+        self.pending_visibility(true);
         self.pins.retain(|p| !p.preview && self.s.scenes.iter().any(|s| s.id == p.scene));
         for p in &self.pins {
             if p.group == self.group && p.scene == self.s.rack().id {
@@ -1110,6 +1161,8 @@ impl App {
         self.ui.chosen_pins.clear();
         self.ui.pin_count = 0;
         self.ui.retention_edit = None;
+        self.ui.visual_edit = None;
+        self.ui.disk = Default::default();
         self.ui.month.clear();
         self.ui.pick_month = false;
         self.ui.comparison = None;
@@ -1132,6 +1185,7 @@ impl App {
         if self.ui.quick_find {
             self.ui.page = Page::Hidden;
             self.ui.quick_find = false;
+            self.ui.launcher = None;
         }
         self.pin_batch = None;
         self.timer(PIN_BATCH, 0);
@@ -1175,6 +1229,10 @@ impl App {
         self.ui.left_rack = false;
         self.ui.drop = None;
         self.ui.row_drag = None;
+        self.ui.rack_selection.clear();
+        self.ui.marquee = None;
+        self.ui.fan = None;
+        self.ui.fan_page = 0;
         self.ui.reset_sprites();
         self.ui.hits.clear();
         self.ui.list.clear();
@@ -1217,6 +1275,9 @@ impl App {
         }
     }
     fn stop_capture(&mut self) {
+        if let Some(job) = self.paste_job.as_mut().filter(|job| matches!(job.target, PasteTarget::Insert)) {
+            job.target = PasteTarget::Cancelled
+        }
         unsafe {
             if self.long.is_some() {
                 hide(self.tip);
@@ -1327,7 +1388,13 @@ impl App {
         self.ui.only_favorites = false;
         self.ui.days = 0;
         self.ui.anchor_item = None;
-        self.ui.page_size = if page == Page::Images { desk::VIEW_SIZES[self.s.basket_view] } else { 6 };
+        self.ui.page_size = if page == Page::Images {
+            desk::VIEW_SIZES[self.s.basket_view]
+        } else if self.s.compact_panel && matches!(page, Page::Texts | Page::Search) {
+            8
+        } else {
+            6
+        };
         self.ui.target = self.ui.row;
         if page == Page::Images {
             self.ui.target = self.s.rack().basket_target.unwrap_or(self.ui.row);
@@ -1424,6 +1491,9 @@ impl App {
     // 在设置控件之间移动时，保留上方挂架图层及正在解码的缩略图请求。
     fn paint_frame(&mut self, keep_rack: bool) -> io::Result<()> {
         lang::set(self.s.language);
+        for win in &mut self.detached {
+            win.sync_preferences(&self.s)?;
+        }
         if let Some(win) = self.toolbox.as_mut() {
             win.sync_preferences(&self.s)?;
         }
@@ -1449,6 +1519,14 @@ impl App {
         }
         if self.ui.loading_dates && self.date_reader.is_none() {
             let unknown: Vec<_> = self.s.images.iter().filter(|p| !self.ui.dates.contains_key(*p)).cloned().collect();
+            let mut added = std::collections::HashMap::new();
+            if !self.s.use_file_date {
+                for p in &unknown {
+                    if let Some(t) = self.s.image_added.get(p) {
+                        added.insert(p.clone(), *t);
+                    }
+                }
+            }
             let (sender, reader) = std::sync::mpsc::sync_channel(2);
             // 关闭时丢弃接收端，后台最多多查一个小批次，不让慢盘阻塞界面或退出。
             std::thread::Builder::new().name("image-dates".into()).spawn(move || {
@@ -1456,12 +1534,16 @@ impl App {
                     let rows = chunk
                         .iter()
                         .map(|p| {
-                            let day = fs::metadata(p)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|t| date(t.as_millis() as u64))
-                                .unwrap_or_default();
+                            let day = if let Some(t) = added.get(p) {
+                                date(*t)
+                            } else {
+                                fs::metadata(p)
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|t| date(t.as_millis() as u64))
+                                    .unwrap_or_default()
+                            };
                             (p.clone(), day)
                         })
                         .collect();
@@ -1480,15 +1562,29 @@ impl App {
             self.frame = Some(Canvas::new(a.w, a.h)?)
         }
         let rack_alpha = (self.s.rack_opacity * 255 / 100) as u8;
-        let theme_height = if self.theme_rack.is_some() { self.theme_height() } else { 0 };
+        // 外观页仍可留在工具箱后方。缩略图解码和鼠标移出触发的重绘不能把预览再次置顶。
+        let preview_window = match self.theme_rack {
+            // 原生数值框直接失焦时主面板收不到第二次 WM_ACTIVATE，编辑结束的重绘也要收起预览。
+            Some(h) if !self.panel_active() => {
+                hide(h);
+                None
+            }
+            other => other,
+        };
+        let theme_height = if preview_window.is_some() { self.theme_height() } else { 0 };
         let c = self.frame.as_mut().unwrap();
         c.scale(if page == Page::Editor { 1. } else { self.dpi });
         c.dark = !matches!(page, Page::Editor | Page::Rack) && dark_mode(self.s.appearance);
+        if page.is_panel() {
+            c.style(self.s.accent, self.s.font_scale)
+        } else {
+            c.style(0, 100)
+        }
         self.ui.scale = self.dpi;
         if !keep_rack {
             self.ui.visible_images.clear();
             self.ui.requests.clear();
-            if let Some(h) = self.theme_rack.filter(|_| matches!(page, Page::Themes | Page::Settings)) {
+            if let Some(h) = preview_window {
                 let (work, _) = screen(a.x + a.w / 2, a.y + a.h / 2, true);
                 let slot = preview_slot(work, a, theme_height, self.dpi);
                 let scale = self.dpi.min(slot.h as f32 / theme_height as f32).min(slot.w as f32 / 460.);
@@ -1767,8 +1863,21 @@ impl App {
             self.decoding = Some(std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
                 paths
                     .into_iter()
-                    .map(|path| {
-                        decode_image(path.clone(), 290).unwrap_or_else(|_| Thumb {
+                    .map(|(path, file)| {
+                        // Shell 扩展取文件图标也可能访问磁盘，避免阻塞挂架动画。
+                        let decoded = if file {
+                            Canvas::file_icon(&path).map(|c| Thumb {
+                                path: path.clone(),
+                                width: c.w,
+                                height: c.h,
+                                pixels: c.pixels().to_vec(),
+                                info: Default::default(),
+                                modified: None,
+                            })
+                        } else {
+                            decode_image(path.clone(), 290)
+                        };
+                        decoded.unwrap_or_else(|_| Thumb {
                             path,
                             width: 0,
                             height: 0,
@@ -1810,7 +1919,9 @@ impl App {
             }
             let mut pic = Canvas::new(thumb.width, thumb.height)?;
             pic.data().copy_from_slice(&thumb.pixels);
-            self.ui.image_info.insert(thumb.path.clone(), thumb.info);
+            if thumb.info.0 > 0 {
+                self.ui.image_info.insert(thumb.path.clone(), thumb.info);
+            }
             self.ui.cache_thumb(thumb.path, pic);
         }
         self.ui.reset_sprites();
@@ -2063,6 +2174,10 @@ impl App {
                 self.end_drag();
                 return self.paint();
             }
+            if self.ui.last_used.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 180) {
+                self.ui.last_used = None;
+                self.animate()
+            }
             let (mx, my) = (((x - self.area.x) as f32 / self.dpi) as i32, ((y - self.area.y) as f32 / self.dpi) as i32);
             let w = (self.area.w as f32 / self.dpi) as i32;
             let (left, right) = desk::rack_margins(&self.s, w);
@@ -2112,7 +2227,7 @@ impl App {
         if self.ui.page == Page::Search && (self.preview_wanted.is_some() || self.pins.iter().any(|p| p.side.is_some()))
         {
             // 离开消息可能在切屏、切换输入法或激活其他应用时丢失。
-            if !self.over_search_preview(x, y) || first && !inside && !in_pin || !self.search_active() {
+            if !self.over_search_preview(x, y) || first && !inside && !in_pin || !self.panel_active() {
                 self.stop_hover();
                 self.ui.hot = Act::None;
                 self.paint()?;
@@ -2350,6 +2465,7 @@ impl App {
             && (external.is_some() || !auto || self.s.image_feedback)
             && matches!(self.ui.page, Page::Hidden | Page::Rack)
         {
+            self.ui.last_used = Some((Item::Image(file.clone()), Instant::now()));
             self.ui.row = self.s.rack().locate(&Item::Image(file.clone())).map_or(self.s.rack().default, |p| p.0);
             self.open(Page::Rack)?;
             self.ui.offset = CAPACITY as i32 * (self.s.max + 18);
@@ -2390,11 +2506,13 @@ impl App {
         let k = k.min(work.w as f32 / 320.).min(work.h as f32 / 223.);
         let mut c = Canvas::new((300. * k) as i32, (198. * k) as i32)?;
         c.dark = dark_mode(self.s.appearance);
+        c.style(self.s.accent, self.s.font_scale.min(100));
         c.clear(0);
         c.scale(k);
         c.card(rect(7, 7, 286, 184));
-        c.text(&format!("已复制    {} × {}", img.w, img.h), rect(19, 12, 244, 30), 13, INK, true, false);
+        c.text(&format!("已复制    {} × {}", img.w, img.h), rect(19, 12, 165, 30), 13, INK, true, false);
         let mut hits = vec![];
+        desk::button(&mut c, &mut hits, Act::SendTool, rect(189, 13, 60, 26), "工具", false, Act::None);
         desk::button(&mut c, &mut hits, Act::Close, rect(255, 13, 26, 26), "×", false, Act::None);
         c.rounded(rect(17, 45, 265, 94), 8, paint::PALE);
         c.blit(img, rect(21, 48, 257, 88).fit(img.w, img.h));
@@ -2672,16 +2790,90 @@ impl App {
             move_to(h, x, y)
         }
     }
+    /// 贴图和插入截图都要求本次手动读取仍对应发起操作时的序号与窗口。
     fn paste(&mut self) -> io::Result<()> {
-        match read_clip(false, true, true) {
-            Some(Clip::Image(c)) => self.pin(c, None, None, false)?,
-            Some(Clip::Text(s)) => self.pin(desk::text_pin(&s)?, Some(s), None, false)?,
-            None => self.flash("剪贴板中没有可贴出的内容"),
+        self.paste_action(PasteTarget::New)
+    }
+    fn paste_action(&mut self, target: PasteTarget) -> io::Result<()> {
+        if self.paste_job.is_some() {
+            self.flash("正在读取剪贴板，请稍候");
+            return Ok(());
+        }
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let task = native::read_worker(
+            sequence,
+            false,
+            vec![],
+            true,
+            matches!(target, PasteTarget::New | PasteTarget::Replace(_)),
+        )?;
+        self.paste_job = Some(PasteJob { sequence, scene: self.s.rack().id, group: self.group, target, task });
+        self.timer(PASTE_READY, 20);
+        Ok(())
+    }
+    fn finish_paste(&mut self) -> io::Result<()> {
+        if self.paste_job.as_ref().is_some_and(|p| !p.task.is_finished()) {
+            return Ok(());
+        }
+        self.timer(PASTE_READY, 0);
+        let Some(job) = self.paste_job.take() else { return Ok(()) };
+        let result = job.task.join().map_err(|_| io::Error::other("剪贴板读取异常"))?;
+        if matches!(job.target, PasteTarget::Cancelled)
+            || self.s.presenting
+            || self.captured != matches!(job.target, PasteTarget::Insert)
+            || job.scene != self.s.rack().id
+            || job.group != self.group
+        {
+            return Ok(());
+        }
+        if unsafe { GetClipboardSequenceNumber() } != job.sequence {
+            self.flash("剪贴板已变化，请重试");
+            return Ok(());
+        }
+        let (image, text) = match result {
+            Some(Collected::Image(w, h, pixels)) => {
+                let mut img = Canvas::new(w, h)?;
+                img.data().copy_from_slice(&pixels);
+                (img, None)
+            }
+            Some(Collected::Text(value)) if matches!(job.target, PasteTarget::New | PasteTarget::Replace(_)) => {
+                (desk::text_pin(&value)?, Some(value))
+            }
+            _ => {
+                self.flash("剪贴板中没有可贴出的内容");
+                return Ok(());
+            }
+        };
+        match job.target {
+            PasteTarget::Edit => self.edit(image, true)?,
+            PasteTarget::Qr => {
+                let qr = image.qr_pixels();
+                self.start_qr(move || Ok(qr))?
+            }
+            PasteTarget::Replace(h) => {
+                let Some(i) =
+                    self.pins.iter().position(|p| p.hwnd == h && p.group == job.group && p.scene == job.scene)
+                else {
+                    return Ok(());
+                };
+                self.pin_capacity(&image, job.group, Some(h), false)?;
+                self.pins[i].label = text;
+                self.pins[i].apply_image(image, true)?;
+                self.dirty_pins()
+            }
+            PasteTarget::Insert => {
+                if let Some(ed) = self.ed.as_mut().filter(|ed| !ed.busy() && !ed.previewing() && !ed.ruler) {
+                    ed.insert(image);
+                    self.paint()?
+                }
+            }
+            PasteTarget::New => self.pin(image, text, None, false)?,
+            PasteTarget::Cancelled => {}
         }
         Ok(())
     }
     fn cancel_copy(&mut self) {
-        if self.ui.file_progress.is_none() {
+        if self.ui.file_progress.is_none() && !self.ui.disk.scanning {
             if let Some(job) = &self.file_job {
                 job.stop()
             }
@@ -2783,23 +2975,20 @@ impl App {
         if !matches!(item, Item::Image(_)) {
             return self.pin_item(item, false);
         }
-        if let Some(i) = self.pins.iter().position(|p| p.preview && p.item.as_ref() == Some(&item)) {
-            self.original_preview(i)?;
-            let p = &mut self.pins[i];
-            p.fixed();
-            p.draw(false)?;
-        } else {
-            self.pin_item(item.clone(), true)?;
-            if let Some(p) = self.pins.last_mut() {
+        if let Some(p) = self.pins.iter_mut().find(|p| p.preview && p.item.as_ref() == Some(&item)) {
+            if p.pending_size.is_none() {
                 p.fixed();
-                p.draw(false)?
+                p.draw(false)?;
+                self.dirty_pins();
+                return self.used(&item);
             }
+            let pending = p.pending_size;
+            return self.load_photo(item.path(), files::Photo::Read(pending));
         }
-        self.dirty_pins();
-        self.used(&item)
+        self.load_photo(item.path(), files::Photo::Read(None))
     }
-    /// 原生搜索框是主窗拥有的独立窗口，输入期间仍属于当前搜索会话。
-    fn search_active(&self) -> bool {
+    /// 搜索框和挂架参数输入框由主窗拥有，编辑时仍视为面板活动。
+    fn panel_active(&self) -> bool {
         let active = unsafe { GetActiveWindow() };
         unsafe { IsIconic(self.h) == 0 && (active == self.h || self.search_field.is_some_and(|(h, _)| h == active)) }
     }
@@ -2808,7 +2997,7 @@ impl App {
         if self.down.is_some() || !self.s.hover || self.ui.retention_edit.is_some() || !self.area.hit(x, y) {
             return Ok(());
         }
-        if self.ui.page == Page::Search && !(self.search_active() && self.search_row().is_some_and(|r| r.hit(x, y))) {
+        if self.ui.page == Page::Search && !(self.panel_active() && self.search_row().is_some_and(|r| r.hit(x, y))) {
             return Ok(());
         }
         if let Act::Entry(i) = self.ui.hot {
@@ -2907,7 +3096,7 @@ impl App {
         }
         if self.ui.page == Page::Search
             && (self.search_slot().is_none()
-                || !self.search_active()
+                || !self.panel_active()
                 || !self.pins.iter().any(|p| p.side.is_some())
                     && !matches!(self.ui.hot, Act::Entry(i) if self.ui.list.get(i) == Some(&it)))
         {
@@ -2945,6 +3134,42 @@ impl App {
         }
         self.hovered_since = Instant::now();
         Ok(())
+    }
+    fn start_pin_batch(&mut self, work: Vec<Item>) -> io::Result<()> {
+        if work.is_empty() {
+            return Ok(());
+        }
+        let total = work.len();
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        if total > 128 {
+            self.flash("一次最多钉 128 张，请减少选择");
+            return Ok(());
+        }
+        if self.pin_worker.as_ref().is_some_and(|job| !job.is_finished()) {
+            self.flash("上一批贴图正在结束，请稍后重试");
+            return Ok(());
+        }
+        if let Some(old) = self.pin_worker.take() {
+            old.join().map_err(|_| io::Error::other("贴图解码未正常结束"))?
+        }
+        self.pin_worker = Some(std::thread::Builder::new().name("pin-images".into()).spawn(move || {
+            for it in work {
+                let image = decode_image(it.path().to_owned(), 32768);
+                if tx.send((it, image)).is_err() {
+                    break;
+                }
+            }
+        })?);
+        self.timer(HOVER, 0);
+        self.preview_wanted = None;
+        self.pins.retain(|p| !p.preview);
+        self.pin_batch = Some(rx);
+        self.pin_finished = 0;
+        self.pin_total = total;
+        self.pin_done = 0;
+        self.timer(PIN_BATCH, 30);
+        records::log(&self.root, &format!("批量钉图开始 数量={total}"));
+        self.paint()
     }
     fn poll_pins(&mut self) -> io::Result<()> {
         use std::sync::mpsc::TryRecvError;
@@ -3021,6 +3246,7 @@ impl App {
     }
     fn pin_item(&mut self, it: Item, preview: bool) -> io::Result<()> {
         match &it {
+            Item::Image(p) if !preview => return self.request_photo(p, true, None),
             Item::Image(p) => self.pin(Canvas::load(p, 32768)?, None, Some(it.clone()), preview)?,
             Item::Note(_) | Item::Link(_) => {
                 let text = it.name(&self.s).to_owned();
@@ -3077,6 +3303,10 @@ impl App {
             batch.finished += 1;
             self.ui.clearing.remove(item.path());
             if job.join().unwrap_or(false) {
+                if let Err(e) = storage::remember_removed(&self.root, &self.s, std::slice::from_ref(&item)) {
+                    records::log(&self.root, &format!("图片已回收，历史记录暂存失败 类型={:?}", e.kind()));
+                    self.flash("图片已回收，记录写入本地回收站失败");
+                }
                 self.s.forget(std::slice::from_ref(&item));
                 self.invalidate_undo();
                 batch.selected.remove(item.path());
@@ -3252,6 +3482,7 @@ impl App {
         // 只取下外部图片，绝不从图片篮子或其他场景清除其引用。
         let (notes, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|it| matches!(it, Item::Note(_)));
         if !notes.is_empty() {
+            storage::remember_removed(&self.root, &self.s, &notes)?;
             self.s.forget(&notes)
         }
         for it in others {
@@ -3283,7 +3514,8 @@ impl App {
             root,
             &[
                 (1, &key(if self.ui.page == Page::Rack { "收起挂架" } else { "展开挂架" }, 0), false),
-                (2, &key("快捷操作", 11), false),
+                (66, &key("工具箱…", 20), false),
+                (67, &key("快捷启动", 21), false),
                 sep,
                 (3, &key("区域截图", 1), false),
                 (26, &key("滚动长截图", 4), false),
@@ -3300,7 +3532,8 @@ impl App {
                 (72, &key("上次选区", 7), false),
                 (4, "延时 3 秒截图", false),
                 (73, &key("白板", 8), false),
-                (66, "工具箱…", false),
+                (78, "屏幕尺子", false),
+                (79, "打开截图工程…", false),
             ],
         )?;
         append_commands(root, &[(5, &key("剪贴板贴图", 3), false)]);
@@ -3329,30 +3562,33 @@ impl App {
             (22, "收集剪贴板文字", self.s.collect_text),
         ]);
         group("剪贴板工具", &clipboard)?;
-        group(
-            "添加与整理",
-            &[
-                (10, "新建便签", false),
-                (11, "添加图片或文件", false),
-                (12, "添加文件夹", false),
-                (13, "挂载网页", false),
-                sep,
-                (9, &key("搜索全部", 2), false),
-                (23, "自动挂上新图", self.s.auto_hang),
-                (25, "当前场景全部取下 · 保留原件", false),
-            ],
-        )?;
+        let search = key("搜索全部", 2);
+        let quick_action = key("快捷操作", 11);
+        let mut organize = vec![
+            (2, quick_action.as_str(), false),
+            (10, "新建便签", false),
+            (11, "添加图片或文件", false),
+            (12, "添加文件夹", false),
+            (13, "挂载网页", false),
+            sep,
+            (9, search.as_str(), false),
+            (23, "自动挂上新图", self.s.auto_hang),
+            (25, "当前场景全部取下 · 保留原件", false),
+        ];
+        if self.recycling.is_none() {
+            if !self.undo.is_empty() {
+                organize.push((24, "撤销最近一次整理    Ctrl+Z", false))
+            }
+            if !self.redo.is_empty() {
+                organize.push((65, "重做上次整理    Ctrl+Y", false))
+            }
+        }
+        group("添加与整理", &organize)?;
         let mut scenes = vec![(14, "管理工作场景", false), sep];
         scenes.extend(
             self.s.scenes.iter().enumerate().map(|(i, scene)| (100 + i as u32, scene.name.as_str(), self.s.scene == i)),
         );
         group("工作场景", &scenes)?;
-        if !self.undo.is_empty() && self.recycling.is_none() {
-            append_commands(root, &[(24, "撤销最近一次整理", false)])
-        }
-        if !self.redo.is_empty() && self.recycling.is_none() {
-            append_commands(root, &[(65, "重做上次整理    Ctrl+Y", false)])
-        }
         append_commands(root, &[sep]);
         let mut focus = vec![
             (85, "演示模式 · 隐藏挂架和贴图", false),
@@ -3451,6 +3687,9 @@ impl App {
             76 => return self.pins_command(5),
             77 => Act::ClipboardText,
             66 => Act::Go(Page::Tools),
+            78 => return self.capture(78),
+            79 => return self.open_project(),
+            67 => Act::Launcher,
             80..=83 => return self.set_focus_duration(a - 79),
             84 => Act::ClipPause,
             85 => Act::Presentation,
@@ -3530,7 +3769,8 @@ impl App {
                 continue;
             };
             let target = if direct { paste_target() } else { None };
-            if !copy_text(self.h, &organize::expand_template(&note.content)) {
+            let Some(value) = organize::fill_template(&note.content)? else { return Ok(()) };
+            if !copy_text(self.h, &value) {
                 self.notice_copy(false, false);
                 return Ok(());
             }
@@ -3563,7 +3803,8 @@ impl App {
         let menu: Vec<_> = labels.iter().enumerate().map(|(i, l)| (i as u32 + 1, l.as_str(), false)).collect();
         let chosen = content_menu(self.h, &menu);
         if let Some(it) = chosen.checked_sub(1).and_then(|i| favorites.get(i as usize)) {
-            let ok = copy_text(self.h, &organize::expand_template(&it.content));
+            let Some(value) = organize::fill_template(&it.content)? else { return Ok(()) };
+            let ok = copy_text(self.h, &value);
             if ok {
                 // 只从本程序弹出的菜单恢复焦点，用户已切换到别的应用时绝不抢回。
                 if let Some((window, _)) = target {
@@ -3599,7 +3840,7 @@ impl App {
         let text = if text.replace("\r\n", "\n") == value.replace("\r\n", "\n") { value } else { text };
         let copy = copy
             && (seq == unsafe { GetClipboardSequenceNumber() }
-                || confirm("编辑期间剪贴板已经变化。是否替换为编辑后的文字？选择“否”只保存记录。"));
+                || confirm("编辑期间剪贴板已经变化。是否替换为编辑后的文字？选择“取消”只保存记录。"));
         self.save_text(id, text, copy)
     }
     fn save_text(&mut self, id: Option<&str>, text: String, copy: bool) -> io::Result<()> {
@@ -3647,6 +3888,7 @@ impl App {
             let pinned = self.s.texts.iter().any(|n| n.id == it.path() && n.pinned);
             opts.extend([
                 (4, "编辑便签", false),
+                (45, "预览代码与 Markdown", false),
                 (3, "贴到桌面", false),
                 (18, "自定义名称…", false),
                 (19, "设置分类…", false),
@@ -3668,6 +3910,14 @@ impl App {
         }
         if image || note {
             opts.push((17, "加入收藏", self.s.favorites.contains(&it)))
+        }
+        opts.push((41, "发送到工具", false));
+        if self.ui.page == Page::Rack {
+            opts.push((42, "多选    Ctrl + 单击", self.ui.rack_selection.contains(&it)));
+            if self.s.rack().bundles.iter().any(|g| g.contains(&it)) {
+                opts.push((43, "选择整组", false));
+                opts.push((44, "取消叠放", false));
+            }
         }
         let mounted = self.s.rack().locate(&it);
         opts.push((0, "", false));
@@ -3695,6 +3945,21 @@ impl App {
         match popup(self.h, &opts) {
             17 => self.toggle_favorite(it)?,
             40 => return self.set_temporary(it),
+            41 => return self.send_items(vec![it]),
+            42 => {
+                if let Some((row, index)) = mounted {
+                    return self.pick_card(row, index, false);
+                }
+            }
+            n @ (43 | 44) => {
+                if let Some(group) = self.s.rack().bundles.iter().find(|g| g.contains(&it)) {
+                    self.ui.rack_selection = group.iter().cloned().collect();
+                    if n == 44 {
+                        return self.rack_action(7);
+                    }
+                    return self.paint();
+                }
+            }
             18 if !note => {
                 let old = self.s.labels.get(it.path()).map_or("", String::as_str);
                 let Some(next) = input("显示名称 · 留空恢复原名，不修改原件", old, false) else {
@@ -3758,15 +4023,9 @@ impl App {
             22 if image => return self.qr_file(it.path().to_owned()),
             2 => self.copy(&it)?,
             3 => self.read_image(it)?,
+            45 if note => return self.preview_note(it.name(&self.s).to_owned()),
             4 if note => self.edit_note(&it)?,
-            4 => {
-                self.edit(Canvas::load(it.path(), 32768)?, true)?;
-                self.edit_file = Some(it.path().into());
-                if let Some(ed) = &mut self.ed {
-                    ed.file_mode = true
-                }
-                self.paint()?;
-            }
+            4 => return self.load_photo(it.path(), files::Photo::Edit),
             cmd @ 15..=16 => {
                 let candidate = if cmd == 16 { directory() } else { choose(false, "") };
                 if let Some(p) = candidate {
@@ -3904,6 +4163,9 @@ impl App {
                 (1, "设为默认接收杆", i == self.s.rack().default),
                 (2, "重命名", false),
                 (6, "防止下拉清空", r.pull_locked),
+                (8, if r.collapsed { "展开本杆" } else { "折叠本杆" }, r.collapsed),
+                (9, "只显示当前杆的挂件", self.s.rack_focus),
+                (10, "选择本杆全部挂件    Ctrl+A", false),
                 (7, "智能接收 · 上方优先…", !r.rule.is_empty()),
                 (3, "向上移动", false),
                 (4, "向下移动", false),
@@ -3913,6 +4175,24 @@ impl App {
         let row = self.s.rack_mut();
         match result {
             1 => row.default = i,
+            8 => {
+                row.rods[i].collapsed = !row.rods[i].collapsed;
+                records::log(&self.root, &format!("挂杆显示 位置={i} 折叠={}", row.rods[i].collapsed));
+            }
+            9 => {
+                self.ui.row = i;
+                self.ui.target = i;
+                return self.action(Act::RackFocus);
+            }
+            10 => {
+                self.ui.rack_selection = row.rods[i].items.iter().cloned().collect();
+                self.ui.row = i;
+                if row.rods[i].collapsed {
+                    row.rods[i].collapsed = false;
+                    self.save()?
+                }
+                return self.paint();
+            }
             7 => return self.smart_rule(i),
             2 => {
                 if let Some(v) = input("杆名称", &name, false).filter(|v| !v.trim().is_empty()) {
@@ -3956,7 +4236,11 @@ impl App {
         }
         match a {
             Act::Card(r, i) | Act::Clip(r, i) | Act::Remove(r, i) => {
-                self.menu_item(self.s.rack().rods[r].items[i].clone())?
+                let Some(it) = self.s.rack().rods.get(r).and_then(|v| v.items.get(i)).cloned() else { return Ok(()) };
+                if self.ui.rack_selection.contains(&it) {
+                    return self.rack_menu();
+                }
+                self.menu_item(it)?
             }
             Act::Entry(i) | Act::Select(i) => self.menu_item(self.ui.list[i].clone())?,
             Act::Row(r) => self.row_menu(r)?,
@@ -4115,6 +4399,21 @@ impl App {
                 Act::Exclude => self.s.clip_exclusions.clear(),
                 Act::Retention(images) => self.s.set_retention(images, Retention::default()),
                 Act::Backup => self.s.daily_backup = false,
+                Act::ToolRecovery => {
+                    self.s.tool_recovery = false;
+                    self.clear_session()?;
+                }
+                Act::Trash => {
+                    self.s.trash_days = 0;
+                    self.purge_bin()?
+                }
+                Act::Usage => self.s.disk_limit_mb = 0,
+                Act::Visual => {
+                    self.s.accent = 0;
+                    self.s.font_scale = 100;
+                    self.s.compact_panel = false;
+                }
+                Act::RackFocus => self.s.rack_focus = false,
                 _ => continue,
             }
             any = true
@@ -4139,6 +4438,7 @@ impl App {
             self.s.basket_page = 0;
             self.s.basket_days = 0;
             self.s.basket_view = 1;
+            self.s.use_file_date = false;
             self.s.basket_pending = false;
             self.s.basket_filter = 0;
             self.layout(Some([self.area.x, self.area.y]), false);
@@ -4278,6 +4578,9 @@ impl App {
                         (1, "大图预览 · 鼠标悬停试用", self.s.hover),
                         (2, "左右键拖出与取消…", false),
                         (3, "截图通知与时长…", false),
+                        (6, "多选与叠放 · 展开挂架", false),
+                        (7, "浏览磁盘用量与记录回收站", false),
+                        (8, "选择配色、字号与密度", false),
                         (4, "打开工具箱", false),
                         (5, "不再显示本版提示", false),
                     ],
@@ -4287,6 +4590,19 @@ impl App {
                 }
                 self.s.guide_version = env!("CARGO_PKG_VERSION").into();
                 self.save()?;
+                if k == 6 {
+                    self.open(Page::Rack)?;
+                    self.flash("Ctrl 多选或拖框 · Ctrl+G 叠放");
+                    return Ok(());
+                }
+                if k == 7 {
+                    return self.scan_disk(0);
+                }
+                if k == 8 {
+                    self.ui.preferences = 0;
+                    self.open(Page::Settings)?;
+                    return self.action(Act::Visual);
+                }
                 if k == 4 {
                     return self.open(Page::Tools);
                 }
@@ -4333,7 +4649,11 @@ impl App {
                 self.save()?;
                 self.timer(
                     CLEAN,
-                    if self.s.retention(true).days == 0 && self.s.retention(false).days == 0 { 0 } else { 60000 },
+                    if self.s.retention(true).days == 0 && self.s.retention(false).days == 0 && self.s.trash_days == 0 {
+                        0
+                    } else {
+                        60000
+                    },
                 );
                 records::log(
                     &self.root,
@@ -4410,6 +4730,31 @@ impl App {
         if p == Page::Long {
             return self.scroll_action(a);
         }
+        if a == Act::Visual {
+            self.end_search();
+            self.ui.visual_edit = Some((self.s.accent, self.s.font_scale, self.s.compact_panel));
+            return self.paint();
+        }
+        if let (Act::VisualChoice(n), Some((color, font, compact))) = (a, &mut self.ui.visual_edit) {
+            match n {
+                0..=5 => *color = desk::ACCENTS[n].1,
+                10..=14 => *font = desk::FONT_SCALES[n - 10],
+                20 | 21 => *compact = n == 21,
+                30 => self.ui.visual_edit = Some((0, 100, false)),
+                31 => self.ui.visual_edit = None,
+                32 => {
+                    (self.s.accent, self.s.font_scale, self.s.compact_panel) = (*color, *font, *compact);
+                    self.ui.visual_edit = None;
+                    records::log(
+                        &self.root,
+                        &format!("应用界面外观 字号={} 紧凑={}", self.s.font_scale, self.s.compact_panel),
+                    );
+                    return self.change();
+                }
+                _ => (),
+            }
+            return self.paint();
+        }
         if (self.ui.retention_edit.is_some() && !matches!(a, Act::Quit | Act::Presentation | Act::Go(_)))
             || matches!(a, Act::Retention(_))
         {
@@ -4480,18 +4825,30 @@ impl App {
                         name: format!("挂杆 {}", n + 1),
                         items: vec![],
                         pull_locked: false,
+                        collapsed: false,
                     });
                     self.ui.row = n;
                     self.save()?;
                     self.open(Page::Rack)?;
                 }
             }
+            Act::RackPick(op) => return self.rack_action(op),
             Act::Row(i) => {
+                if self.s.rack().rods[i].collapsed {
+                    self.s.rack_mut().rods[i].collapsed = false;
+                    self.save()?;
+                }
                 self.ui.offset = self.ui.offsets.get(&(self.s.rack().id, i)).copied().unwrap_or(0);
                 self.ui.row = i;
                 self.ui.target = i;
                 self.ui.hovered = None;
                 self.paint()?
+            }
+            Act::NotePreview(i) => {
+                if let Some(item @ Item::Note(_)) = self.ui.list.get(i) {
+                    let value = item.name(&self.s).to_owned();
+                    return self.preview_note(value);
+                }
             }
             Act::EditNote(i) => {
                 if let Some(it @ Item::Note(_)) = self.ui.list.get(i).cloned() {
@@ -4508,25 +4865,36 @@ impl App {
             Act::QuickText => self.quick_text(false)?,
             Act::Plain => self.paste_plain(false)?,
             Act::Sequence => self.next_text(false)?,
-            Act::Find => {
-                self.close();
-                self.ui.quick_find = true;
-                self.ui.kind = 0;
-                self.ui.row_offset = 0;
-                self.ui.page = Page::Search;
-                self.ui.page_size = 6;
-                self.ui.index = 0;
-                self.ui.query.clear();
-                self.ui.category.clear();
-                self.ui.days = 0;
-                self.ui.only_favorites = false;
-                self.ui.refresh(&self.s);
-                self.layout(None, false);
-                topmost(self.h, false)?;
-                self.paint()?;
-                show(self.h, true);
-                self.action(Act::Query)?
+            Act::ToolRecovery => {
+                if !self.s.tool_recovery && !confirm("开启工具工作恢复？关闭主工具箱时保存文字输入到本机，可能包含私人内容。文件和剪贴板工具不会保存。"){return Ok(())}
+                self.s.tool_recovery = !self.s.tool_recovery;
+                if !self.s.tool_recovery {
+                    self.clear_session()?;
+                }
+                records::log(&self.root, &format!("工具工作恢复 启用={}", self.s.tool_recovery));
+                return self.change();
             }
+            Act::RackFocus => {
+                self.s.rack_focus = !self.s.rack_focus;
+                return self.change();
+            }
+            Act::Launcher => return self.launcher(),
+            Act::Launch(i) => return self.launch_entry(i),
+            Act::Minimize => unsafe {
+                ShowWindow(self.h, SW_MINIMIZE);
+            },
+            Act::SendTool => {
+                let selected = self
+                    .ui
+                    .list
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.ui.selected.contains(i))
+                    .map(|(_, it)| it.clone())
+                    .collect();
+                return self.send_items(selected);
+            }
+            Act::Find => return self.open_quick(None),
             Act::Categories => {
                 let mut groups: Vec<_> =
                     self.s.texts.iter().map(|n| n.category.as_str()).filter(|v| !v.is_empty()).collect();
@@ -5109,34 +5477,9 @@ impl App {
                     }
                 }
             }
-            Act::Usage => {
-                let n = self.s.scenes.iter().flat_map(|s| &s.rods).map(|r| r.items.len()).sum::<usize>();
-                let sizes = records::usage(&self.root)?;
-                let size = sizes.iter().sum::<u64>();
-                let info = format!(
-                    "共 {} 个场景，{} 个挂件，{} 张图片，{} 条文字。\n本地数据占用 {:.2} MiB，外部挂件原件不计入。",
-                    self.s.scenes.len(),
-                    n,
-                    self.s.images.len(),
-                    self.s.texts.len(),
-                    size as f64 / 1048576.
-                );
-                let mut info = info;
-                for (k, n) in
-                    ["截图", "导入的图片", "贴图", "每日备份", "更新缓存", "设置及其他"].into_iter().zip(sizes)
-                {
-                    info.push_str(&format!("\n{k}    {:.2} MiB", n as f64 / 1048576.))
-                }
-                unsafe {
-                    MessageBoxW(
-                        self.h,
-                        wide(&info).as_ptr(),
-                        w!("数据占用与统计"),
-                        MB_ICONINFORMATION | MB_OK | MB_TOPMOST,
-                    );
-                }
-                return Ok(());
-            }
+            Act::Usage => return self.scan_disk(0),
+            Act::Trash => return self.scan_disk(9),
+            Act::Disk(_) | Act::DiskRow(_) | Act::DiskPick(_) if p == Page::Storage => return self.disk_action(a),
             Act::Switch(i) => {
                 if i == 25
                     && !self.s.draft_enabled
@@ -5323,7 +5666,7 @@ impl App {
                         (27., 22., 450.)
                     } else {
                         match p {
-                            Page::Settings => (386., 35., 204.),
+                            Page::Settings => (386., 35., 162.),
                             Page::Images => (238., 105., 155.),
                             Page::Texts => (238., 105., 130.),
                             _ => (238., 105., 395.),
@@ -5405,12 +5748,34 @@ impl App {
                         }
                     }
                     Act::Days => {
-                        let items: Vec<_> = [0, 1, 4, 2, 3, 5, 6]
+                        let mut items: Vec<_> = [0, 1, 4, 2, 3, 5, 6]
                             .into_iter()
                             .map(|i| (i as u32 + 1, desk::PERIODS[i], self.ui.days == i))
                             .collect();
+                        if matches!(p, Page::Images | Page::Search) {
+                            items.extend([
+                                (0, "", false),
+                                (20, "按图片加入时间", !self.s.use_file_date),
+                                (21, "按文件修改时间", self.s.use_file_date),
+                            ]);
+                        }
                         let n = popup(self.h, &items);
                         if n == 0 {
+                            return Ok(());
+                        }
+                        if n >= 20 {
+                            let file_date = n == 21;
+                            if self.s.use_file_date != file_date {
+                                self.s.use_file_date = file_date;
+                                self.ui.dates.clear();
+                                self.date_reader = None;
+                                self.ui.pick_month = false;
+                                self.timer(DATES, 0);
+                                self.ui.remember_selection();
+                                self.stop_hover();
+                                self.change()?;
+                                records::log(&self.root, &format!("图片时间依据 文件修改={file_date}"));
+                            }
                             return Ok(());
                         }
                         self.ui.month.clear();
@@ -5648,6 +6013,7 @@ impl App {
                     self.hang_selected(selected)?
                 } else {
                     self.remember(self.s.clone());
+                    storage::remember_removed(&self.root, &self.s, &selected)?;
                     self.s.forget(&selected);
                     self.change()?;
                     self.flash(&format!("已清除 {} 条记录，原件保留", selected.len()))
@@ -5666,40 +6032,7 @@ impl App {
                     .filter(|(i, _)| self.ui.selected.contains(i))
                     .map(|(_, it)| it.clone())
                     .collect();
-                if work.is_empty() {
-                    return Ok(());
-                }
-                let total = work.len();
-                let (tx, rx) = std::sync::mpsc::sync_channel(0);
-                if total > 128 {
-                    self.flash("一次最多钉 128 张，请减少选择");
-                    return Ok(());
-                }
-                if self.pin_worker.as_ref().is_some_and(|job| !job.is_finished()) {
-                    self.flash("上一批贴图正在结束，请稍后重试");
-                    return Ok(());
-                }
-                if let Some(old) = self.pin_worker.take() {
-                    old.join().map_err(|_| io::Error::other("贴图解码未正常结束"))?
-                }
-                self.pin_worker = Some(std::thread::Builder::new().name("pin-images".into()).spawn(move || {
-                    for it in work {
-                        let image = decode_image(it.path().to_owned(), 32768);
-                        if tx.send((it, image)).is_err() {
-                            break;
-                        }
-                    }
-                })?);
-                self.timer(HOVER, 0);
-                self.preview_wanted = None;
-                self.pins.retain(|p| !p.preview);
-                self.pin_batch = Some(rx);
-                self.pin_finished = 0;
-                self.pin_total = total;
-                self.pin_done = 0;
-                self.timer(PIN_BATCH, 30);
-                records::log(&self.root, &format!("批量钉图开始 数量={total}"));
-                self.paint()?
+                return self.start_pin_batch(work);
             }
             Act::Pin => self.paste()?,
             Act::Capture => self.capture(1)?,
@@ -5829,6 +6162,27 @@ impl App {
             }
         }
         self.paint()
+    }
+    /// 首帧就按目标模式呈现，快捷启动不会先闪出搜索历史。
+    fn open_quick(&mut self, launcher: Option<launcher::Launcher>) -> io::Result<()> {
+        self.close();
+        self.ui.quick_find = true;
+        self.ui.launcher = launcher;
+        self.ui.kind = 0;
+        self.ui.row_offset = 0;
+        self.ui.page = Page::Search;
+        self.ui.page_size = 6;
+        self.ui.index = 0;
+        self.ui.query.clear();
+        self.ui.category.clear();
+        self.ui.days = 0;
+        self.ui.only_favorites = false;
+        self.ui.refresh(&self.s);
+        self.layout(None, false);
+        topmost(self.h, false)?;
+        self.paint()?;
+        show(self.h, true);
+        self.action(Act::Query)
     }
     fn end_search(&mut self) {
         self.ui.editing_number = None;
@@ -6124,8 +6478,9 @@ impl App {
         if self.s.presenting {
             return Ok(());
         }
+        self.maintain_bin()?;
         if self.s.retention(false).days == 0 && self.s.retention(true).days == 0 {
-            self.timer(CLEAN, 0);
+            self.timer(CLEAN, if self.s.trash_days > 0 { 3600000 } else { 0 });
             return Ok(());
         }
         if self.ui.page != Page::Hidden
@@ -6144,6 +6499,7 @@ impl App {
         if !expired.is_empty() {
             let images = expired.iter().filter(|it| matches!(it, Item::Image(_))).count();
             self.remember(self.s.clone());
+            storage::remember_removed(&self.root, &self.s, &expired)?;
             self.s.forget(&expired);
             self.save()?;
             for it in &expired {
@@ -6298,7 +6654,9 @@ impl App {
                     self.pending_update = Some((path, release));
                     self.flash("已安排退出时安装，可在检查更新中取消");
                 } else if choice == IDYES {
-                    if self.toolbox.as_ref().is_some_and(|w| w.has_input()) {
+                    if self.toolbox.as_ref().is_some_and(|w| w.has_input())
+                        || self.detached.iter().any(tools::Toolbox::has_input)
+                    {
                         self.ui.update_status = "请先保存工具箱中的内容并关闭工具箱，再安装更新".into();
                         self.paint()?;
                         return Ok(());
@@ -6374,6 +6732,8 @@ impl App {
             17 => self.paste_plain(true)?,
             18 => self.next_text(true)?,
             19 => self.action(Act::Find)?,
+            20 => self.open_tools()?,
+            21 => self.launcher()?,
             _ => self.open(Page::Home)?,
         }
         Ok(())
@@ -6423,6 +6783,9 @@ impl App {
             .pins
             .iter()
             .any(|p| p.scene == scene && p.group == self.group && unsafe { IsWindowVisible(p.hwnd) != 0 });
+        if (1..=3).contains(&n) {
+            self.pending_visibility(n == 1 || n == 3 && !visible)
+        }
         for p in &mut self.pins {
             if p.scene != scene || p.group != self.group || p.preview {
                 continue;
@@ -6736,6 +7099,11 @@ impl App {
                 _ => Act::None,
             };
         }
+        if a == Act::Lock && self.pins[i].preview && self.pins[i].pending_size.is_some() {
+            if let Some(item) = self.pins[i].item.clone() {
+                return self.read_image(item);
+            }
+        }
         if !matches!(a, Act::None | Act::Hide | Act::Close | Act::Destroy | Act::Tool(3 | 4)) {
             self.original_preview(i)?;
         }
@@ -6898,16 +7266,8 @@ impl App {
                 }
             }
             Act::Pin => {
-                let (img, label) = match read_clip(false, true, true) {
-                    Some(Clip::Image(img)) => (img, None),
-                    Some(Clip::Text(s)) => (desk::text_pin(&s)?, Some(s)),
-                    _ => return Ok(()),
-                };
-                let (group, h) = (pin.group, pin.hwnd);
-                self.pin_capacity(&img, group, Some(h), false)?;
-                let pin = &mut self.pins[i];
-                pin.label = label;
-                pin.apply_image(img, true)?
+                let hwnd = pin.hwnd;
+                return self.paste_action(PasteTarget::Replace(hwnd));
             }
             Act::Edit => {
                 pin.fixed();
@@ -6959,7 +7319,8 @@ impl App {
         ed.pointer_image = ed.source.pointer(a);
         ed.pointer = (x - a.x, y - a.y);
         ed.scroll_pick = mode == 15;
-        ed.elements = !ed.scroll_pick && mode != 5;
+        ed.ruler = mode == 78;
+        ed.elements = !ed.scroll_pick && mode != 5 && !ed.ruler;
         if matches!(mode, 2 | 4) {
             ed.area = ed.bounds()
         }
@@ -6984,6 +7345,15 @@ impl App {
             }
         }
         Ok(())
+    }
+    /// 在打开前验证整个工程，损坏文件不会替换当前页面。
+    fn open_project(&mut self) -> io::Result<()> {
+        let Some(path) = choose(false, "rackshot") else { return Ok(()) };
+        let (a, k) = monitor(false);
+        let editor = Editor::open_project(Path::new(&path), a.w, a.h)?;
+        records::log(&self.root, &format!("载入可编辑工程 尺寸={:?}", editor.current_size()));
+        self.close();
+        self.show_editor(editor, a, k)
     }
     fn edit(&mut self, img: Canvas, existing: bool) -> io::Result<()> {
         self.close();
@@ -7123,6 +7493,11 @@ impl App {
             show(self.h, false);
             return Ok(());
         }
+        if self.ed.as_ref().is_some_and(|e| !e.batch.is_empty() && e.dirty())
+            && !confirm("结束批注并放弃本次编辑？已导出的图片副本会保留。")
+        {
+            return Ok(());
+        }
         if self.ed.as_ref().is_some_and(|e| !e.parts.is_empty()) && !confirm("退出会放弃保留的多个选区，确认退出？")
         {
             return Ok(());
@@ -7260,7 +7635,7 @@ impl App {
         if !ed.parts.is_empty() {
             if matches!(a, Act::Save | Act::Copy | Act::Print | Act::Pin | Act::Quick | Act::Tool(9)) {
                 ed.combine(true)?;
-            } else if matches!(a,Act::Scroll|Act::History(_)|Act::Tool(1..=3|5..=8)|Act::Reset) {
+            } else if matches!(a,Act::Scroll|Act::History(_)|Act::Tool(1..=3|5..=8|13|15)|Act::Reset) {
                 self.flash("请先按 U 合并多个选区");
                 return Ok(());
             }
@@ -7328,9 +7703,21 @@ impl App {
                     (21, "提取选区文字    Y", false),
                     (22, "识别表格    Shift+Y", false),
                     (23, "自动遮挡疑似敏感行    Shift+M", false),
+                    (0, "", false),
+                    (36, "将选区发送到工具…", false),
+                    (28, "矩形放大镜", ed.tool == 17),
+                    (29, "椭圆放大镜", ed.tool == 18),
+                    (30, "聚光灯", ed.tool == 19),
+                    (31, "美化背景…", false),
+                    (32, "添加文字水印…", false),
+                    (33, "保存可编辑工程…    Ctrl+Shift+E", false),
+                    (34, "回看编辑步骤…    Ctrl+H", false),
                     (19, "自定义工具栏…", false),
                     (0, "", false),
                 ];
+                if !ed.batch.is_empty() {
+                    options.insert(0, (35, "批量输出标注副本…    Ctrl+Enter", false));
+                }
                 if !ed.editing {
                     options.push((24, "保留此区，继续框选    J", false));
                     if !ed.parts.is_empty() {
@@ -7393,9 +7780,95 @@ impl App {
                     23 => Act::Cover,
                     24 => Act::NextRegion,
                     25 | 26 => Act::Combine(choice == 25),
+                    n @ 28..=30 => Act::Mark(n as usize - 11),
+                    n @ 31..=35 => Act::Tool(n as usize - 18),
+                    36 => Act::SendTool,
                     n @ 40..=72 => editor::bar_action(n as usize - 40, editing),
                     _ => Act::None,
                 });
+            }
+            Act::SendTool => {
+                if ed.area.w < 1 || ed.area.h < 1 || !ed.parts.is_empty() {
+                    self.flash("请先框选一处或合并多个选区");
+                    return Ok(());
+                }
+                let choices = [
+                    (2, "图片工具 · 缩放与旋转", false),
+                    (74, "图片转 Base64", false),
+                    (3, "提取选区文字", false),
+                    (4, "识别选区二维码", false),
+                ];
+                let choice = popup(self.h, &choices);
+                match choice {
+                    3 => return self.edit_action(Act::Ocr),
+                    4 => return self.edit_action(Act::Qr),
+                    2 | 74 => {
+                        if !ed.batch.is_empty() || ed.pin_edit || self.long.is_some() {
+                            self.flash("请先完成贴图、长图或多图批注");
+                            return Ok(());
+                        }
+                        let (w, h) = ed.current_size();
+                        if i64::from(w) * i64::from(h) > 24_000_000 {
+                            return Err(io::Error::other("请缩小选区至 2400 万像素内"));
+                        }
+                        let bytes = ed.export()?.png()?;
+                        if choice == 74 && bytes.len() > 2_950_000 {
+                            self.flash("图片过大，请先缩小后重试");
+                            return Ok(());
+                        }
+                        let note = "将合成后的选区送入工具箱并结束本次编辑？如需继续编辑标注，请先保存工程。";
+                        if ed.dirty() && !confirm(note) {
+                            return Ok(());
+                        }
+                        self.send_crop(choice as usize, bytes)?;
+                        self.close();
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                }
+            }
+            Act::Tool(13..=15 | 17) if ed.area.w < 1 || ed.area.h < 1 => ed.flash = "请先选择区域".into(),
+            Act::Tool(13) if ed.white => ed.flash = "请先退出白板模式".into(),
+            Act::Tool(13) => {
+                let choices = [(1, "晴空蓝", false), (2, "暖杏粉", false), (3, "深海蓝", false), (4, "雾面灰", false)];
+                if let Some(n) = popup(self.h, &choices).checked_sub(1) {
+                    ed.beautify(n as usize)?
+                }
+            }
+            Act::Tool(14) => {
+                let choices = [(1, "右下角 · 白色", false), (2, "右下角 · 深色", false), (3, "居中 · 白色", false)];
+                let Some(n) = popup(self.h, &choices).checked_sub(1) else { return Ok(()) };
+                if let Some(text) = input("水印文字 · 可选中后移动和编辑", &date(now()), false) {
+                    ed.signature(&text, n as usize)?
+                }
+            }
+            Act::Tool(15) => {
+                let warning = concat!(
+                    "工程会保留所选区域遮挡前的底图、标注和插图，其他人可还原内容。",
+                    "只分享脱敏结果请另存 PNG。仍保存工程吗？"
+                );
+                if confirm(warning) {
+                    if let Some(path) = choose(true, "rackshot") {
+                        let path = Path::new(&path);
+                        if !path.extension().is_some_and(|v| v.eq_ignore_ascii_case("rackshot")) {
+                            return Err(io::Error::other("请选择 .rackshot 文件名"));
+                        }
+                        let bytes = ed.project_bytes()?;
+                        tools::save_bytes(path, &bytes)?;
+                        records::log(&self.root, &format!("手动保存可编辑工程 字节={}", bytes.len()));
+                        ed.flash = "工程已保存 · 可在工具箱重新打开".into();
+                    }
+                }
+            }
+            Act::Tool(16) => ed.timeline(self.h),
+            Act::Tool(17) if !ed.batch.is_empty() => {
+                let stamp = ed.stamp()?;
+                let paths = ed.batch.clone();
+                let caution = "请逐张核对遮挡效果再分享。";
+                if confirm(&format!("将当前标注按相对位置应用到 {} 张完整原图，另存为 PNG。{caution}", paths.len()))
+                {
+                    return self.start_files(paths, files::Task::Stamp(stamp));
+                }
             }
             Act::Tool(1) => ed.preview_effect(5)?,
             Act::Tool(2) => ed.preview_effect(8)?,
@@ -7948,6 +8421,13 @@ impl App {
     }
     fn key(&mut self, k: usize) -> io::Result<()> {
         self.cancel_copy();
+        if self.ui.visual_edit.is_some() {
+            return match k {
+                27 => self.action(Act::VisualChoice(31)),
+                13 => self.action(Act::VisualChoice(32)),
+                _ => Ok(()),
+            };
+        }
         if self.ui.retention_edit.is_some() {
             return if k == 27 { self.edit_retention(Act::CancelRetention) } else { Ok(()) };
         }
@@ -7996,6 +8476,38 @@ impl App {
         }
         let ctrl = unsafe { GetKeyState(17) < 0 };
         let shift = unsafe { GetKeyState(16) < 0 };
+        if self.ui.page == Page::Rack {
+            if k == 27 && (self.ui.marquee.is_some() || !self.ui.rack_selection.is_empty()) {
+                self.ui.marquee = None;
+                self.ui.rack_selection.clear();
+                self.down = None;
+                release_mouse();
+                return self.paint();
+            }
+            if ctrl && k == 65 {
+                if self.s.rack().rods[self.ui.row].collapsed {
+                    self.s.rack_mut().rods[self.ui.row].collapsed = false;
+                    self.save()?
+                }
+                self.ui.rack_selection = self.s.rack().rods[self.ui.row].items.iter().cloned().collect();
+                self.stop_hover();
+                return self.paint();
+            }
+            if ctrl && k == 75 {
+                return self.launcher();
+            }
+            if !self.ui.rack_selection.is_empty() {
+                if ctrl && k == 67 {
+                    return self.rack_action(1);
+                }
+                if ctrl && k == 71 {
+                    return self.rack_action(if shift { 7 } else { 3 });
+                }
+                if k == 46 {
+                    return self.rack_action(4);
+                }
+            }
+        }
         if let Some(ed) = self.ed.as_mut().filter(|e| e.previewing()) {
             if matches!(k, 13 | 27) {
                 self.down = None;
@@ -8042,6 +8554,18 @@ impl App {
             return Ok(());
         }
         if let Some(ed) = &mut self.ed {
+            if ed.ruler {
+                if (ctrl && k == 67 || k == 13) && ed.measuring.is_some() {
+                    let value = ed.measure_label();
+                    let ok = copy_text(self.h, &value);
+                    if ok {
+                        self.notified = unsafe { GetClipboardSequenceNumber() };
+                        self.close()
+                    }
+                    self.notice_copy(ok, false)
+                }
+                return Ok(());
+            }
             // 放大镜在按住左键框选时仍会跟随光标。取色只读冻结底图，不能被拖动保护拦截。
             if !ctrl && k == 67 && !ed.comparing {
                 let Some((col, value)) = ed.sampled_color(shift) else {
@@ -8081,6 +8605,15 @@ impl App {
                     ed.lens = false;
                 }
                 return self.paint();
+            }
+            if ctrl && k == 13 && !ed.batch.is_empty() {
+                return self.edit_action(Act::Tool(17));
+            }
+            if ctrl && shift && k == 69 {
+                return self.edit_action(Act::Tool(15));
+            }
+            if ctrl && k == 72 {
+                return self.edit_action(Act::Tool(16));
             }
             if k == 13 && ed.finish_line() {
                 return self.paint();
@@ -8128,10 +8661,7 @@ impl App {
                 return self.edit_action(Act::Tool(9));
             }
             if ctrl && k == 86 {
-                if let Some(Clip::Image(img)) = read_clip(false, true, false) {
-                    ed.insert(img);
-                    return self.paint();
-                }
+                return self.paste_action(PasteTarget::Insert);
             }
             if ctrl && k == 79 {
                 return self.edit_action(Act::Tool(4));
@@ -8223,6 +8753,24 @@ impl App {
                 _ => Act::None,
             });
         }
+        if let Some(panel) = &mut self.ui.launcher {
+            if matches!(k, 38 | 40) {
+                panel.cursor = panel
+                    .cursor
+                    .saturating_add_signed(if k == 38 { -1 } else { 1 })
+                    .min(panel.rows.len().saturating_sub(1));
+                self.ui.hot = Act::None;
+                return self.paint();
+            }
+            let i = panel.cursor;
+            if k == 13 {
+                return self.launch_entry(i);
+            }
+            return Ok(());
+        }
+        if ctrl && k == 75 && self.ui.page.is_panel() {
+            return self.launcher();
+        }
         if self.ui.page == Page::Home && ctrl && k == 70 {
             return self.action(Act::Find);
         }
@@ -8275,6 +8823,9 @@ impl App {
                     }
                     self.ui.focus = i;
                     return self.paint();
+                }
+                if k == 32 && !self.ui.quick_find && matches!(self.ui.list.get(self.ui.focus), Some(Item::Note(_))) {
+                    return self.action(Act::NotePreview(self.ui.focus));
                 }
                 if k == 32 && !self.ui.quick_find {
                     return self.action(Act::Select(self.ui.focus));
@@ -8336,6 +8887,7 @@ impl App {
             self.end_drag();
             return self.paint();
         };
+        let multiple = self.ui.rack_selection.contains(&item) && self.ui.rack_selection.len() > 1;
         let right = self.ui.drag_right;
         let action = if self.s.drag_out { self.s.drag_actions[usize::from(right)] } else { 3 };
         let width = (self.area.w as f32 / self.dpi).round() as i32;
@@ -8355,6 +8907,7 @@ impl App {
                 // Shell 内部运行自己的消息循环，保留独立取消区直到它结束。
                 let (zone, k) = screen(px, py, true);
                 let strip = rect(self.area.x, self.area.y, self.area.w, (limit as f32 * self.dpi).ceil() as i32);
+                let selected = if multiple { self.picked_rack() } else { vec![item.clone()] };
                 self.end_drag();
                 self.close();
                 let mut c = Canvas::new((236. * k) as i32, (46. * k) as i32)?;
@@ -8366,13 +8919,26 @@ impl App {
                 c.present(self.tip, tx, ty, 255)?;
                 show(self.tip, false);
                 let cancel = rect(tx, ty, c.w, c.h);
-                let sent = match &item {
-                    Item::Image(p) | Item::File(p) => drag_out(p, right, Some((strip, cancel))),
-                    _ => transfer::drag_text(item.name(&self.s), matches!(item, Item::Link(_)), right, (strip, cancel)),
+                let sent = match &selected[..] {
+                    [Item::Image(p) | Item::File(p)] => drag_out(p, right, Some((strip, cancel))),
+                    _ => {
+                        let paths = if selected.iter().all(|it| matches!(it, Item::Image(_) | Item::File(_))) {
+                            selected.iter().map(Item::path).collect::<Vec<_>>()
+                        } else {
+                            vec![]
+                        };
+                        transfer::drag_selection(
+                            &self.text_for(&selected),
+                            &paths,
+                            matches!(&selected[..], [Item::Link(_)]),
+                            right,
+                            (strip, cancel),
+                        )
+                    }
                 };
                 hide(self.tip);
                 if matches!(sent, Ok(true)) {
-                    self.used(&item)?
+                    self.used_set(&selected)?
                 } else {
                     self.open(Page::Rack)?
                 }
@@ -8424,6 +8990,29 @@ impl App {
         if on_cancel || came_back || right && !outside {
             return self.paint();
         }
+        let items = if multiple { self.picked_rack() } else { vec![item.clone()] };
+        if !outside {
+            match hit(&self.ui.hits, x, y) {
+                Act::Go(target @ (Page::Images | Page::Texts)) => return self.unmount_set(&items, Some(target)),
+                Act::Go(Page::Tools) => return self.send_items(items),
+                _ => {}
+            }
+        }
+        if outside && multiple {
+            if action == 2 {
+                self.copy_rack(&items)?
+            } else if action == 1 {
+                if items.iter().all(|it| matches!(it, Item::Image(_))) {
+                    return self.start_pin_batch(items);
+                }
+                let text = self.text_for(&items);
+                self.pin(desk::text_pin(&text)?, Some(text), None, false)?;
+                self.place_last_pin(px, py);
+                self.used_set(&items)?;
+                self.close()
+            }
+            return self.paint();
+        }
         if outside {
             if let Item::Image(path) = &item {
                 if matches!(action, 1 | 2) {
@@ -8465,24 +9054,12 @@ impl App {
             }
             records::log(&self.root, &format!("挂件拖出 右键={right} 动作={action}"));
         } else if let Some(to) = self.ui.row_at(&self.s, x, y, width) {
-            let slot = self.ui.slot(to, x, Some((row, index)));
-            if (row, index) != (to, slot) {
-                let prior = self.s.clone();
-                if self.s.rack_mut().place(item, to, slot) {
-                    self.remember(prior);
-                    self.ui.row = to;
-                    self.ui.target = to;
-                    self.ui.offset = self.ui.offsets.get(&(self.s.rack().id, to)).copied().unwrap_or(0);
-                    self.save()?
-                } else {
-                    self.flash("目标杆已满")
-                }
-            }
+            return self.move_cards(&items, to, Some(x));
         }
         self.paint()
     }
     fn mouse(&mut self, m: &MSG, x: i32, y: i32) -> io::Result<()> {
-        if self.ui.retention_edit.is_some() {
+        if self.ui.retention_edit.is_some() || self.ui.visual_edit.is_some() {
             let a = hit(&self.ui.hits, x, y);
             match m.message {
                 WM_MOUSEMOVE if a != self.ui.hot => {
@@ -8498,12 +9075,19 @@ impl App {
                 WM_LBUTTONUP => {
                     release_mouse();
                     if self.down.take().is_some_and(|(start, ..)| start == a) {
-                        self.edit_retention(a)?;
+                        if self.ui.visual_edit.is_some() {
+                            self.action(a)?
+                        } else {
+                            self.edit_retention(a)?
+                        }
                     }
                 }
                 _ => {}
             }
             return Ok(());
+        }
+        if self.ui.page == Page::Storage && m.message == WM_MOUSEWHEEL {
+            return self.disk_action(Act::Disk(if (m.wParam >> 16) as i16 > 0 { 65 } else { 66 }));
         }
         if self.ui.page == Page::Pins && m.message == WM_MOUSEWHEEL {
             return self.pin_panel_action(Act::PinOp(if (m.wParam >> 16) as i16 > 0 { 5 } else { 6 }));
@@ -8538,6 +9122,72 @@ impl App {
             self.ui.hot = Act::None;
         }
         if page == Page::Rack {
+            let ctrl = pressed(17) || m.wParam & 8 != 0;
+            let shift = pressed(16) || m.wParam & 4 != 0;
+            if self.ui.marquee.is_some() {
+                if let Some((_, sx, sy, _)) = self.down {
+                    let r = Area::between((sx, sy), (x, y));
+                    match m.message {
+                        WM_MOUSEMOVE => {
+                            self.ui.marquee = Some(r);
+                            self.animate()
+                        }
+                        WM_LBUTTONUP | WM_RBUTTONDOWN => {
+                            self.ui.marquee = None;
+                            self.down = None;
+                            release_mouse();
+                            if m.message == WM_LBUTTONUP {
+                                self.select_rect(r)
+                            }
+                            self.paint()?
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.ui.marquee = None
+                }
+                return Ok(());
+            }
+            if m.message == WM_LBUTTONDOWN {
+                if ctrl || shift {
+                    match a {
+                        Act::Card(row, i) | Act::Clip(row, i) | Act::Remove(row, i) => {
+                            return self.pick_card(row, i, shift)
+                        }
+                        Act::None => {
+                            self.stop_hover();
+                            self.ui.hovered = None;
+                            self.down = Some((Act::None, x, y, Instant::now()));
+                            self.ui.marquee = Some(rect(x, y, 0, 0));
+                            unsafe {
+                                SetCapture(self.h);
+                            }
+                            return self.paint();
+                        }
+                        _ => (),
+                    }
+                }
+                if !self.ui.rack_selection.is_empty() {
+                    match a {
+                        Act::None => {
+                            self.ui.rack_selection.clear();
+                            self.ui.anchor_item = None;
+                            return self.paint();
+                        }
+                        Act::Card(rr, i) | Act::Clip(rr, i)
+                            if !self.ui.rack_selection.contains(&self.s.rack().rods[rr].items[i]) =>
+                        {
+                            self.ui.rack_selection.clear()
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if m.message == WM_MOUSEWHEEL && self.ui.fan.is_some_and(|(r, _, _)| r.hit(x, y)) {
+                self.ui.fan_page =
+                    self.ui.fan_page.saturating_add_signed(if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 });
+                return self.paint();
+            }
             if m.message == WM_RBUTTONDOWN {
                 self.cancel_right = false
             }
@@ -8703,6 +9353,10 @@ impl App {
                         | Act::Appearance
                         | Act::Sensitive
                         | Act::Backup
+                        | Act::Visual
+                        | Act::ToolRecovery
+                        | Act::Trash
+                        | Act::RackFocus
                         | Act::Customize
                         | Act::ShotTime
                         | Act::HoverTime
@@ -8916,6 +9570,35 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(ed) = self.ed.as_mut().filter(|e| e.ruler) {
+            let pt = (x.clamp(0, ed.source.w - 1), y.clamp(0, ed.source.h - 1));
+            ed.pointer = pt;
+            match m.message {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    ed.measuring = Some((pt, pt));
+                    self.down = Some((Act::None, x, y, Instant::now()));
+                    unsafe {
+                        SetCapture(self.h);
+                    }
+                }
+                WM_MOUSEMOVE | WM_LBUTTONUP => {
+                    if let Some((_, sx, sy, _)) = self.down {
+                        ed.measuring = Some(((sx, sy), pt))
+                    }
+                    if m.message == WM_LBUTTONUP {
+                        self.down = None;
+                        release_mouse()
+                    }
+                }
+                WM_RBUTTONUP => {
+                    self.close();
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+            self.animate();
+            return Ok(());
+        }
         if self.ed.as_ref().is_some_and(|e| e.comparing && !e.previewing()) && m.message != WM_LBUTTONUP {
             return Ok(());
         }
@@ -8961,7 +9644,12 @@ impl App {
                 let w = (self.area.w as f32 / self.dpi) as i32;
                 if page == Page::Rack && a == Act::None {
                     if let Some(i) = self.ui.row_at(&self.s, x, y, w) {
-                        if !self.s.rack().rods[i].pull_locked && !self.s.rack().rods[i].items.is_empty() {
+                        if !self.s.rack().rods[i].collapsed
+                            && !self.s.rack().rods[i].pull_locked
+                            && !self.s.rack().rods[i].items.is_empty()
+                            && self.ui.rack_selection.is_empty()
+                            && (!self.s.rack_focus || self.ui.row == i)
+                        {
                             self.ui.row = i;
                             self.ui.offset = self.ui.offsets.get(&(self.s.rack().id, i)).copied().unwrap_or(0);
                             self.ui.anchor = x as f32 / w as f32;
@@ -9056,7 +9744,7 @@ impl App {
 
                 // 悬停优先选中看得见的挂件。拖拽时仍由 row_at 按绳线找目标杆，允许穿过前景图投放。
                 let row = match (page, a) {
-                    (Page::Rack, Act::Card(r, _) | Act::Clip(r, _)) => Some(r),
+                    (Page::Rack, Act::Card(r, _) | Act::Clip(r, _) | Act::Fan(r, _)) => Some(r),
                     (Page::Rack, _) => self.ui.row_at(&self.s, x, y, (self.area.w as f32 / self.dpi) as i32),
                     _ => None,
                 };
@@ -9077,6 +9765,14 @@ impl App {
                         && !matches!(self.ui.hot, Act::Theme(_))
                         && !matches!(a, Act::Theme(_));
                     self.ui.hot = a;
+                    // 快速搜索与完整搜索的键盘操作跟随高亮行，离开行后也保留这个选择。
+                    if page == Page::Search {
+                        if let Act::Entry(i) = a {
+                            self.ui.focus = i;
+                        } else if let (Act::Launch(i), Some(panel)) = (a, &mut self.ui.launcher) {
+                            panel.cursor = i;
+                        }
+                    }
                     if matches!(page, Page::Images | Page::Search | Page::Home) {
                         self.hovered_since = Instant::now();
                         self.preview_wanted = None;
@@ -9106,14 +9802,17 @@ impl App {
                             self.ui.swing = 1.;
                         }
                         self.ui.hovered = match a {
-                            Act::Card(r, i) | Act::Clip(r, i) | Act::Remove(r, i) => Some((r, i)),
+                            Act::Card(r, i) | Act::Clip(r, i) | Act::Remove(r, i) | Act::Fan(r, i) => Some((r, i)),
                             _ => None,
                         };
                         self.hovered_since = Instant::now();
                         self.preview_wanted = None;
                         self.timer(
                             HOVER,
-                            if self.s.hover && matches!(a, Act::Card(..) | Act::Clip(..)) {
+                            if self.s.hover
+                                && self.ui.rack_selection.is_empty()
+                                && matches!(a, Act::Card(..) | Act::Clip(..))
+                            {
                                 if self.pins.iter().any(|p| p.preview) {
                                     (self.s.hover_delay / 2).max(1)
                                 } else {
@@ -9142,7 +9841,7 @@ impl App {
                     self.frame_pending = false;
                     self.ui.pull = stretch(self.s.theme, (y - sy) as f32);
                     let row = self.ui.row;
-                    if y - sy >= 180 {
+                    if y - sy >= 180 && !self.s.rack().rods[row].collapsed {
                         // 快速拖出后直接松手时，最后一帧可能仍待提交，先按释放点生成快照。
                         self.paint()?;
                         let items = self.s.rack().rods[row].items.clone();
@@ -9204,17 +9903,16 @@ impl App {
                     return Ok(());
                 }
                 if a == start {
+                    if !self.ui.rack_selection.is_empty() {
+                        if let Act::Card(r, i) | Act::Clip(r, i) = a {
+                            return self.pick_card(r, i, false);
+                        }
+                    }
                     if let Act::Card(r, i) = a {
                         let it = &self.s.rack().rods[r].items[i];
                         if self.s.long_press && time.elapsed().as_millis() > 560 && matches!(it, Item::Image(_)) {
                             let file = it.path().to_owned();
-                            self.edit(Canvas::load(&file, 32768)?, true)?;
-                            self.edit_file = Some(file);
-                            if let Some(ed) = &mut self.ed {
-                                ed.file_mode = true
-                            }
-                            self.paint()?;
-                            return Ok(());
+                            return self.load_photo(&file, files::Photo::Edit);
                         }
                     }
                     if self.defer_click(a) {
@@ -9270,13 +9968,16 @@ impl App {
                         return Ok(());
                     }
                     if page == Page::Images && (pressed(17) || m.wParam & 8 != 0) {
-                        let mode = (self.s.basket_view.min(2) as i32 - d).clamp(0, 2);
+                        let base = if self.s.basket_view >= 4 { 4 } else { 0 };
+                        let mode = (self.s.basket_view as i32 - d).clamp(base, base + 2);
                         return self.set_basket_view(mode as usize);
                     }
                     let cols = if page == Page::Images { desk::GRID_COLS[self.s.basket_view] } else { 1 };
                     self.ui.scroll_list(d, cols);
                     self.stop_hover();
                     self.paint()?
+                } else if self.ui.launcher.is_some() {
+                    return self.key(if d > 0 { 40 } else { 38 });
                 } else if self.ui.quick_find || page == Page::Settings && !self.ui.query.is_empty() {
                     self.action(if d == 1 { Act::Next } else { Act::Prev })?
                 } else if let Some(ed) = &mut self.ed {
@@ -9336,16 +10037,12 @@ impl App {
                 self.dismiss_shot();
                 let it = Item::Image(file.clone());
                 match a {
+                    Act::SendTool => self.send_items(vec![it])?,
                     Act::Ocr => self.extract_text(file)?,
                     Act::Qr => self.qr_file(file)?,
                     Act::Copy => self.copy(&it)?,
                     Act::Pin => self.pin_item(it, false)?,
-                    Act::Edit => {
-                        self.edit(Canvas::load(&file, 32768)?, true)?;
-                        self.edit_file = Some(file);
-                        self.ed.as_mut().unwrap().file_mode = true;
-                        self.paint()?
-                    }
+                    Act::Edit => self.load_photo(&file, files::Photo::Edit)?,
                     Act::Save => {
                         if let Some(dest) = choose(true, "png") {
                             Canvas::load(&file, 32768)?.save_copy(Path::new(&dest), Some(&file))?
@@ -9356,6 +10053,9 @@ impl App {
                 }
             }
             return Ok(true);
+        }
+        if self.detached.iter().any(|win| win.owns(m.hwnd)) {
+            return self.detached_event(m);
         }
         if self.toolbox.as_ref().is_some_and(|win| win.owns(m.hwnd)) {
             return self.tool_event(m);
@@ -9393,7 +10093,7 @@ impl App {
                 if m.wParam == 27 {
                     self.ui.query.clear();
                     self.ui.refresh(&self.s)
-                } else if !self.ui.list.is_empty() {
+                } else if !self.ui.list.is_empty() || self.ui.launcher.is_some() {
                     self.key(m.wParam)?
                 }
                 self.paint()?;
@@ -9463,6 +10163,8 @@ impl App {
                 }
                 if matches!(msg, WM_LBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_RBUTTONUP)
                     && self.pins[i].pending_size.is_some()
+                    && !(msg == WM_LBUTTONDOWN
+                        && matches!(hit(&self.pins[i].hits, x, y), Act::Lock | Act::Close | Act::Hide | Act::PinMenu))
                 {
                     if let Err(e) = self.original_preview(i) {
                         self.pins.remove(i);
@@ -9621,8 +10323,12 @@ impl App {
                 OCR => self.poll_ocr()?,
                 QR => self.poll_qr()?,
                 FILE_RESULT => self.poll_files()?,
+                PASTE_READY => self.finish_paste()?,
+                RESTORE_PIN => self.restore_next_pin()?,
                 SELECTION_OCR => self.poll_selection()?,
                 CLEAN => self.clean_history()?,
+                QUOTA => self.check_quota()?,
+                QUOTA_DONE => self.quota_done()?,
                 DAILY => {
                     self.timer(DAILY, if self.s.daily_backup { 3600000 } else { 0 });
                     if self.s.daily_backup {
@@ -9695,8 +10401,8 @@ impl App {
                 } else if self.long.is_some() {
                     // 用户将 F7/F8 绑定到其他入口时，长图会话仍然接收暂停和完成。
                     let id = match (m.wParam, m.lParam as u32 & 15, (m.lParam as u32) >> 16) {
-                        (8..=27 | 40..=47, 0, 118) => 7,
-                        (8..=27 | 40..=47, 0, 119) => 6,
+                        (8..=29 | 40..=47, 0, 118) => 7,
+                        (8..=29 | 40..=47, 0, 119) => 6,
                         _ => m.wParam,
                     };
                     if self.ed.is_some() {
@@ -9799,6 +10505,7 @@ impl App {
                 }
                 if self.down.is_some() && unsafe { GetCapture() } != self.h {
                     self.down = None;
+                    self.ui.marquee = None;
                     if let Some(ed) = &mut self.ed {
                         ed.bar_drag = None;
                         ed.cancel_drag()
@@ -9826,6 +10533,17 @@ impl App {
                     self.notified = unsafe { GetClipboardSequenceNumber() };
                 } else if self.s.collect_image || self.s.collect_text {
                     self.timer(DEFER, 120)
+                }
+            }
+            PANEL_ACTIVATED | PANEL_DEACTIVATED if self.theme_rack.is_some() => {
+                // 快速切换时只按处理消息时的焦点更新，避免过期的激活消息让预览闪回。
+                if let Some(h) = self.theme_rack {
+                    if !self.panel_active() {
+                        self.ui.hot = Act::None;
+                        hide(h);
+                    } else if unsafe { IsWindowVisible(h) == 0 } {
+                        self.paint()?;
+                    }
                 }
             }
             PANEL_DEACTIVATED if self.ui.page == Page::Search => {
@@ -9924,7 +10642,9 @@ impl App {
                     && self.ed.is_none()
                     && self.recycling.is_none()
                     && self.file_job.is_none()
+                    && self.paste_job.is_none()
                     && !self.toolbox.as_ref().is_some_and(|w| w.has_input())
+                    && !self.detached.iter().any(tools::Toolbox::has_input)
                 {
                     if self.pins_dirty {
                         self.save_pins();

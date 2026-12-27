@@ -33,7 +33,10 @@ cargo test --locked --bin ClothesRack
 | [src/update.rs](src/update.rs)、[src/setup.rs](src/setup.rs)、[tools/pack.rs](tools/pack.rs) | 更新检查、安装回滚、封装 EXE 和资源 |
 | [src/files.rs](src/files.rs)、[src/tools.rs](src/tools.rs) | 批量输出、图片对比、迁移与本机工具箱 |
 | [src/organize.rs](src/organize.rs)、[src/lang.rs](src/lang.rs) | 规则和临时挂载、场景、演示与中英文界面 |
-| [src/verify.rs](src/verify.rs) | 独立桌面和非交互窗口站的合成验收 |
+| [src/storage.rs](src/storage.rs)、[src/launcher.rs](src/launcher.rs) | 存储统计、记录回收站、启动搜索和建议 |
+| [src/editor/project.rs](src/editor/project.rs) | 可编辑选区、标注投影、批注副本与屏幕尺子 |
+| [src/tools](src/tools) | 离线转换、批量文件、工具标签、会话和图标 |
+| [src/verify.rs](src/verify.rs)、[src/verify/plus.rs](src/verify/plus.rs) | 独立桌面和非交互窗口站的合成验收 |
 
 ## 验证改动
 
@@ -59,6 +62,9 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 | --- | --- |
 | `--ocr-test` | 合成图片的文字识别和检索，需要本机中文 OCR 语言包 |
 | `--scroll-test` | 隔离滚动控件和长图拼接 |
+| `--plus-test` | 挂架多选、快捷启动、存储与恢复、截图工程、批注、确认框回车取消、瀑布流与加载 |
+| `--tools-test` | 工具页面、文件预览、标签、独立工具窗口、会话超限保护、连续重绘倒计时和表格往返 |
+| `--tools-stress` | 多轮开关工具箱、切换和取消任务 |
 | `--stress` | 216 轮窗口、挂架和预览操作 |
 | `--public-test` | **会联网**。专测公开发布页、同版本摘要附件和断点续传，无需 GitHub CLI，不执行安装 |
 | `--update-test` | **会联网**。模拟旧版本，读取 GitHub 发布、分段下载和验证安装器，不执行安装 |
