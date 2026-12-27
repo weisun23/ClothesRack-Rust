@@ -9,7 +9,7 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
 // 主题编号已随配置和迁移包持久化，按末尾追加，展示顺序由外观页单独控制。
-pub const MATERIALS: [(&str, &str); 16] = [
+pub const MATERIALS: [(&str, &str); 17] = [
     ("classic", "经典银灰"),
     ("linen", "棉麻木夹"),
     ("porcelain", "奶白轻盈"),
@@ -26,7 +26,10 @@ pub const MATERIALS: [(&str, &str); 16] = [
     ("sakura", "樱花藤蔓"),
     ("marine", "海盐编绳"),
     ("starlight", "月夜星河"),
+    ("spring", "新春纳福"),
 ];
+/// 春节绳线沿用普通柔性挂点，编号在已有材质后追加。
+pub const SPRING: usize = 16;
 pub const MAX_ROPES: usize = 8;
 pub const CAPACITY: usize = 50;
 
@@ -1937,6 +1940,7 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
         13 => 155.,
         14 => 180.,
         15 => 130.,
+        SPRING => 150.,
         _ => 200.,
     };
     limit * (1. - (-dy.max(0.) / 220.).exp())
@@ -2388,6 +2392,19 @@ mod tests {
         let settings = upgraded.with_preferences(old.preferences()).unwrap();
         assert!(!settings.toolbox);
         assert_eq!(settings.favorite_tools, [18, 24, 60]);
+    }
+    #[test]
+    fn spring_theme_preserves_prior_selections_and_preference_round_trip() {
+        for theme in 0..MATERIALS.len() {
+            let mut s = State { theme, ..State::default() };
+            s.validate().unwrap();
+            let imported = State::default().with_preferences(s.preferences()).unwrap();
+            assert_eq!(imported.theme, theme);
+        }
+        assert_eq!(MATERIALS[SPRING], ("spring", "新春纳福"));
+        assert_eq!(State::default().theme, 0);
+        let mut invalid = State { theme: MATERIALS.len(), ..State::default() };
+        assert!(invalid.validate().is_err());
     }
     #[test]
     fn motion() {

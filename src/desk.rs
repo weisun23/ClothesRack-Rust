@@ -556,7 +556,9 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::Number(3 | 4) => "缩略图尺寸 图片大小",
             Act::Number(5) => "多杆行距 绳子间隔 紧凑",
             Act::Number(6) => "透明度",
-            Act::Go(Page::Themes) => "绳子 晾衣杆 主题 颜色 粗细 弧度 星星 夹子 纹理 编织 光面",
+            Act::Go(Page::Themes) => {
+                "绳子 晾衣杆 主题 颜色 粗细 弧度 星星 夹子 纹理 编织 光面 春节 过年 红绳 灯笼 福字 新年 lantern"
+            }
             Act::Switch(25) | Act::RecoverDraft => "崩溃 恢复截图 草稿 隐私",
             Act::Switch(26 | 27) => "隐藏 快捷操作 隐私 首页预览",
             Act::Exclude => "黑名单 进程 排除应用 不收集 剪贴板",
@@ -759,7 +761,7 @@ pub struct Ui {
 /// 每套样式的深色用于杆名与计数，浅色只作为细节强调，浅色桌面也保留文字对比度。
 const ACCENT: [u32; MATERIALS.len()] = [
     0xff385577, 0xff855229, 0xff785847, 0xff656097, 0xff324050, 0xff7a462c, 0xff3e5f78, 0xff6553a1, 0xff316484,
-    0xff206d6a, 0xff5c3829, 0xff32596d, 0xff895021, 0xff944361, 0xff126071, 0xff4f4387,
+    0xff206d6a, 0xff5c3829, 0xff32596d, 0xff895021, 0xff944361, 0xff126071, 0xff4f4387, 0xffb51d2d,
 ];
 const CLIPS: [u32; 6] = [0xffd9938f, 0xffedc76f, 0xff9ab997, 0xff8aaaca, 0xffc0a4ce, 0xffdea677];
 const RAIN: [u32; 7] = [0xfffc637a, 0xffff965a, 0xffffd458, 0xff65cf9b, 0xff4bbdee, 0xff687aec, 0xffb38aee];
@@ -937,6 +939,7 @@ fn tint(color: u32, alpha: u32) -> u32 {
 /// 编股的切口跟着绳线斜率走，斜面用浅色纤维收边。单色棉麻与双色航海绳复用同一套绞合轮廓。
 fn braid(c: &mut Canvas, path: &[PointF], id: usize, size: f32, mini: bool) {
     let navy = id == 14;
+    let spring = id == SPRING;
     let width = path.last().unwrap().X - path[0].X;
     let pitch = if mini {
         5.5
@@ -955,6 +958,17 @@ fn braid(c: &mut Canvas, path: &[PointF], id: usize, size: f32, mini: bool) {
     for i in 0..(width / pitch).ceil() as i32 {
         let x = i as f32 * pitch;
         let edge = |u: f32, v| surface(x + pitch * u, v);
+        if spring {
+            // 成对的金丝绕过朱红绳股，随绳线的实际切线变化。
+            let gold = i % 4 == 0;
+            let seam = [edge(0., -0.41), edge(0.12, -0.2), edge(0.38, 0.12), edge(0.76, 0.42)];
+            c.strand(&seam, if mini { 0.7 } else { 1.3 }, if gold { 0xffffbf51 } else { 0x99500819 });
+            if !mini {
+                let shine = [edge(0.21, -0.39), edge(0.31, -0.2), edge(0.55, 0.09), edge(0.92, 0.37)];
+                c.strand(&shine, 1., if gold { 0xffffeba0 } else { 0x99ff8871 });
+            }
+            continue;
+        }
         if navy && i % 2 == 0 {
             c.polygon(
                 &[
@@ -985,7 +999,158 @@ fn braid(c: &mut Canvas, path: &[PointF], id: usize, size: f32, mini: bool) {
     }
 }
 
-/// 灯串、樱花与星月只沿前景绳布置，不额外开定时器。缩略样卡采用相同的挂点和配色。
+/// 灯笼和流苏共用绳上挂点，仅在大灯笼里烫印福字。
+fn spring_lantern(c: &mut Canvas, x: i32, hook: i32, scale: f32, long: bool, sway: f32) {
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    let y = hook + px(if long { 39 } else { 33 });
+    let at = |dx: i32, dy: i32, w: i32, h: i32| rect(x + px(dx), y + px(dy), px(w).max(1), px(h).max(1));
+    let knot = rect(x - px(3), hook - px(4), px(6), px(9));
+    c.rounded(knot, 3, 0xff8b3614);
+    c.rounded(knot.inset(1), 2, 0xffffcd63);
+    c.stroke(&[(x, hook + px(4)), (x, y - px(16))], 2.4 * scale, 0xff99202a);
+    c.rounded(at(-3, -26, 6, 6), 3, 0xffb86a23);
+    c.rounded(at(-2, -26, 4, 4), 2, 0xffffd66c);
+    if scale >= 0.78 {
+        // 极淡的暖光只围绕大灯笼，微缩挂件和深色桌面都不会出现一整条亮带。
+        for (pad, alpha) in [(12, 7), (7, 13), (3, 25)] {
+            c.rounded(at(-24 - pad, -18 - pad, 48 + pad * 2, 37 + pad * 2), px(18 + pad), tint(0xffff9327, alpha));
+        }
+    }
+    c.rounded(at(-23, -15, 48, 37), px(18), 0x302e090d);
+    // 纸皮从边缘的深朱红过渡到中心的暖光，金色弧线沿灯骨收向两端。
+    c.rounded(at(-24, -18, 48, 37), px(18), 0xff981427);
+    c.rounded(at(-23, -17, 46, 34), px(17), 0xffce1626);
+    c.rounded(at(-19, -17, 38, 32), px(16), 0xffed2922);
+    c.rounded(at(-15, -15, 30, 27), px(14), 0xffff4b26);
+    c.rounded(at(-10, -12, 20, 21), px(10), 0x6bff973b);
+    for side in [-1, 1] {
+        let p = |u: i32, v: i32| PointF { X: (x + side * px(u)) as f32, Y: (y + px(v)) as f32 };
+        for width in [12, 19] {
+            c.strand(
+                &[p(7, -16), p(width - 3, -12), p(width, -6), p(width, 0), p(width, 6), p(width - 3, 12), p(7, 16)],
+                scale.max(0.8),
+                0xb6ffbb54,
+            );
+        }
+    }
+    c.rounded(at(-14, -14, 8, 3), 2, 0x81fff5bd);
+    for dy in [-21, 16] {
+        c.rounded(at(-11, dy, 22, 6), 2, 0xff9e461c);
+        c.rounded(at(-10, dy, 20, 4), 2, 0xffe89d31);
+        c.fill(at(-8, dy, 16, 2), 0xffffe790);
+    }
+    if scale >= 0.78 {
+        c.literal("福", at(-14, -13, 28, 27), px(17), 0xffa9191d, true, true);
+        c.literal("福", at(-14, -14, 28, 27), px(17), 0xfffff1a6, true, true);
+    } else {
+        c.rounded(at(-3, -3, 6, 6), 2, 0xffffd566);
+    }
+    c.rounded(at(-3, 21, 6, 7), 3, 0xffd41a2d);
+    c.rounded(at(-4, 26, 8, 4), 2, 0xffffb738);
+    for i in -2i32..=2 {
+        c.stroke(
+            &[
+                (x + px(i), y + px(31)),
+                (x + px(i) + (sway * 0.28).round() as i32, y + px(37)),
+                (x + px(i * 2) + sway.round() as i32, y + px(45 - i.abs())),
+            ],
+            (scale * 1.6).max(1.),
+            if i == -1 { 0xffff7943 } else { 0xffce1b29 },
+        );
+    }
+}
+
+/// 用红菱和金色盘扣点缀空隙，密集布局只留窄挂坠。
+fn spring_knot(c: &mut Canvas, x: i32, hook: i32, size: i32) {
+    let y = hook + size * 2 + 3;
+    let diamond = |c: &mut Canvas, radius: i32, color| {
+        let p = |a: i32, b: i32| PointF { X: (x + a) as f32, Y: (y + b) as f32 };
+        c.polygon(&[p(0, -radius), p(radius, 0), p(0, radius), p(-radius, 0)], color);
+    };
+    c.stroke(&[(x, hook), (x, y + size + 8)], 1.8, 0xffbb1729);
+    c.rounded(rect(x - 3, hook - 3, 6, 7), 3, 0xffffc654);
+    diamond(c, size + 1, 0xffb31b26);
+    diamond(c, size, 0xffffc44a);
+    diamond(c, size - 2, 0xffd6202b);
+    if size >= 12 {
+        c.literal("春", rect(x - size, y - 10, size * 2, 19), 12, 0xffffefac, true, true);
+    } else {
+        c.rounded(rect(x - 2, y - 2, 4, 4), 2, 0xffffe693);
+    }
+    c.rounded(rect(x - 2, y + size + 4, 4, 5), 2, 0xffffc14a);
+    c.rounded(rect(x - 1, y + size + 8, 3, 6), 1, 0xffce1429);
+}
+
+/// 先缩小到各排挂件共同空出的两端，中间的小挂饰再逐个避开后排露出的卡片。
+fn spring_ornaments(
+    c: &mut Canvas,
+    w: i32,
+    slots: (i32, i32, i32, i32),
+    rear: &Hits,
+    y: impl Fn(f32) -> i32,
+    pull: f32,
+) {
+    let (start, pitch, n, right) = slots;
+    let hang = |x: i32| y(x as f32 / w as f32);
+    let left = if w < 760 { 114 } else { 148 };
+    let (mut a, mut b) = if n == 0 { (w / 2 - 93, w / 2 + 93) } else { (start, start + n * pitch) };
+    for &(r, act) in rear {
+        if r.h > 0 && matches!(act, Act::Card(..)) {
+            a = a.min(r.x - 9);
+            b = b.max(r.x + r.w + 9);
+        }
+    }
+    let right_edge = w - right.max(left);
+    let space = (a - left).min(right_edge - b);
+    for (edge, room, dir) in [(left, a - left, 1), (right_edge, right_edge - b, -1)] {
+        if room < 30 {
+            continue;
+        }
+        if room < 70 {
+            let x = edge + dir * room / 2;
+            spring_knot(c, x, hang(x), 8);
+            continue;
+        }
+        // 两侧都能容纳灯笼时保持成对。窄屏若只空出一侧，则可独立挂一盏。
+        let width = if space >= 70 { space } else { room };
+        let count = match width {
+            0..=149 => 1,
+            150..=235 => 2,
+            236..=379 => 3,
+            380..=539 => 4,
+            _ => 5,
+        };
+        for j in 0..count {
+            let x = edge + dir * (2 * j + 1) * room / (2 * count);
+            if j % 2 == 1 {
+                spring_knot(c, x, hang(x), 13);
+            } else {
+                let big = j % 4 == 0;
+                // 流苏借用下拉和回弹的位移向两侧拂开，绳子静止后立即停帧。
+                let sway = -(dir as f32) * (pull * 0.085).clamp(-8., 8.);
+                spring_lantern(c, x, hang(x), if big { 1. } else { 0.82 }, big, sway);
+            }
+        }
+    }
+    // 满架时只占用挂件之间的窄缝，后排缩略图不因装饰而丢失可点击面积。
+    for i in 1..n {
+        let x = start + i * pitch;
+        if !(left..=right_edge).contains(&x)
+            || rear.iter().any(|(area, act)| {
+                area.h > 0 && matches!(act, Act::Card(..)) && (area.x - 8..area.x + area.w + 8).contains(&x)
+            })
+        {
+            continue;
+        }
+        if i % 2 == 0 {
+            spring_lantern(c, x, hang(x), 0.27, false, 0.);
+        } else {
+            spring_knot(c, x, hang(x), 5);
+        }
+    }
+}
+
+/// 装饰只沿前景绳布置，预览和真实挂架共用挂点，不额外开定时器。
 fn ornaments(c: &mut Canvas, id: usize, r: Area, slots: Option<(i32, i32, i32, i32)>, y: impl Fn(f32) -> i32) {
     let mini = slots.is_none();
     let inset = if mini {
@@ -1000,6 +1165,7 @@ fn ornaments(c: &mut Canvas, id: usize, r: Area, slots: Option<(i32, i32, i32, i
     if available < 36 {
         return;
     }
+
     let interval = match id {
         12 => 74,
         13 => 98,
@@ -1254,7 +1420,7 @@ fn material(
                 3.8
             };
             layer(c, 0., size, tint(color, 142));
-            layer(c, -size * 0.13, (size * 0.48).max(1.), 0x7effffff);
+            layer(c, -size * 0.13, (size * 0.48).max(1.), if id == SPRING { 0xadffc564 } else { 0x7effffff });
             if rigid {
                 for x in [r.w / 6, r.w - r.w / 6] {
                     let t = y(x as f32 / r.w as f32);
@@ -1406,6 +1572,7 @@ fn material(
             13 => (0xff385d46, 0xff759c62, 0xffb6cc8d, 4.8),
             14 => (0xff163e57, 0xff107b90, 0xff74d6da, 8.),
             15 => (0xff2b295a, 0xff7265b5, 0xffcbbcff, 5.),
+            SPRING => (0xff790d21, 0xffd7212f, 0xffff8650, 7.4),
             11 => (
                 0xff000000 | ((line.color & 0x00fefefe) >> 1),
                 line.color,
@@ -1423,8 +1590,18 @@ fn material(
         layer(c, -size * 0.18, size * 0.54, tint(light, 138));
         layer(c, -size * 0.29, (size * 0.15).clamp(0.65, 1.4), tint(light, 246));
         layer(c, size * 0.29, (size * 0.18).max(0.7), tint(edge, 135));
-        if matches!(id, 1 | 2 | 14) || id == 11 && line.braid {
-            braid(c, &path, id, size * k, miniature)
+        if matches!(id, 1 | 2 | 14 | SPRING) || id == 11 && line.braid {
+            braid(c, &path, id, size * k, miniature);
+            if miniature && id == SPRING {
+                for (i, dx) in [0.13, 0.32, 0.5, 0.68, 0.87].into_iter().enumerate() {
+                    let x = r.x + (r.w as f32 * dx) as i32;
+                    if i % 2 == 0 {
+                        spring_lantern(c, x, y(dx), if i == 2 { 0.47 } else { 0.58 }, false, 0.);
+                    } else {
+                        spring_knot(c, x, y(dx), 7);
+                    }
+                }
+            }
         } else if id == 3 {
             let stride = if miniature { 9 } else { 17 };
             for (i, x) in (0..r.w - 4).step_by(stride).enumerate() {
@@ -1453,9 +1630,16 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
         13 => (0xffa34360, 0xffe9889e, 0xffffd6df),
         14 => (0xff164861, 0xff207d89, 0xff9ee9df),
         15 => (0xff433375, 0xff7862b0, 0xffdfd5ff),
+        SPRING => (0xff870e1e, 0xffdb2731, 0xffffbc73),
         _ => (0xff485d70, 0xffa7bdce, 0xfff8fcff),
     };
-    let (w, h) = if small { (10, 22) } else { (13, 29) };
+    let (w, h) = if small {
+        (10, 22)
+    } else if id == SPRING {
+        (14, 29)
+    } else {
+        (13, 29)
+    };
     let top = y - if matches!(id, 5..=11) { 10 } else { 7 };
     let r = rect(x - w / 2, top, w, h);
     c.rounded(r.shifted(2, 3).inset(-1), 4, 0x19202236);
@@ -1470,14 +1654,21 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
         c.stroke(&[(x - 1, top + 4), (x, mid - 3), (x - 1, top + h - 4)], 0.7, tint(edge, 98));
         c.stroke(&[(x + 2, top + 6), (x + 1, mid + 3), (x + 2, top + h - 6)], 0.85, tint(light, 176))
     }
-    let metal = if matches!(id, 1 | 5 | 10 | 12 | 15) { 0xff976538 } else { 0xff536274 };
-    let glint = if matches!(id, 1 | 5 | 10 | 12 | 15) { 0xffffebbf } else { 0xffdceaf0 };
+    let metal = if matches!(id, 1 | 5 | 10 | 12 | 15 | SPRING) { 0xff976538 } else { 0xff536274 };
+    let glint = if matches!(id, 1 | 5 | 10 | 12 | 15 | SPRING) { 0xffffebbf } else { 0xffdceaf0 };
     for dx in [r.x - 1, r.x + w - 2] {
         c.rounded(rect(dx, mid - 3, 3, 7), 1, metal);
         c.fill(rect(dx + 1, mid - 2, 1, 4), glint)
     }
     c.rounded(rect(r.x, mid - 1, w, 3), 1, metal);
     c.fill(rect(r.x + 1, mid - 1, w - 2, 1), glint);
+    if id == SPRING {
+        c.rounded(rect(x - 4, mid - 3, 8, 8), 4, 0xffa55a1c);
+        c.rounded(rect(x - 3, mid - 3, 6, 6), 3, 0xffffdb73);
+        c.fill(rect(x - 1, mid - 1, 2, 2), 0xffb12022);
+        c.rounded(rect(r.x + 2, top + h - 5, w - 4, 2), 1, 0xffffd479);
+        return;
+    }
     c.rounded(rect(r.x + 3, r.y + h - 4, w - 6, 2), 1, tint(edge, 135));
     c.fill(rect(r.x + 3, r.y + h - 2, w - 6, 1), tint(light, 185));
     if !small {
@@ -2127,9 +2318,15 @@ impl Ui {
             // 挂件少时尽量保持桌面居中，满架时再让出右侧入口。
             let balance = ((right - left) / 2).clamp(-room / 2 - stagger, room / 2 - stagger);
             let start = left + room / 2 + stagger + balance - limit.min(offset);
-            if !s.minimal_rack && !compact && matches!(id, 12 | 13 | 15) {
+            if !s.minimal_rack && !compact && matches!(id, 12 | 13 | 15 | SPRING) {
                 let y = |f: f32| height(id, ri, f, self.anchor, self.pull, spacing).round() as i32;
-                ornaments(c, id, rect(0, 0, w, h), Some((start, pitch, n, right)), y);
+                let slots = (start, pitch, n, right);
+                if id == SPRING {
+                    let motion = if s.reduce_motion { 0. } else { self.pull };
+                    spring_ornaments(c, w, slots, &self.hits, y, motion);
+                } else {
+                    ornaments(c, id, rect(0, 0, w, h), Some(slots), y);
+                }
             }
             let hover = self.hovered.filter(|&(r, i)| r == ri && i < row.items.len()).map(|(_, i)| owner[i]);
             let hovered_x = hover.and_then(|i| visible.iter().position(|&it| it == i));
@@ -2337,6 +2534,10 @@ impl Ui {
             let color = if ri == active { WHITE } else { INK };
             c.rounded(label.shifted(0, 1), 9, 0x26121d32);
             c.rounded(label, 9, if ri == active { tint(accent, 249) } else { 0xe5f9fbff });
+            if id == SPRING && !minimal && ri == active {
+                c.rounded(label.inset(2), 7, 0x99ffcc66);
+                c.rounded(label.inset(3), 6, accent);
+            }
             if ri == active && rack.rods.len() > 1 && !row.pull_locked && self.hot != Act::Row(ri) {
                 c.rounded(rect(label.x + 7, label.y + 10, 4, 4), 2, 0xcaffffff)
             }
@@ -2498,7 +2699,7 @@ impl Ui {
             }
             // 共用原有五套图标资源，同一配色仅解码一次。计数始终随默认杆移动。
             let idx = match id {
-                5 | 10 | 12 => 1,
+                5 | 10 | 12 | SPRING => 1,
                 8 | 9 | 13 => 2,
                 7 | 11 | 14 => 3,
                 15 => 4,
@@ -2538,13 +2739,34 @@ impl Ui {
                 c.blit(img, rect(d.x, top, d.w, d.h));
             }
             if n == 1 {
+                if id == SPRING {
+                    // 在原有信纸下绘制红色封套，保留信封轮廓和原来的挂点。
+                    let fold = if hot { 2 } else { 0 };
+                    let p = |u: i32, v: i32| PointF { X: (x + u) as f32, Y: (y + v + fold) as f32 };
+                    let side = 23 + fold;
+                    c.rounded(rect(x - side, y + 23 + fold, side * 2, 26 + fold), 3, 0xffa91229);
+                    c.polygon(&[p(-side, 21), p(0, 35), p(side, 21), p(side, 45), p(-side, 45)], 0xffd7202e);
+                    c.polygon(&[p(-side, 47), p(0, 31), p(side, 47)], 0xfff53e33);
+                    c.strand(&[p(-side, 21), p(0, 35), p(side, 21)], 1.5, 0xffffc659);
+                    c.rounded(rect(x - 6, y + 29 + fold, 12, 12), 6, 0xff9b2515);
+                    c.rounded(rect(x - 5, y + 29 + fold, 10, 10), 5, 0xffffd569);
+                    c.fill(rect(x - 2, y + 32 + fold, 4, 4), 0xffc12921);
+                }
                 clip(c, peg, 1, x, y, true)
+            } else if id == SPRING {
+                // 篮沿绕一圈红绸，避开上方露出的相片。
+                let dy = y + if hot { 31 } else { 29 };
+                let band = [(x - 25, dy), (x - 17, dy + 2), (x, dy + 3), (x + 17, dy + 2), (x + 25, dy)];
+                c.stroke(&band, 5., 0xffffd579);
+                c.stroke(&band, 3.3, 0xffd5252e);
+                c.rounded(rect(x - 4, dy - 1, 8, 8), 4, 0xffba1629);
+                c.rounded(rect(x - 2, dy + 1, 4, 4), 2, 0xffffdf8b);
             }
             if count > 0 {
                 let label = if count > 99999 { "99999+".to_owned() } else { count.to_string() };
                 let width = (label.len() as i32 * 7 + 12).max(25);
                 let badge = rect(x - width / 2, y + if hot { 49 } else { 45 }, width, 16);
-                c.rounded(badge.inset(-1), 9, 0xf8ffffff);
+                c.rounded(badge.inset(-1), 9, if id == SPRING { 0xffffd586 } else { 0xf8ffffff });
                 c.rounded(badge, 8, accent);
                 c.text(&label, badge, 11, WHITE, true, true)
             }
@@ -2717,6 +2939,7 @@ impl Ui {
                     13 => 270.,
                     14 => 320.,
                     15 => 340.,
+                    SPRING => 355.,
                     _ => 290.,
                 };
                 let vx = (i as f32 * 2.4 + 1.).cos() * spread;
@@ -2744,10 +2967,24 @@ impl Ui {
                         13 => [0xffef799e, 0xffffc7dd, 0xff78ac80][j % 3],
                         14 => [0xff198291, 0xff57bfc3, 0xfff1dabc][j % 3],
                         15 => [0xffffda88, 0xffaaa7ff, 0xffdacaff][j % 3],
+                        SPRING => [0xffffd568, 0xffeb2532, 0xffff8c38, 0xffffec9e][(i + j) % 4],
                         _ => CLIPS[j % 6],
                     };
                     let color = tint(col, (255. * (1. - t / 0.6)).max(0.) as u32);
-                    if id == 12 {
+                    if id == SPRING {
+                        // 红纸和金箔沿已有爆发轨迹翻转、淡出，不启动额外动画时钟。
+                        let phase = ang + 12. * t;
+                        let (sin, cos) = phase.sin_cos();
+                        let point = |a: f32, b: f32| PointF {
+                            X: px as f32 + a * cos - b * sin,
+                            Y: py as f32 + a * sin + b * cos,
+                        };
+                        let half = 1. + 1.8 * (phase * 1.7).cos().abs();
+                        c.polygon(&[point(-half, -4.), point(half, -4.), point(half, 4.), point(-half, 4.)], color);
+                        if j % 3 == 0 {
+                            c.strand(&[point(-5., 0.), point(5., 0.)], 1.4, color);
+                        }
+                    } else if id == 12 {
                         c.rounded(rect(px - 5, py - 5, 10, 10), 5, tint(col, (color >> 24) / 3));
                         c.rounded(rect(px - 2, py - 2, 4, 4), 2, color);
                     } else if id == 13 {
@@ -4152,9 +4389,61 @@ impl Ui {
                 );
                 button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "自定义绳线…", false, hot);
                 button(c, &mut self.hits, Act::Animation, rect(615, 28, 135, 35), "动画设置…", false, hot);
-                // 先展示四款新绳线，历史配置编号保持不变。每行四张，展开和折叠侧栏都不需要滚动。
+                // 节日横卡使用与挂架相同的红绳、灯笼和结饰，原来的十六张样卡仍可一页选完。
+                let banner = rect(204, 118, 590, 66);
+                let selected = s.theme == SPRING;
+                let over = hot == Act::Theme(SPRING);
+                let dark = c.dark;
+                let red = if dark { 0xffffd88b } else { 0xffaa1424 };
+                let gold = if dark { 0xff92513a } else { 0xffefbd85 };
+                c.rounded(banner, 11, if selected || over { red } else { gold });
+                let paper = match (dark, over) {
+                    (true, true) => 0xff642331,
+                    (true, false) => 0xff481e29,
+                    (false, true) => 0xffffe6cf,
+                    _ => 0xfffff2df,
+                };
+                c.rounded(banner.inset(if selected || over { 2 } else { 1 }), 10, paper);
+                c.text(MATERIALS[SPRING].1, rect(222, 125, 183, 27), 19, red, true, false);
+                c.text(
+                    "朱红金绳  ·  福字灯笼",
+                    rect(222, 151, 182, 23),
+                    12,
+                    if dark { 0xfff7c3a4 } else { 0xff86422e },
+                    false,
+                    false,
+                );
+                c.dark = false;
+                material(c, rect(406, 126, 258, 46), SPRING, 0, None, true, (s, None, false));
+                c.dark = dark;
+                let badge = rect(682, 135, 96, 32);
+                c.rounded(badge, 16, if selected || over { red } else { gold });
+                if !selected && !over {
+                    c.rounded(badge.inset(1), 15, paper);
+                }
+                let ink = if selected || over {
+                    if dark {
+                        0xff671626
+                    } else {
+                        0xfffff2cd
+                    }
+                } else {
+                    red
+                };
+                if selected {
+                    c.stroke(&[(695, 151), (699, 155), (706, 147)], 1.8, ink);
+                }
+                c.text(
+                    if selected { "已应用" } else { "应用主题" },
+                    if selected { badge.shifted(7, 0) } else { badge },
+                    13,
+                    ink,
+                    true,
+                    true,
+                );
+                self.hits.push((banner, Act::Theme(SPRING)));
                 for (slot, i) in [12, 13, 14, 15, 1, 2, 3, 7, 5, 10, 6, 4, 8, 9, 0, 11].into_iter().enumerate() {
-                    let r = rect(204 + (slot % 4) as i32 * 150, 124 + (slot / 4) as i32 * 107, 140, 97);
+                    let r = rect(204 + (slot % 4) as i32 * 150, 193 + (slot / 4) as i32 * 90, 140, 82);
                     let a = Act::Theme(i);
                     let selected = s.theme == i;
                     let hovering = hot == a;
@@ -4178,7 +4467,7 @@ impl Ui {
                     );
                     // 样卡灯光与玻璃在深浅底色均保持原色。绘制和主题名使用独立的色彩上下文。
                     c.dark = false;
-                    let swatch = rect(r.x + 5, r.y + 5, r.w - 10, 57);
+                    let swatch = rect(r.x + 5, r.y + 5, r.w - 10, 47);
                     let paper = if dark {
                         0xff273749
                     } else {
@@ -4206,7 +4495,7 @@ impl Ui {
                             paper
                         },
                     );
-                    let line = rect(r.x + 10, r.y + 14, r.w - 20, 20);
+                    let line = rect(r.x + 10, r.y + 9, r.w - 20, 20);
                     material(c, line, i, 0, None, true, (s, None, false));
                     for (k, dx) in [43, 77].into_iter().enumerate() {
                         let x = line.x + dx;
@@ -4247,7 +4536,7 @@ impl Ui {
                     c.dark = dark;
                     c.text(
                         MATERIALS[i].1,
-                        rect(r.x + 10, r.y + 65, if selected { 102 } else { 121 }, 25),
+                        rect(r.x + 10, r.y + 53, if selected { 102 } else { 121 }, 25),
                         13,
                         if selected { active } else { INK },
                         true,
@@ -4255,10 +4544,10 @@ impl Ui {
                     );
                     if selected {
                         let x = r.x + r.w - 21;
-                        c.rounded(rect(x - 8, r.y + 69, 17, 17), 9, BLUE);
-                        c.stroke(&[(x - 4, r.y + 77), (x - 1, r.y + 80), (x + 4, r.y + 74)], 1.8, 0xfffefeff);
+                        c.rounded(rect(x - 8, r.y + 57, 17, 17), 9, BLUE);
+                        c.stroke(&[(x - 4, r.y + 65), (x - 1, r.y + 68), (x + 4, r.y + 62)], 1.8, 0xfffefeff);
                     } else if hovering {
-                        c.rounded(rect(r.x + 12, r.y + 90, 23, 2), 1, active)
+                        c.rounded(rect(r.x + 12, r.y + 78, 23, 2), 1, active)
                     }
                     self.hits.push((r, a))
                 }
@@ -5178,7 +5467,13 @@ mod tests {
             "custom",
         ];
         assert!(MATERIALS.iter().take(previous.len()).map(|v| v.0).eq(previous));
-        assert!(MATERIALS.iter().skip(previous.len()).map(|v| v.0).eq(["lantern", "sakura", "marine", "starlight"]));
+        assert!(MATERIALS.iter().skip(previous.len()).map(|v| v.0).eq([
+            "lantern",
+            "sakura",
+            "marine",
+            "starlight",
+            "spring"
+        ]));
         let _runtime = Runtime::start().unwrap();
         for folded in [false, true] {
             for dark in [false, true] {
@@ -5188,10 +5483,19 @@ mod tests {
                 canvas.dark = dark;
                 ui.panel(&mut canvas, &state, false, None);
                 let mut samples = HashSet::new();
+                let mut cards: Vec<Area> = Vec::new();
                 for (i, (_, label)) in MATERIALS.iter().enumerate() {
                     let a = Act::Theme(i);
                     let r = ui.hits.iter().find(|(_, v)| *v == a).unwrap().0;
                     assert!(r.y >= 112 && r.y + r.h <= 548 && r.x + r.w < canvas.w - 20, "{label}");
+                    assert!(
+                        cards
+                            .iter()
+                            .all(|b| b.x >= r.x + r.w || r.x >= b.x + b.w || b.y >= r.y + r.h || r.y >= b.y + b.h),
+                        "样卡重叠 {label}"
+                    );
+                    cards.push(r);
+                    assert_eq!(ui.hits.iter().filter(|(_, v)| *v == a).count(), 1);
                     assert_eq!(hit(&ui.hits, r.x + r.w / 2, r.y + r.h / 2), a);
                     let sample = canvas.crop(rect(r.x + 6, r.y + 6, r.w - 12, 47)).unwrap();
                     assert!(samples.insert(crate::records::fingerprint(&sample)), "主题样卡没有区分度 {label}");
@@ -5199,6 +5503,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spring_cord_decorates_free_space_and_preserves_drop_targets() {
+        let _runtime = Runtime::start().unwrap();
+        let mut s = State::default();
+        for query in ["春节", "新春", "灯笼", "福字", "lunar new year"] {
+            assert!(settings_matches(query).iter().any(|(_, a, _)| *a == Act::Go(Page::Themes)), "{query}");
+        }
+        for i in 0..CAPACITY {
+            let item = Item::Link(format!("https://example.invalid/{i}"));
+            s.rack_mut().place(item, 0, i);
+        }
+        let all = s.rack().rods[0].items.clone();
+        let mut ui = Ui { page: Page::Rack, scale: 1., ..Default::default() };
+        for (w, n) in [(460, 0), (560, 2), (960, 12), (1280, 2), (1920, 0), (1920, CAPACITY)] {
+            s.rack_mut().rods[0].items = all[..n].to_vec();
+            let mut frame = Canvas::new(w, 350).unwrap();
+            s.theme = 1;
+            ui.rack(&mut frame, &s, w, 350);
+            let standard = ui.hits.clone();
+            let slots = ui.order_x.clone();
+            s.theme = SPRING;
+            ui.rack(&mut frame, &s, w, 350);
+            assert_eq!(ui.hits, standard, "装饰改变了点击区 {w} {n}");
+            assert_eq!(ui.order_x, slots, "装饰改变了排序位置");
+            if n == 2 && w == 1280 {
+                let red = |p: u32| p >> 24 > 200 && (p >> 16) & 255 > 175 && (p >> 8) & 255 < 90 && p & 255 < 90;
+                let count = |frame: &Canvas| {
+                    frame
+                        .pixels()
+                        .chunks_exact(w as usize)
+                        .skip(54)
+                        .take(65)
+                        .map(|line| line[154..400].iter().filter(|&&p| red(p)).count())
+                        .sum::<usize>()
+                };
+                assert!(count(&frame) > 150, "空位应展示红色挂饰");
+                s.minimal_rack = true;
+                ui.rack(&mut frame, &s, w, 350);
+                assert_eq!(count(&frame), 0, "极简模式不显示灯笼");
+                s.minimal_rack = false;
+            }
+        }
+    }
+
+    #[test]
+    fn spring_does_not_cover_the_visible_part_of_rear_cards() {
+        let _runtime = Runtime::start().unwrap();
+        let mut s = State { theme: SPRING, ..Default::default() };
+        let first = s.rack().rods[0].clone();
+        s.rack_mut().rods.resize(3, first);
+        for row in 0..3 {
+            for i in 0..3 {
+                s.rack_mut().place(Item::Link(format!("https://example.invalid/{row}/{i}")), row, i);
+            }
+        }
+        let mut ui = Ui { page: Page::Rack, row: 1, scale: 1., ..Default::default() };
+        let mut frame = Canvas::new(1280, 360).unwrap();
+        ui.rack(&mut frame, &s, 1280, 360);
+        let mut checked = 0;
+        let pixels = frame.pixels();
+        // 只检查露出的缩略图内部。三排交错后，后排最后一张会出现在前排右端以外。
+        for &(reg, action) in &ui.hits {
+            if !matches!(action, Act::Card(2, _)) {
+                continue;
+            }
+            for y in reg.y + 6..reg.y + reg.h - 5 {
+                for x in reg.x + 6..reg.x + reg.w - 5 {
+                    if hit(&ui.hits, x, y) != action {
+                        continue;
+                    }
+                    let pixel = pixels[(1280 * y + x) as usize];
+                    assert!(
+                        !((pixel >> 16) & 255 > 180 && (pixel >> 8) & 255 < 96 && pixel & 255 < 90),
+                        "红灯笼遮住后排 {x} {y}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 200);
     }
 
     #[test]
@@ -5221,7 +5607,7 @@ mod tests {
         }
         let mut ui = Ui { page: Page::Rack, scale: 1., ..Default::default() };
         let mut canvas = Canvas::new(1220, 356).unwrap();
-        for id in [1, 12, 13, 14, 15] {
+        for id in [1, 12, 13, 14, 15, SPRING] {
             s.theme = id;
             s.validate().unwrap();
             let mut first = Vec::new();

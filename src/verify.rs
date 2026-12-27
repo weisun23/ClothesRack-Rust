@@ -1169,7 +1169,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
                     "悬停材质改变了配置",
                 )?;
             }
-            for i in [5, 12, 13, 14, 15] {
+            for i in [5, 12, 13, 14, 15, model::SPRING] {
                 let card = cards[i];
                 for message in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
                     app.mouse(
@@ -1184,6 +1184,8 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
                 )?;
             }
             app.ui.hot = Act::None;
+            app.paint()?;
+            app.frame.as_ref().unwrap().save(&root.join("新春材质.png"))?;
             let appearance = app.s.appearance;
             app.s.appearance = 1;
             app.paint()?;
@@ -1518,10 +1520,29 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     // 另存单杆与三杆实际帧，使用合成挂件，核对顶部锚点和前后层级。
     let all_rows = app.s.rack().rods.clone();
     app.s.rack_mut().rods.truncate(1);
-    for (id, (key, _)) in MATERIALS.iter().enumerate().filter(|(i, _)| matches!(i, 1 | 12..=15)) {
+    for (id, (key, _)) in MATERIALS.iter().enumerate().filter(|(i, _)| matches!(*i, 1 | 12..=15 | model::SPRING)) {
         app.s.theme = id;
         app.paint()?;
         app.frame.as_ref().unwrap().save(&root.join(format!("single-{key}.png")))?;
+    }
+    // 两个挂件时展示两侧灯笼。另存空杆和密排样本，确保换主题不需要插入虚拟挂件。
+    app.s.theme = model::SPRING;
+    let sample = app.s.rack().rods[0].items.clone();
+    for (name, count) in [("两件", 2), ("空杆", 0), ("密排", 16)] {
+        let row = &mut app.s.rack_mut().rods[0];
+        row.items = sample.iter().cycle().take(count).cloned().collect();
+        app.paint()?;
+        app.frame.as_ref().unwrap().save(&root.join(format!("新春-{name}.png")))?;
+        if count == 2 {
+            let decorated = records::fingerprint(app.frame.as_ref().unwrap());
+            app.s.minimal_rack = !app.s.minimal_rack;
+            app.paint()?;
+            app.frame.as_ref().unwrap().save(&root.join("新春-极简.png"))?;
+            assert_ok(decorated != records::fingerprint(app.frame.as_ref().unwrap()), "极简模式没有收起春节装饰")?;
+            app.s.minimal_rack = !app.s.minimal_rack;
+            app.paint()?;
+            assert_ok(decorated == records::fingerprint(app.frame.as_ref().unwrap()), "关闭极简后未恢复春节主题")?;
+        }
     }
     app.s.rack_mut().rods = all_rows;
     for (id, (key, _)) in MATERIALS.iter().enumerate() {
@@ -1563,7 +1584,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.ui.pull = stretch(id, 300.);
         app.fit_height(true);
         app.paint()?;
-        if matches!(id, 6 | 7 | 12..=15) {
+        if matches!(id, 6 | 7 | 12..=15 | model::SPRING) {
             app.frame.as_ref().unwrap().save(&root.join(format!("pull-{key}.png")))?;
         }
         let after = app.ui.hits.iter().find(|p| p.1 == Act::Card(1, 0)).unwrap().0;
@@ -1572,9 +1593,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.fit_height(false);
         app.paint()?;
     }
-    writeln!(report, "通过 四款绳线的单杆和多杆切换、杆名命中及缩略图锚点复核")?;
+    writeln!(report, "通过 五款绳线的单杆和多杆切换、杆名命中及缩略图锚点复核")?;
     // 用同一组挂件与相同位移比较各材质，最后保留彩虹供后面的拖放验收。
-    for id in [1, 12, 13, 14, 15, 7] {
+    for id in [1, 12, 13, 14, 15, model::SPRING, 7] {
         app.s.theme = id;
         app.ui.pull = 0.;
         app.fit_height(true);
