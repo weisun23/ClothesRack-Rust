@@ -593,6 +593,9 @@ impl Editor {
                 self.regions.push(region)
             }
         }
+        if self.cell.is_none() && self.regions.is_empty() {
+            self.regions.extend(spaced_text(&self.source, parent, point));
+        }
         if let Some(r) = self.cell {
             if !self.regions.contains(&r) {
                 self.regions.push(r);
@@ -2398,6 +2401,19 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
                 }
             }
         }
+        Act::Qr => {
+            for (dx, dy) in [(1, 1), (12, 1), (1, 12)] {
+                c.outline(rect(x + dx, y + dy, 7, 7), false, 1.6, color);
+                c.fill(rect(x + dx + 2, y + dy + 2, 3, 3), color)
+            }
+            line(c, &[(12, 12), (16, 12), (16, 16), (19, 16)]);
+            line(c, &[(12, 16), (12, 19), (16, 19)])
+        }
+        Act::Table => {
+            c.outline(rect(x + 1, y + 2, 18, 16), false, 1.6, color);
+            line(c, &[(1, 8), (19, 8)]);
+            line(c, &[(9, 8), (9, 18)])
+        }
         Act::More => {
             for i in [1, 8, 15] {
                 c.rounded(rect(x + i, y + 8, 4, 4), 2, color)
@@ -2459,6 +2475,114 @@ pub fn icon_button(c: &mut Canvas, hits: &mut Hits, r: Area, a: Act, hot: Act, a
         }
         _ => {}
     }
+}
+/// 用重复的行距和列留白判断无边框区域。局部取样避免整屏扫描，照片、纹理和孤立文字不参与吸附。
+fn spaced_text(src: &Canvas, parent: Area, (px, py): (i32, i32)) -> Vec<Area> {
+    if !parent.hit(px, py) || parent.x < 0 || parent.y < 0 || parent.x + parent.w > src.w || parent.y + parent.h > src.h
+    {
+        return vec![];
+    }
+    let x0 = (px - 700).max(parent.x);
+    let x1 = (px + 700).min(parent.x + parent.w);
+    let y0 = (py - 280).max(parent.y);
+    let y1 = (py + 280).min(parent.y + parent.h);
+    if x1 - x0 < 100 || y1 - y0 < 48 {
+        return vec![];
+    }
+    let pixels = src.pixels();
+    let get = |x: i32, y: i32| pixels[(y * src.w + x) as usize];
+    // 指针可能位于字形上，取周边颜色中位数作为底色。
+    let mut colors = [0u32; 49];
+    for (i, c) in colors.iter_mut().enumerate() {
+        *c = get((px + (i % 7) as i32 * 6 - 18).clamp(x0, x1 - 1), (py + (i / 7) as i32 * 5 - 15).clamp(y0, y1 - 1))
+    }
+    colors.sort_unstable();
+    let bg = colors[24];
+    let ink = |x, y| {
+        let p = get(x, y);
+        ((p >> 8) & 255).abs_diff((bg >> 8) & 255) > 32
+            || (p & 255).abs_diff(bg & 255) > 42
+            || ((p >> 16) & 255).abs_diff((bg >> 16) & 255) > 42
+    };
+    let spans = |axis: std::ops::Range<i32>, gap: i32, active: &dyn Fn(i32) -> bool| {
+        let mut groups: Vec<(i32, i32)> = vec![];
+        for i in axis.filter(|&i| active(i)) {
+            if let Some(last) = groups.last_mut().filter(|a| i - a.1 < gap) {
+                last.1 = i + 1
+            } else {
+                groups.push((i, i + 1))
+            }
+        }
+        groups
+    };
+    let rows = spans(y0..y1, 3, &|y| (x0..x1).step_by(3).filter(|&x| ink(x, y)).take(3).count() >= 3);
+    let rows = rows.into_iter().filter(|&(a, b)| (5..=47).contains(&(b - a))).collect::<Vec<_>>();
+    let mid = |(a, b): (i32, i32)| (a + b) / 2;
+    let Some((idx, &row)) = rows.iter().enumerate().min_by_key(|&(_, &r)| mid(r).abs_diff(py)) else { return vec![] };
+    let pitch = rows
+        .windows(2)
+        .enumerate()
+        .filter(|(i, _)| i.abs_diff(idx) < 3)
+        .map(|(_, p)| mid(p[1]) - mid(p[0]))
+        .filter(|s| (12..=90).contains(s))
+        .min()
+        .unwrap_or(0);
+    if pitch == 0 || (py - mid(row)).abs() > pitch / 2 {
+        return vec![];
+    }
+    let aligned = |a, b| ((mid(a) - mid(b)).abs() - pitch).abs() <= 4.max(pitch / 5);
+    let (mut top, mut end) = (idx, idx);
+    while top > 0 && aligned(rows[top - 1], rows[top]) {
+        top -= 1
+    }
+    while end + 1 < rows.len() && aligned(rows[end], rows[end + 1]) {
+        end += 1
+    }
+    if end - top < 2 {
+        return vec![];
+    }
+    let lines = &rows[top..=end];
+    let enough = (lines.len() * 2).div_ceil(3);
+    let columns = spans(x0..x1, 18, &|x| lines.iter().any(|&(a, b)| (a..b).any(|y| ink(x, y))));
+    let columns = columns
+        .into_iter()
+        .filter(|&(l, r)| {
+            r - l >= 8 && lines.iter().filter(|&&(a, b)| (l..r).any(|x| (a..b).any(|y| ink(x, y)))).count() >= enough
+        })
+        .collect::<Vec<_>>();
+    let Some(&(first, _)) = columns.first() else { return vec![] };
+    let last = columns.last().unwrap().1;
+    if last - first < 60 || first == x0 && last == x1 {
+        return vec![];
+    }
+    let l = (first - 10).max(x0);
+    let r = (last + 10).min(x1);
+    let t = (mid(rows[top]) - pitch / 2).min(rows[top].0 - 2).max(y0);
+    let b = (mid(rows[end]) + pitch / 2).max(rows[end].1 + 2).min(y1);
+    let a = (mid(row) - pitch / 2).max(t);
+    let z = (a + pitch).min(b);
+    let all = rect(l, t, r - l, b - t);
+    if !all.hit(px, py) {
+        return vec![];
+    }
+    // 单个文本块只推荐整段，避免在 IDE 中吸附单个标点。
+    if columns.len() == 1 {
+        return if lines.len() >= 4 { vec![all] } else { vec![] };
+    }
+    let mut found = vec![all];
+    if py >= a && py < z {
+        found.push(rect(l, a, r - l, z - a));
+        for (i, &(left, right)) in columns.iter().enumerate() {
+            let x = if i == 0 { l } else { (columns[i - 1].1 + left) / 2 };
+            let x2 = columns.get(i + 1).map_or(r, |v| (v.0 + right) / 2);
+            if px >= x && px < x2 {
+                found.push(rect(x, a, x2 - x, z - a));
+                found.push(rect(x, t, x2 - x, b - t));
+                break;
+            }
+        }
+    }
+    found
 }
 /// 按多条连续横线识别表格行和整表。允许间隔短线穿过竖向边框。
 fn table_ranges(source: &Canvas, parent: Area, (px, py): (i32, i32), cell: Option<Area>) -> Vec<Area> {
@@ -2764,6 +2888,32 @@ mod tests {
             src.data()[y * 600 + 180] = WHITE
         }
         assert!(!table_ranges(&src, src.area(), p, cell).contains(&rect(180, 30, 101, 121)));
+    }
+    #[test]
+    fn borderless_repeats_on_light_and_dark_but_ignores_decorations() {
+        let _rt = Runtime::start().unwrap();
+        for (bg, fg) in [(WHITE, 0xff302e26), (0xff282c3a, 0xffdeddee)] {
+            let mut c = Canvas::new(570, 310).unwrap();
+            c.clear(bg);
+            for y in [43, 73, 103, 133] {
+                for x in [42, 200, 360] {
+                    c.fill(rect(x, y, 96, 13), fg)
+                }
+            }
+            let regions = spaced_text(&c, c.area(), (208, 108));
+            assert_eq!(regions.len(), 4);
+            assert!(regions.iter().all(|r| r.hit(208, 108)));
+            assert!(regions.iter().any(|r| r.w < 200 && r.h == 30));
+            assert!(spaced_text(&c, c.area(), (41, 240)).is_empty());
+            c.clear(bg);
+            for y in [30, 53, 76, 99] {
+                c.fill(rect(65, y, 208, 10), fg)
+            }
+            assert_eq!(spaced_text(&c, c.area(), (99, 80)).len(), 1);
+            c.clear(bg);
+            c.fill(rect(40, 50, 160, 30), fg);
+            assert!(spaced_text(&c, c.area(), (43, 57)).is_empty())
+        }
     }
     #[test]
     fn table_row_and_full_table_without_vertical_lines() {

@@ -15,9 +15,15 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
-## What's new in [3.8.1](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v3.8.1)
+## What's new in [4.0.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.0.0)
 
-To upgrade from 3.0.0, check for updates in Settings or run the installer above. Your data, shortcuts and startup preference carry over.
+Upgrade through Settings or run the installer above. Your records, shortcuts and startup preference carry over.
+
+- Capture a region, review the recognized cells and export to XLSX, CSV or TSV. For translation, start with the built-in Chinese–English glossary or import your own TSV. Connecting to an OpenAI-compatible service requires explicit review before each request. Only the approved text and translation parameters are sent. Keys stay in Windows Credential Manager.
+- Record a region, window or monitor as MP4 or GIF. The microphone, system audio and shortcut overlay start off. Use the timeline and drag a crop box to save a separate clip.
+- Open a sticky note from the text history, check off tasks or set a reminder. The file shelf can collect files from different folders and copy or zip them together. Tools now offers 128 entries, including reusable workflows.
+
+![Changing rack layers and materials](docs/images/挂架演示-4.0.gif)
 
 - Press **Ctrl+K** in the main panel for the launcher. Search tools, tags and records or enter a calculation. Assign global shortcuts for the launcher and toolbox in Settings.
 - Ctrl-click or Ctrl-drag on the rack to select multiple items. Press **Ctrl+G** to stack items on one rod. Drag images and notes back to the basket or envelope to detach them.
@@ -47,7 +53,9 @@ To upgrade from 3.0.0, check for updates in Settings or run the installer above.
 
 ## Local data and updates
 
-Both builds use `%LOCALAPPDATA%\ClothesRack-Rust`. Uninstalling keeps this directory. Clipboard collection, Home content previews, persistent OCR indexing, daily snapshots and crash recovery for selections are opt-in. Presentation mode hides the rack and pins and pauses collection. Right-click the tray icon to exit.
+By default both builds use `%LOCALAPPDATA%\ClothesRack-Rust`. Uninstalling keeps this directory. Clipboard collection, Home content previews, persistent OCR indexing, daily snapshots and crash recovery for selections are opt-in. Presentation mode hides the rack and pins and pauses collection. Right-click the tray icon to exit.
+
+For a separate portable profile, place an empty `ClothesRack.portable` file beside the standalone EXE, or start it with `--portable`. The application will use a writable `PortableData` folder beside the EXE.
 
 For another PC, choose **Settings → Data → Transfer & preferences**. The preference-only file excludes history and paths. A full transfer folder contains unencrypted notes, settings, file references, locally managed images and pins. Keep it private. External files are referenced by path. Restore only your own trusted backups.
 

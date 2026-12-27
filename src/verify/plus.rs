@@ -22,6 +22,99 @@ pub(super) fn files_ready(app: &mut App) -> io::Result<()> {
     }
     assert_ok(app.file_job.is_none(), "文件任务超时")
 }
+/// 使用与产品相同的挂架绘制路径生成文档演示。所有挂件均来自本轮合成资料。
+fn rack_gallery(app: &mut App) -> io::Result<()> {
+    let path = app.root.join("挂架演示-4.0.gif");
+    let file = fs::File::create_new(path)?;
+    let mut enc = gif::Encoder::new(file, 960, 214, &[]).map_err(io::Error::other)?;
+    enc.set_repeat(gif::Repeat::Infinite).map_err(io::Error::other)?;
+    let saved = app.s.clone();
+    let old = app.ui.row;
+    app.s.rack_focus = false;
+    app.s.hover = false;
+    app.s.reduce_motion = true;
+    app.s.rack_mut().rods[1].marker = Some(0xff3173b4);
+    app.open(Page::Rack)?;
+    app.timer(PULSE, 0);
+    app.slide = None;
+    app.paint()?;
+    settle_thumbs(app)?;
+    for (id, row, minimal, caption) in [
+        (1, 0, false, "01    悬停时放大缩略图"),
+        (13, 1, false, "02    移到另一根杆，挂点保持不动"),
+        (15, 2, false, "03    更换整架材质"),
+        (14, 1, true, "04    极简模式与挂杆标识色"),
+    ] {
+        app.s.theme = id;
+        app.s.minimal_rack = minimal;
+        app.ui.reset_sprites();
+        app.ui.row = row;
+        app.ui.hovered = None;
+        app.ui.lift = 0.;
+        app.paint()?;
+        let target = bounds(app, Act::Card(row, 1))?;
+        for i in 0..9 {
+            let mut c = Canvas::new(960, 214)?;
+            c.clear(if id == 15 { 0xff25334b } else { 0xffedf3fa });
+            let hover = (1..=7).contains(&i);
+            app.ui.hovered = hover.then_some((row, 1));
+            app.ui.lift = [0., 0.25, 0.6, 0.9, 1., 1., 0.7, 0.35, 0.][i];
+            app.paint()?;
+            let rendered = app.frame.as_ref().ok_or_else(|| io::Error::other("缺少挂架帧"))?;
+            let h = rendered.h * 960 / rendered.w;
+            c.smoothing(true);
+            c.blit(rendered, rect(0, 0, 960, h));
+            if hover {
+                let k = app.dpi * 960. / rendered.w as f32;
+                let x = ((target.x + target.w / 2) as f32 * k) as i32;
+                let y = ((target.y + target.h / 2) as f32 * k) as i32;
+                let p = [
+                    (x, y),
+                    (x + 2, y + 18),
+                    (x + 7, y + 13),
+                    (x + 12, y + 21),
+                    (x + 15, y + 19),
+                    (x + 10, y + 11),
+                    (x + 16, y + 10),
+                    (x, y),
+                ];
+                c.stroke(&p, 4., 0xfffefefe);
+                c.stroke(&p, 2., 0xff1f334b);
+            }
+            let tone = if id == 15 { 0xffedf6ff } else { INK };
+            c.literal(caption, rect(32, 165, 710, 31), 17, tone, true, false);
+            c.literal(
+                if minimal { "极简模式" } else { MATERIALS[id].1 },
+                rect(760, 165, 172, 31),
+                15,
+                tone,
+                false,
+                true,
+            );
+            let mut rgb = Vec::with_capacity(960 * 214 * 3);
+            for &p in c.pixels() {
+                rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8])
+            }
+            let mut frame = gif::Frame::from_rgb_speed(960, 214, &rgb, 12);
+            frame.delay = match i {
+                0 => 37,
+                4 => 90,
+                8 => 18,
+                _ => 6,
+            };
+            enc.write_frame(&frame).map_err(io::Error::other)?;
+        }
+    }
+    enc.into_inner().map_err(io::Error::other)?.sync_all()?;
+    app.ui.row = old;
+    app.ui.lift = 0.;
+    app.ui.hovered = None;
+    app.s = saved;
+    app.ui.reset_sprites();
+    app.close();
+    Ok(())
+}
+
 fn rack_actions(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     app.s.theme = 12;
     app.s.rack_focus = true;
@@ -33,6 +126,13 @@ fn rack_actions(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     app.slide = None;
     app.paint()?;
     settle_thumbs(app)?;
+    app.s.minimal_rack = true;
+    app.s.rack_mut().rods[0].marker = Some(0xff28a393);
+    app.paint()?;
+    snap(app, "极简挂架")?;
+    app.s.minimal_rack = false;
+    app.s.rack_mut().rods[0].marker = None;
+    app.paint()?;
     let before = app.s.rack().clone();
     let first = bounds(app, Act::Card(0, 0))?;
     let second = bounds(app, Act::Card(0, 1))?;
@@ -366,6 +466,8 @@ fn visuals(app: &mut App, report: &mut fs::File) -> io::Result<()> {
 }
 pub(super) fn run(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     let saved = app.s.clone();
+    rack_gallery(app)?;
+    writeln!(report, "通过 合成挂件导出切杆、悬停缩放、材质与极简挂架的 36 帧演示")?;
     rack_actions(app, report)?;
     workspace(app, report)?;
     project(app, report)?;

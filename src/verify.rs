@@ -263,6 +263,21 @@ fn verify_color() -> io::Result<()> {
             "排除应用或手动读取失败",
         )?;
         writeln!(report, "通过 编辑框复制样本可采集、排除同一进程不采集、手动读取仍有效")?;
+        let old = app.s.clone();
+        app.read_cancelled = false;
+        app.s.smart_clip = true;
+        app.s.collect_text = true;
+        app.accept_clip(Some(Collected::Text("select id from sample".into())))?;
+        assert_ok(app.s.texts[0].category == "SQL", "智能分类未写入")?;
+        app.s.collect_text = false;
+        app.s.expire_secret = 15;
+        app.notified = GetClipboardSequenceNumber();
+        app.accept_clip(Some(Collected::Text("验证码 654321".into())))?;
+        assert_ok(app.s.texts.len() == 1 && app.secret_deadline.is_some(), "敏感文字写入了历史或未安排到期清除")?;
+        app.s = old;
+        app.sync();
+        app.save()?;
+        writeln!(report, "通过 智能分类与敏感文字不入历史，独立清除开关不启用收集")?;
         let mut src = Canvas::new(800, 600)?;
         src.clear(0xff125abc);
         src.data()[344 * 800 + 420] = 0xff118844;
@@ -456,6 +471,38 @@ fn verify_color() -> io::Result<()> {
         assert_ok(paste() == "两行文字\r\n剪贴板编辑", "置顶记录应先粘贴")?;
         app.next_text(false)?;
         assert_ok(paste() == "新记录" && app.paste_queue.is_empty(), "连续粘贴顺序或收尾错误")?;
+        // 验证图文混排、在途取消与序号保护，始终只操作本测试窗口站。
+        let qpath = saved.to_string_lossy().to_string();
+        let pic = Item::Image(qpath.clone());
+        app.paste_queue.extend([pic.clone(), Item::Note(app.s.texts[0].id.clone())]);
+        app.next_text(false)?;
+        assert_ok(app.file_job.is_some(), "未启动后台图片读取")?;
+        app.paste_queue.clear();
+        app.paste_version += 1;
+        plus::files_ready(&mut app)?;
+        assert_ok(paste() == "新记录", "队列取消后仍写入剪贴板")?;
+        app.paste_queue.extend([pic, Item::Note(app.s.texts[0].id.clone())]);
+        app.next_text(false)?;
+        plus::files_ready(&mut app)?;
+        assert_ok(app.paste_queue.len() == 1 && copied_files() == Some(vec![qpath]), "混排图片未写入原文件")?;
+        app.next_text(false)?;
+        assert_ok(app.paste_queue.is_empty() && paste() == app.s.texts[0].content, "混排文字错误")?;
+        app.s.expire_secret = 15;
+        assert_ok(copy_text(app.h, "123456"), "隔离站写入失败")?;
+        app.secret_deadline = Some((GetClipboardSequenceNumber(), Instant::now()));
+        assert_ok(copy_text(app.h, "更新的内容"), "独立剪贴板更换失败")?;
+        app.expire_clip();
+        assert_ok(paste() == "更新的内容", "计时器误删更新内容")?;
+        assert_ok(copy_text(app.h, "123456"), "隔离站写入失败")?;
+        app.secret_deadline = Some((GetClipboardSequenceNumber(), Instant::now()));
+        app.expire_clip();
+        assert_ok(
+            IsClipboardFormatAvailable(windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32) == 0,
+            "到期敏感剪贴板没有清空",
+        )?;
+        app.s.expire_secret = 0;
+        copy_text(app.h, "新记录");
+        writeln!(report, "通过 图文队列异步拷贝、取消、敏感定时清除与新内容保护")?;
         app.ui.category = "验收分类".into();
         app.ui.refresh(&app.s);
         assert_ok(app.ui.list.len() == 1, "分类筛选失效")?;
@@ -660,6 +707,35 @@ fn verify_color() -> io::Result<()> {
         app.s = original;
         writeln!(report, "通过 左右键拖出独立配置、右键贴图、移动不复制、Esc、拖回与取消区、原挂件和外部原件保留")?;
 
+        let save_image = |app: &mut App, change: bool| -> io::Result<()> {
+            let mut image = Canvas::new(1366, 760)?;
+            image.clear(0xff8267ab);
+            let hash = records::fingerprint(&image);
+            app.s.shot_preview = false;
+            app.s.auto_hang = false;
+            app.write_shot(image, hash)?;
+            if change {
+                copy_text(app.h, "新内容优先");
+            }
+            let until = Instant::now() + Duration::from_secs(12);
+            while app.pending_shot.is_some() && Instant::now() < until {
+                app.finish_shot()?;
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            assert_ok(app.pending_shot.is_none(), "截图后台保存超时")?;
+            let path = &app.s.images[0];
+            let original = Canvas::load(path, 32768)?;
+            assert_ok(records::fingerprint(&original) == hash && app.s.owned.contains(path), "后台写入原件不一致")?;
+            if change {
+                assert_ok(paste() == "新内容优先", "后台保存误覆盖剪贴板")?
+            } else {
+                assert_ok(copied_files() == Some(vec![path.clone()]), "异步截图未同步文件格式")?
+            }
+            Ok(())
+        };
+        save_image(&mut app, false)?;
+        save_image(&mut app, true)?;
+        writeln!(report, "通过 后台单次 PNG 编码、原件回读及剪贴板变更保护")?;
         tools::verify_clip(&mut app, paste)?;
         writeln!(report, "通过 工具箱文字仅保存、保存并复制、Base64 正反转换、单位单行复制与二维码图片复制")?;
         assert_ok(OpenClipboard(app.h) != 0, "不能关闭测试剪贴板")?;
@@ -686,6 +762,17 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let thread = unsafe { GetWindowThreadProcessId(app.h, null_mut()) };
     assert_ok(thread != 0 && unsafe { GetThreadDesktop(thread) } == desk, "桌面隔离失败")?;
     writeln!(report, "创建隐藏窗口 {:?}，初始工作集与私有提交量 KiB {:?}", t.elapsed(), memory())?;
+    if std::env::args_os().nth(2).is_some_and(|s| s == "--record-test") {
+        sticky::verify(&mut app, &root)?;
+        writeln!(report, "通过 桌面便签原生点击、提醒、收起、外观保持、隐私演示、合并、撤销与关闭保留")?;
+        demo::verify(&root)?;
+        writeln!(report, "通过 演示画笔、聚光灯、放大镜合成画面")?;
+        record::verify(&root)?;
+        record::verify_panel(&mut app, &root)?;
+        writeln!(report, "通过 独立桌面绑定合成窗口录制、按钮暂停继续、停止、挂载与临时文件保护")?;
+        writeln!(report, "通过 MP4 与 GIF 逐帧写入、H.264 与静音 AAC 回读、时间与空间裁剪")?;
+        return Ok(());
+    }
     if std::env::args_os().nth(2).is_some_and(|s| s == "--tools-stress") {
         app.save()?;
         return tools::stress_tools(&mut app, &mut report);
@@ -757,6 +844,12 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             result.text.contains("\t2026") && result.text.contains("\t3690") && result.text.lines().count() == 2,
             "选区表格未还原行列",
         )?;
+        let sample = root.join("表格截图.png");
+        table.save(&sample)?;
+        app.direct_tool(120)?;
+        app.toolbox.as_mut().unwrap().identify_table(vec![sample.to_string_lossy().into_owned(); 2], None)?;
+        tools::check_ocr_table(&mut app)?;
+        writeln!(report, "通过 多张真实 OCR 表格合并、重复表头去除、原图与网格对照")?;
         let mut redacted = Canvas::new(750, 250)?;
         redacted.clear(WHITE);
         redacted.text("138 0000 0000", rect(16, 30, 700, 100), 54, INK, true, false);
@@ -813,7 +906,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         assert_ok(app.ui.list == [Item::Image(file.clone())], "无法通过识别正文搜索图片")?;
         app.frame.as_ref().unwrap().save(&root.join("图片文字搜索.png"))?;
         tools::verify_ocr(&mut app, &file)?;
-        writeln!(report, "通过 工具箱离线图片提字、原图显示和可选文字回读")?;
+        writeln!(report, "通过 工具箱离线提字、原图与文字回读、英译覆盖和独立翻译窗口")?;
         app.extract_text(file)?;
         let until = Instant::now() + Duration::from_secs(40);
         while app.ocr_task.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < until {
@@ -904,6 +997,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     }
     for name in ["工作资料", "常用工具"] {
         app.s.rack_mut().rods.push(Rod {
+            marker: None,
             rule: String::new(),
             name: name.into(),
             items: vec![],
@@ -988,7 +1082,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     // 直接枚举 Windows 子菜单，不打开用户桌面，也不执行任何命令。
     for active in [false, true] {
         if active {
-            app.paste_queue.push_back("sample".into());
+            app.paste_queue.push_back(Item::Note("sample".into()));
             app.remember(app.s.clone());
         }
         let tray = app.build_tray_menu()?;
@@ -1013,7 +1107,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         assert_ok(
             children == 7
                 && count <= 24
-                && [2, 3, 26, 5, 63, 7, 8, 17, 20, 18, 66, 67, 70, 75, 77, 78, 79, 80, 100]
+                && [2, 3, 26, 5, 63, 7, 8, 17, 20, 18, 66, 67, 70, 75, 77, 78, 79, 80, 86, 87, 88, 89, 90, 100]
                     .iter()
                     .all(|i| ids.contains(i)),
             "托盘分组缺少常用命令",
@@ -1249,6 +1343,8 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             let (tx, rx) = std::sync::mpsc::channel();
             app.ui.checking = true;
             app.updates = Some(update::Job {
+                retrying: Default::default(),
+                sample: None,
                 cancelled: Default::default(),
                 manual: false,
                 progress: Some((
@@ -2480,6 +2576,28 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     }
     let preview = app.pins[0].img.w;
     assert_ok(preview <= 4800 && app.pins[0].pending_size.is_some(), "大图预览未缩小")?;
+    let win = app.pins[0].hwnd;
+    let scale = app.pins[0].scale;
+    app.event(&MSG { hwnd: win, message: WM_MOUSEWHEEL, wParam: 120 << 16, ..unsafe { zeroed() } })?;
+    assert_ok(app.pins[0].preview && app.pins[0].scale > scale, "滚轮放大意外固定了临时预览")?;
+    let area = app.pins[0].image_area();
+    let inside = (area.x + area.w / 2) | ((area.y + area.h / 2) << 16);
+    for message in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+        app.event(&MSG { hwnd: win, message, lParam: inside as isize, ..unsafe { zeroed() } })?;
+    }
+    assert_ok(app.file_job.is_some(), "双击没有异步请求原图")?;
+    plus::files_ready(app)?;
+    assert_ok(
+        app.pins[0].preview && app.pins[0].img.w == 5500 && (app.pins[0].scale - 1.).abs() < 0.001,
+        "原始尺寸查看错误",
+    )?;
+    app.pins.clear();
+    app.preview_image(Item::Image(path.to_string_lossy().into_owned()))?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.preview_task.is_some() && Instant::now() < until {
+        pump(app, 25)?
+    }
+    writeln!(report, "通过 大图预览滚轮缩放和双击 1:1，不改变临时预览身份")?;
     let pin = &app.pins[0];
     let hwnd = pin.hwnd;
     let b = pin.hits.iter().find(|(_, a)| *a == Act::Lock).ok_or_else(|| io::Error::other("大图固定按钮缺失"))?.0;
@@ -2505,14 +2623,21 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     app.close();
     let img = Canvas::load(first.path(), 512)?;
     app.show_shot(&img, first.path(), Some(&root.join("截图完成.png")))?;
-    let (h, _, ref hits) = *app.shot.as_ref().unwrap();
+    let h = app.shot.as_ref().unwrap().hwnd;
+    let card = app.shot.as_ref().unwrap();
     assert_ok(
-        unsafe { IsWindowVisible(h) } != 0
-            && [Act::Copy, Act::Pin, Act::Edit, Act::Ocr, Act::Qr, Act::Save, Act::SendTool]
+        unsafe { IsWindowVisible(h) != 0 }
+            && [Act::Pin, Act::Edit, Act::Ocr, Act::SendTool, Act::More]
                 .iter()
-                .all(|a| hits.iter().any(|(_, b)| a == b)),
-        "截图操作卡不完整",
+                .all(|a| card.hits.iter().any(|(_, b)| a == b)),
+        "截图卡片默认动作缺失",
     )?;
+    let k = pos(h).w as f32 / 308.;
+    let xy = (270. * k) as i32 | (((166. * k) as i32) << 16);
+    app.event(&MSG { hwnd: h, message: WM_MOUSEMOVE, lParam: xy as isize, ..unsafe { zeroed() } })?;
+    let card = app.shot.as_mut().unwrap();
+    assert_ok(shot::ACTIONS.iter().all(|(a, _)| card.hits.iter().any(|(_, b)| a == b)), "悬停没有展开完整操作")?;
+    card.draw(&app.s, Some(&root.join("截图卡片展开.png")))?;
     app.event(&MSG { hwnd: h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } })?;
     assert_ok(app.shot_until.is_none(), "截图卡片悬停没有暂停")?;
     app.event(&MSG { hwnd: app.h, message: WM_TIMER, wParam: SHOT, ..unsafe { zeroed() } })?;
@@ -2527,7 +2652,7 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     app.s.shot_seconds = 1;
     app.s.shot_outside = true;
     app.show_shot(&img, first.path(), None)?;
-    let h = app.shot.as_ref().unwrap().0;
+    let h = app.shot.as_ref().unwrap().hwnd;
     // 不构造伪造设备句柄，也不操作真实桌面。验收事件路由和窗口队列，保证快速点击不依赖轮询。
     assert_ok(!app.event(&MSG { hwnd: h, message: WM_INPUT, ..unsafe { zeroed() } })?, "通知截断原始鼠标消息")?;
     app.event(&MSG { hwnd: h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } })?;
@@ -2539,7 +2664,7 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     app.s.shot_outside = false;
     for round in 0..3 {
         app.show_shot(&img, first.path(), None)?;
-        let h = app.shot.as_ref().unwrap().0;
+        let h = app.shot.as_ref().unwrap().hwnd;
         app.event(&MSG { hwnd: h, message: OUTSIDE_SHOT, ..unsafe { zeroed() } })?;
         assert_ok(
             app.shot.is_some() && app.shot_until.is_some_and(|t| t <= Instant::now() + Duration::from_secs(1)),
@@ -2562,7 +2687,8 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
             report,
             "卡片计时复核 剩余毫秒={:?} 指针位于卡片内={}",
             app.shot_until.map(|t| t.saturating_duration_since(Instant::now()).as_millis()),
-            app.shot.as_ref().is_some_and(|(h, _, _)| {
+            app.shot.as_ref().is_some_and(|card| {
+                let h = &card.hwnd;
                 let (x, y) = cursor();
                 pos(*h).hit(x, y)
             })
@@ -3222,7 +3348,7 @@ fn parity(app: &mut App, root: &Path, item: &Item, report: &mut fs::File) -> io:
     // 仅自动收集独立工作区内的手动测试图，确保下拉验收不会提交任何系统回收操作。
     let path = root.join("飞入测试.png");
     fs::copy(&plain, &path)?;
-    app.accept_image(records::fingerprint(&Canvas::load(&plain, 32768)?), None, Some(path.clone()), true)?;
+    app.accept_image(records::fingerprint(&Canvas::load(&plain, 32768)?), None, Some(path.clone()))?;
     assert_ok(app.ui.page == Page::Rack && app.ui.arrival.is_some() == animations(), "飞入动画没有跟随系统动画设置")?;
     settle_thumbs(app)?;
     app.ui.arrival = None;
@@ -3302,6 +3428,7 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
     assert_ok(app.drag_entered.is_none() && unsafe { IsWindowVisible(app.h) } == 0, "取消拖入后接收带仍显示")?;
     app.s.theme = 6;
     app.s.rack_mut().rods.push(Rod {
+        marker: None,
         rule: String::new(),
         name: "目标杆".into(),
         pull_locked: false,

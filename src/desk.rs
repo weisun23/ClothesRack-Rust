@@ -167,6 +167,13 @@ pub enum Act {
     Customize,
     DragAction(usize),
     ShotTime,
+    ShotActions,
+    MinimalRack,
+    FavoriteSettings,
+    SmartClip,
+    Protection,
+    Redact,
+    FileClips,
     HoverTime,
     HideTime,
     PreviewSample,
@@ -186,6 +193,8 @@ pub enum Act {
     Ocr,
     Table,
     Cover,
+    Review,
+    Translate,
     NextRegion,
     Combine(bool),
     Qr,
@@ -295,6 +304,11 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (0, Act::Appearance, "界面外观", "浅色、深色或跟随 Windows。"),
     (0, Act::Display, "显示器与上沿响应", "选择挂架显示器，可逐屏关闭上沿响应。"),
     (0, Act::Go(Page::Themes), "外观材质", "预览全架材质，点击保存。"),
+    (8, Act::Protection, "敏感内容定时清除", "只清除仍未变化的敏感文字，默认关闭。"),
+    (8, Act::Redact, "截图脱敏规则", "管理本机正则，按需逐项复核。"),
+    (7, Act::SmartClip, "智能分类与建议", "识别格式，自动为新收集的文字分类。"),
+    (7, Act::FileClips, "文件复制收藏", "仅手动收藏当前复制的文件路径。"),
+    (2, Act::ShotActions, "截图卡片操作", "选择三个常用按钮和本机识别建议。"),
     (2, Act::ShotTime, "截图通知时长", "鼠标停在卡片时暂停，移开后重新计时。"),
     (9, Act::DragAction(0), "左键拖出", "拖向外部应用、桌面贴图或复制内容。"),
     (9, Act::DragAction(1), "右键拖出", "只点右键仍打开原菜单，拖出后按落点操作。"),
@@ -320,7 +334,7 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (5, Act::RepairLinks, "修复失效路径", "在指定目录中按同名匹配失效挂件。"),
     (5, Act::Usage, "存储管理", "查看磁盘用量、无引用截图、相似图和回收站"),
     (6, Act::Update, "检查更新", "查询正式版，可查看进度并重试。"),
-    (6, Act::Releases, "发布记录", "打开 GitHub 的本项目发布页。"),
+    (6, Act::Releases, "发布记录", "查看版本日志、常见问题或 GitHub 发布页。"),
     (6, Act::License, "开源许可", "查看本版本随附的第三方许可。"),
     (6, Act::Diagnostics, "运行诊断", "查看运行状态，可导出不包含个人内容的报告。"),
     (0, Act::Visual, "配色、字号与密度", "设置强调色、文字大小和紧凑视图。"),
@@ -379,6 +393,16 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
             let (k, m) = s.hotkey(i);
             key_label(k, m)
         }
+        Act::SmartClip => on(s.smart_clip),
+        Act::Protection => {
+            if s.expire_secret == 0 {
+                on(false)
+            } else {
+                format!("{} 秒", s.expire_secret)
+            }
+        }
+        Act::FileClips => format!("{} 项", s.file_clips.len()),
+        Act::Redact => format!("{} 条", s.redact_rules.len()),
         Act::ShotTime => format!("{} 秒", s.shot_seconds),
         Act::DragAction(i) => DRAG_ACTIONS[s.drag_actions[i]].to_owned(),
         Act::HoverTime => format!("{} ms", s.hover_delay),
@@ -508,6 +532,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
         let synonyms = match act {
             Act::Portable => "迁移 偏好 备份 仅设置 原图 导入 导出 贴图",
             Act::ClipPause => "定时暂停 剪贴板",
+            Act::ShotActions => "通知 按钮 自定义 扫码 智能建议 工具 截图",
             Act::ShotTime | Act::Switch(29) => "截图 通知 时间 自动关闭 右下角 弹窗 消失",
             Act::DragAction(_) => "左键 右键 拖拽 拖动 拖出 贴图 复制 取消",
             Act::Autostart => "自启 登录启动 开机自启 开机自动启动",
@@ -1147,6 +1172,12 @@ fn material(c: &mut Canvas, r: Area, id: usize, row: usize, motion: Option<(f32,
         band.extend(path.iter().map(|p| PointF { X: p.X, Y: p.Y + dy * k }));
         c.strand(&band, (thickness * k).max(0.75), color)
     };
+    if !miniature && s.minimal_rack {
+        let ink = s.rack().rods[row].marker.unwrap_or(ACCENT[id]);
+        layer(c, 1., if active { 3.2 } else { 2. }, 0x47ffffff);
+        layer(c, 0., if active { 2.2 } else { 1.4 }, tint(ink, if active { 230 } else { 124 }));
+        return;
+    }
     // 后排保留同一套几何和材质，用窄轮廓代替反复叠加高光，避免多根绳抢前景。
     if !active {
         let color = match id {
@@ -1373,7 +1404,8 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
     let (w, h) = if small { (10, 22) } else { (13, 29) };
     let top = y - if matches!(id, 5..=11) { 10 } else { 7 };
     let r = rect(x - w / 2, top, w, h);
-    c.rounded(r.shifted(1, 2), 3, 0x3d2b2130);
+    c.rounded(r.shifted(2, 3).inset(-1), 4, 0x19202236);
+    c.rounded(r.shifted(1, 2), 3, 0x4d2b2130);
     c.rounded(r, 3, edge);
     c.rounded(r.inset(1), 2, body);
     c.rounded(rect(r.x + 1, top + 1, w - 3, 3), 2, tint(light, 193));
@@ -1392,6 +1424,8 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool) {
     }
     c.rounded(rect(r.x, mid - 1, w, 3), 1, metal);
     c.fill(rect(r.x + 1, mid - 1, w - 2, 1), glint);
+    c.rounded(rect(r.x + 3, r.y + h - 4, w - 6, 2), 1, tint(edge, 135));
+    c.fill(rect(r.x + 3, r.y + h - 2, w - 6, 1), tint(light, 185));
     if !small {
         c.rounded(rect(x - 2, mid - 2, 5, 5), 2, metal);
         c.rounded(rect(x - 1, mid - 1, 3, 3), 2, glint);
@@ -1917,7 +1951,7 @@ impl Ui {
             let first = (visible as f32 * c.h as f32 / h as f32) as usize * c.w as usize;
             c.data()[first..].fill(0);
         }
-        if matches!(id, 5 | 6 | 8..=10) {
+        if !s.minimal_rack && matches!(id, 5 | 6 | 8..=10) {
             let colors = if id == 10 {
                 [0xff43291f, 0xff83503b, 0xffbe8b69, 0xff36211b]
             } else if matches!(id, 8 | 9) {
@@ -1983,7 +2017,7 @@ impl Ui {
             // 挂件少时尽量保持桌面居中，满架时再让出右侧入口。
             let balance = ((right - left) / 2).clamp(-room / 2 - stagger, room / 2 - stagger);
             let start = left + room / 2 + stagger + balance - limit.min(offset);
-            if !compact && matches!(id, 12 | 13 | 15) {
+            if !s.minimal_rack && !compact && matches!(id, 12 | 13 | 15) {
                 let y = |f: f32| height(id, ri, f, self.anchor, self.pull, s.spacing()).round() as i32;
                 ornaments(c, id, rect(0, 0, w, h), Some((start, pitch, n, right)), y);
             }
@@ -2056,7 +2090,11 @@ impl Ui {
                             let card = rect(9, 20, cw, ch);
                             tile.card(card);
                             self.thumb(&mut tile, it, card.inset(4), s);
-                            clip(&mut tile, id, i, cw / 2 + 9, 12, compact);
+                            if s.minimal_rack {
+                                tile.rounded(rect(cw / 2 + 6, 9, 6, 15), 3, accent)
+                            } else {
+                                clip(&mut tile, id, i, cw / 2 + 9, 12, compact);
+                            }
                             self.sprites.insert(key, tile);
                         }
                     }
@@ -2090,7 +2128,12 @@ impl Ui {
                     } else {
                         0
                     };
-                    clip(c, id, i, x + tilt, y, compact);
+                    if s.minimal_rack {
+                        c.rounded(rect(x - 3, y - 3, 6, 15), 3, row.marker.unwrap_or(accent));
+                    } else {
+                        let lift = if hot { (self.lift * 2.).round() as i32 } else { 0 };
+                        clip(c, id, i, x + tilt / 2, y - lift, compact);
+                    }
                 }
                 if compact {
                     c.rounded(r.inset(2), 8, 0x61f0f3f8)
@@ -2153,6 +2196,7 @@ impl Ui {
             let row = &rack.rods[ri];
             let ry = ri as i32 * s.rod_gap + 5;
             let label = rect(10, ry, left - 42, 24);
+            let accent = row.marker.unwrap_or(accent);
             let color = if ri == active { WHITE } else { INK };
             c.rounded(label.shifted(0, 1), 9, 0x26121d32);
             c.rounded(label, 9, if ri == active { tint(accent, 249) } else { 0xe5f9fbff });
@@ -2177,6 +2221,10 @@ impl Ui {
                 }
                 name.x += 14;
                 name.w -= 14;
+            }
+            if let Some(ink) = row.marker.filter(|_| ri != active) {
+                c.rounded(rect(label.x + label.w - 11, ry + 8, 7, 7), 3, ink);
+                name.w -= 11;
             }
             if !row.rule.is_empty() {
                 c.rounded(rect(name.x + name.w - 8, name.y + 7, 6, 6), 3, 0xff23c499);
@@ -2237,6 +2285,45 @@ impl Ui {
                 if rack.default == active { self.pull } else { 0. },
                 s.spacing(),
             ) as i32;
+            if s.minimal_rack {
+                let ink = rack.rods[rack.default].marker.unwrap_or(accent);
+                let hot = self.hot == act;
+                let tile = rect(x - 21, y + 6, 42, 37);
+                c.rounded(rect(x - 2, y - 2, 4, 12), 2, ink);
+                c.rounded(tile.shifted(0, 2), 10, 0x23132236);
+                c.rounded(tile, 10, if hot { ink } else { WHITE });
+                let color = if hot { WHITE } else { ink };
+                let yy = tile.y + 10;
+                c.outline(rect(x - 10, yy, 20, 16), false, 1.6, color);
+                match n {
+                    0 => {
+                        c.stroke(
+                            &[(x - 9, yy + 14), (x - 3, yy + 7), (x + 2, yy + 12), (x + 6, yy + 9), (x + 9, yy + 13)],
+                            1.3,
+                            color,
+                        );
+                        c.rounded(rect(x + 2, yy + 3, 4, 4), 2, color)
+                    }
+                    1 => c.stroke(&[(x - 9, yy + 2), (x, yy + 9), (x + 9, yy + 2)], 1.6, color),
+                    _ => {
+                        c.stroke(&[(x - 5, yy), (x - 5, yy - 4), (x + 5, yy - 4), (x + 5, yy)], 1.6, color);
+                        c.stroke(&[(x - 9, yy + 6), (x + 9, yy + 6)], 1.4, color)
+                    }
+                }
+                if count > 0 {
+                    c.rounded(rect(x - 15, y + 40, 31, 15), 7, ink);
+                    c.text(
+                        &if count > 999 { "999+".to_owned() } else { count.to_string() },
+                        rect(x - 15, y + 39, 31, 16),
+                        11,
+                        WHITE,
+                        true,
+                        true,
+                    );
+                }
+                self.hits.push((rect(x - 23, y - 3, 46, 59), act));
+                continue;
+            }
             if n == 2 {
                 // 金属提手挂在默认杆上，工具箱开合与图片篮子相互独立。
                 let hover = self.hot == act;
@@ -2303,6 +2390,7 @@ impl Ui {
             let hot = self.hot == act
                 || self.arrival.as_ref().is_some_and(|(item, _)| n == 0 && matches!(item, Item::Image(_)));
             let r = if hot { rect(x - 31, y - 7, 62, 75) } else { rect(x - 29, y - 7, 58, 70) };
+            c.rounded(rect(x - 21, y + 16, 44, 33), 8, 0x19263548);
             if hot {
                 c.rounded(r.inset(-2), 14, tint(accent, 55));
             }
@@ -2602,7 +2690,7 @@ impl Ui {
                 } else if j == 0 && guide && !s.hover {
                     ("悬停大图当前关闭", "旧版的显示选择已保留。", "查看预览设置", Act::Guide)
                 } else if j == 0 && guide {
-                    ("试试多选和叠放", "Ctrl 拖框选中，Ctrl+G 叠放。", "查看新版用法", Act::Guide)
+                    ("探索 4.0 新功能", "录屏、截图翻译、表格与桌面便签。", "打开新工具", Act::Guide)
                 } else if j == 0 {
                     ("本机工具箱", "图片、表格、代码与日常工具。", "打开工具箱", Act::Go(Page::Tools))
                 } else if !s.focused() && !self.recent_actions.is_empty() {
@@ -2841,7 +2929,7 @@ impl Ui {
         if !undo {
             if img {
                 btn(c, Act::ViewMode, rect(654, 29, 97, 34), VIEW_NAMES[s.basket_view], false)
-            } else if text {
+            } else if text || selected > 0 {
                 btn(c, Act::Sequence, rect(654, 29, 97, 34), "连续粘贴", false)
             } else if has_filters {
                 btn(c, Act::ClearFilters, rect(654, 29, 97, 34), "重置筛选", false)
@@ -3700,6 +3788,10 @@ impl Ui {
             } else {
                 self.query.as_str()
             };
+            let fav = rect(307, 29, 34, 34);
+            c.rounded(fav, 9, if hot == Act::FavoriteSettings { PALE } else { 0xfff2f6fb });
+            c.literal(if s.setting_favorites.is_empty() { "☆" } else { "★" }, fav, 20, active, true, true);
+            self.hits.push((fav, Act::FavoriteSettings));
             let search = rect(348, 27, 242, 38);
             let minimize = rect(722, 29, 36, 34);
             if hot == Act::Minimize {
@@ -3752,6 +3844,15 @@ impl Ui {
             Page::Storage => self.draw_storage(c, s),
             Page::Themes => {
                 c.text("悬停试看，点击后应用到所有场景和挂杆。", rect(204, 87, 584, 31), 13, MUTED, false, false);
+                button(
+                    c,
+                    &mut self.hits,
+                    Act::MinimalRack,
+                    rect(348, 28, 106, 35),
+                    if s.minimal_rack { "✓ 极简" } else { "极简模式" },
+                    s.minimal_rack,
+                    hot,
+                );
                 button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "线色与弧度…", false, hot);
                 button(c, &mut self.hits, Act::Animation, rect(615, 28, 135, 35), "动画设置…", false, hot);
                 // 先展示四款新绳线，历史配置编号保持不变。每行四张，展开和折叠侧栏都不需要滚动。
@@ -3933,6 +4034,9 @@ impl Ui {
                     9 => "只点右键仍打开原菜单，拖出后按落点操作。",
                     _ => "自动收集仅保存在本机，专注期间暂停。",
                 };
+                if hot == Act::FavoriteSettings {
+                    hint = "右键设置项可以收藏，点击星标快速定位。"
+                }
                 let is_hot = |a: Act| hot == a || self.setting_focus == a;
                 let flags = flags(s, self.startup && !self.startup_disabled);
                 let mut defaults = State::default();
@@ -3945,6 +4049,7 @@ impl Ui {
                         0 => 65,
                         9 => 51,
                         2 => 51,
+                        7 => 51,
                         6 => 42,
                         5 => 50,
                         _ => 56,
@@ -4087,12 +4192,12 @@ impl Ui {
                     }
                     for (i, &(name, _)) in SHORTCUTS.iter().enumerate() {
                         let x = 205 + (i % 2) as i32 * 298;
-                        let y = 176 + (i / 2) as i32 * 27;
+                        let y = 176 + (i / 2) as i32 * 25;
                         let (key, mods) = s.hotkey(i);
                         let a = Act::Binding(i);
                         let bad = self.conflicts & (1 << i) != 0;
-                        let r = rect(x + 99, y, 161, 26);
-                        c.text(name, rect(x, y, 98, 26), 13, if bad { RED } else { INK }, false, false);
+                        let r = rect(x + 99, y, 161, 24);
+                        c.text(name, rect(x, y, 98, 24), 13, if bad { RED } else { INK }, false, false);
                         c.rounded(
                             r,
                             6,
@@ -4122,7 +4227,7 @@ impl Ui {
                         self.hits.push((r, a));
                         if key != 0 {
                             let clear = Act::ClearKey(i);
-                            let b = rect(x + 261, y, 26, 26);
+                            let b = rect(x + 261, y, 26, 24);
                             c.text("×", b, 16, if hot == clear { RED } else { MUTED }, false, true);
                             self.hits.push((b, clear));
                             if hot == clear {
@@ -4140,9 +4245,10 @@ impl Ui {
                     } else {
                         match tab {
                             0 => 55,
-                            3 | 8 => 61,
+                            3 => 61,
+                            8 => 44,
                             5 => 40,
-                            7 => 45,
+                            7 => 36,
                             _ => 48,
                         }
                     };
@@ -4695,6 +4801,7 @@ mod tests {
         let mut s = State::default();
         for n in 0..2 {
             s.rack_mut().rods.push(Rod {
+                marker: None,
                 name: format!("样本{n}"),
                 rule: String::new(),
                 items: vec![],

@@ -1,6 +1,7 @@
 //! 文件和批量图片工具复用工具箱标签、工作线程、原生文件对话框和结果面板。
 //! 拖入只预览。写入由用户手动触发，默认每批单独建目录。
 use super::*;
+mod collection;
 use crate::files::{checksum, ordinary, verified_copy};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -58,14 +59,14 @@ impl Toolbox {
         let choices = modes(id);
         let mut left = x;
         for (i, title) in choices.iter().enumerate() {
-            let width = if id == 84 { 88 } else { 108 };
+            let width = if id == 84 || id >= 109 { 88.min((w - 278) / choices.len() as i32) } else { 108 };
             self.button(c, rect(left, 105, width - 6, 32), title, Action::Mode(i), mode == i);
             left += width;
         }
         if choices.is_empty() {
             c.text(CARDS[id].3, rect(left, 105, w - 315, 32), 13, MUTED, false, false)
         }
-        if id != 80 {
+        if id != 80 && !matches!(id, 110..=112) {
             self.button(c, rect(x + w - 265, 103, 104, 37), "刷新预览", Action::Run, false);
         }
         let label = match id {
@@ -74,6 +75,12 @@ impl Toolbox {
             81 => "拆分到…",
             82 => "合并到…",
             90 => "打开批注编辑器",
+            108 => "导出全部帧…",
+            109 if mode == 0 => "压缩到…",
+            109 => "解压到…",
+            110..=112 => "开始分析",
+            113 if mode == 2 => "打包到…",
+            113 => "复制到…",
             _ => "另存到…",
         };
         self.button(
@@ -82,7 +89,7 @@ impl Toolbox {
             if busy { "取消处理" } else { label },
             if busy {
                 Action::Cancel
-            } else if id == 80 {
+            } else if id == 80 || matches!(id, 110..=112) {
                 Action::Run
             } else {
                 Action::ExportBatch
@@ -90,6 +97,13 @@ impl Toolbox {
             true,
         );
         let info = match id {
+            108 => "预览显示首帧和各帧时长，导出合成后的逐帧 PNG。",
+            109 => "打包前核对文件列表，解压前检查路径。输出不会覆盖已有文件。",
+            110 => "按大小筛选后比较文件摘要，不移动或删除任何文件。",
+            111 => "按子目录、文件类型或体积排列，最多统计十万项。",
+            112 => "选择文件或目录，文字结果可复制或另存。",
+            113 if mode == 3 => "支持 {文件名}、{序号} 和 {日期}，原件保留。",
+            113 => "多次拖入会追加，保留原件。按住「拖出」拖到其他程序。",
             79 => "支持 {序号}、{文件名}、{日期}  ·  自动保留扩展名",
             80 => "按相对路径对比，跳过目录联接和符号链接。内容模式会读取两侧文件。",
             81 => "单位 MB，取值 1 到 4096。与分片一同保留 .rackparts 清单。",
@@ -100,6 +114,7 @@ impl Toolbox {
             _ => "在第一张图片上标注，按 Ctrl+Enter 批量另存，保留所有原件。",
         };
         let param = match id {
+            113 if mode == 3 => "命名规则",
             79 => "命名规则",
             81 => "分片 MB",
             83 => "上限 KB",
@@ -131,11 +146,16 @@ impl Toolbox {
             80 => "比较目录",
             81 => "源文件",
             82 => "分片清单",
-            83..=85 | 90 => "源图片",
+            83..=85 | 90 | 108 => "源图片",
+            109..=113 => "已选",
             _ => "源文件",
         };
         c.text(&format!("{caption}  {file_count}"), rect(x + 14, y + 9, l - 145, 32), 15, INK, true, false);
-        if id == 80 {
+        if matches!(id, 109..=113) && !(id == 109 && mode == 1) {
+            self.link(c, rect(x + l - 189, y + 11, 51, 30), "清空", Action::Clear);
+            self.link(c, rect(x + l - 134, y + 11, 64, 30), "文件夹", Action::OpenOther);
+            self.button(c, rect(x + l - 67, y + 11, 57, 30), "文件", Action::Open, false)
+        } else if id == 80 {
             self.button(c, rect(x + l - 138, y + 11, 58, 30), "左侧", Action::Open, false);
             self.button(c, rect(x + l - 72, y + 11, 58, 30), "右侧", Action::OpenOther, false)
         } else {
@@ -220,6 +240,12 @@ impl Toolbox {
         if folder {
             self.button(c, rect(x + w - 142, h - 47, 142, 33), "打开输出文件夹", Action::OpenFolder, false)
         }
+        if id == 113 && file_count > 0 {
+            self.button(c, rect(x, h - 47, 78, 33), "拖出", Action::DragFiles, false);
+            self.link(c, rect(x + 82, h - 47, 102, 33), "移除当前行", Action::RemoveFile);
+            self.link(c, rect(x + 186, h - 47, 91, 33), "复制文件", Action::CopyFiles);
+        }
+        let padding = if id == 113 && file_count > 0 { 283 } else { 0 };
         let status = if self.draft.status.is_empty() {
             "预览不会改动原件，切换工具会停止当前任务"
         } else {
@@ -227,7 +253,7 @@ impl Toolbox {
         };
         c.text(
             status,
-            rect(x + 2, h - 49, w - if folder { 155 } else { 8 }, 37),
+            rect(x + 2 + padding, h - 49, w - padding - if folder { 155 } else { 8 }, 37),
             13,
             if self.draft.invalid { paint::RED } else { MUTED },
             false,
@@ -238,13 +264,25 @@ impl Toolbox {
         if paths.is_empty() {
             return Ok(());
         }
+        if matches!(id, 109..=113) && !(id == 109 && self.draft.mode == 1) {
+            let mut seen = HashSet::new();
+            paths = self.draft.fields[0]
+                .lines()
+                .map(str::to_owned)
+                .chain(paths)
+                .filter(|p| seen.insert(p.to_lowercase()))
+                .collect()
+        }
+        if (id == 108 || id == 109 && self.draft.mode == 1) && paths.len() != 1 {
+            return Err(problem("请一次选择一个文件"));
+        }
         if paths.len() > 1000 || paths.iter().map(String::len).sum::<usize>() > 950_000 {
             return Err(problem("最多一次处理 1000 个文件，请分批操作"));
         }
         if paths.iter().any(|p| p.contains(['\n', '\r', '\0']) || !Path::new(p).is_absolute()) {
             return Err(problem("请选择本地绝对路径"));
         }
-        if matches!(id, 81 | 82) && paths.len() != 1 {
+        if matches!(id, 81 | 82 | 100) && paths.len() != 1 {
             return Err(problem("请一次选择一个文件"));
         }
         if matches!(id, 83..=85 | 90) && !paths.iter().all(|p| model::is_image(p)) {
@@ -259,7 +297,7 @@ impl Toolbox {
             }
         }
         self.replace_source(paths.join("\n"));
-        if id != 80 || self.draft.fields[0].lines().count() == 2 {
+        if !matches!(id, 110..=111) && (id != 80 || self.draft.fields[0].lines().count() == 2) {
             self.start()?
         }
         Ok(())
@@ -288,7 +326,10 @@ impl Toolbox {
                     return Ok(());
                 }
                 81 | 82 => choose(false, if id == 81 { "" } else { "rackparts" }).into_iter().collect(),
-                _ => choose_many(id != 79)?,
+                109 if self.draft.mode == 1 => choose(false, "zip").into_iter().collect(),
+                108 => choose(false, "gif").into_iter().collect(),
+                109..=113 if a == Action::OpenOther => select_directory("添加文件夹").into_iter().collect(),
+                _ => choose_many(id != 79 && id < 109)?,
             };
             return self.batch_paths(id, paths);
         }
@@ -502,6 +543,110 @@ struct Manifest {
 fn chunk_name(i: usize) -> String {
     format!("片段-{:05}.part", i + 1)
 }
+/// 从 UTF-8 原件流式写入分段文件。保留每个字符、BOM 和换行，按文件名顺序拼回即为原文。
+fn split_utf8(source: &Path, dir: &Path, mode: usize, arg: &str, stop: &AtomicUsize) -> io::Result<usize> {
+    use std::io::{BufReader, BufWriter};
+    let size = if mode == 2 { 1 } else { num(arg, 1, 1_000_000)? as usize };
+    let info = ordinary(source)?;
+    if !info.is_file() || info.len() == 0 {
+        return Err(problem("请选非空 UTF-8 文本文件"));
+    }
+    let mut stream = BufReader::with_capacity(65536, fs::File::open(source)?);
+    let mut created = Vec::new();
+    let result = (|| {
+        let mut block = vec![0u8; 65540];
+        let mut carry = 0;
+        let mut file: Option<BufWriter<fs::File>> = None;
+        let (mut count, mut blank, mut any) = (0, true, false);
+        loop {
+            checked(stop)?;
+            let n = stream.read(&mut block[carry..])?;
+            if n == 0 {
+                if carry != 0 {
+                    return Err(problem("末尾不是完整的 UTF-8 字符"));
+                }
+                break;
+            }
+            let len = n + carry;
+            let bytes = &block[..len];
+            let valid = match std::str::from_utf8(bytes) {
+                Ok(v) => v,
+                Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap(),
+                Err(_) => return Err(problem("请选择 UTF-8 文件，可通过文件编码工具另存后再分割")),
+            };
+            let mut start = 0;
+            for (idx, ch) in valid.char_indices() {
+                if ch == '\0' {
+                    return Err(problem("文件含空字符，请检查编码"));
+                }
+                if file.is_none() {
+                    if created.len() >= 10000 {
+                        return Err(problem("分段数量不能超过一万，请增大每段数量"));
+                    }
+                    let path = dir.join(format!("段落-{:05}.txt", created.len() + 1));
+                    file = Some(BufWriter::new(fs::File::create_new(&path)?));
+                    created.push(path);
+                    next(stop)?;
+                }
+                let split = match mode {
+                    0 => {
+                        if ch == '\n' {
+                            count += 1
+                        }
+                        count == size
+                    }
+                    1 => {
+                        count += 1;
+                        count == size
+                    }
+                    _ => {
+                        let boundary = ch == '\n' && blank && any;
+                        if ch == '\n' {
+                            blank = true
+                        } else if !ch.is_whitespace() {
+                            blank = false;
+                            any = true
+                        }
+                        if boundary {
+                            any = false
+                        }
+                        boundary
+                    }
+                };
+                if split {
+                    let end = idx + ch.len_utf8();
+                    let mut writer = file.take().unwrap();
+                    writer.write_all(&bytes[start..end])?;
+                    writer.flush()?;
+                    start = end;
+                    count = 0
+                }
+            }
+            if let Some(w) = file.as_mut() {
+                w.write_all(&bytes[start..valid.len()])?
+            }
+            let length = valid.len();
+            carry = len - length;
+            block.copy_within(length..len, 0);
+        }
+        if let Some(mut w) = file {
+            w.flush()?
+        }
+        let current = stream.get_ref().metadata()?;
+        if current.len() != info.len() || current.modified().ok() != info.modified().ok() {
+            return Err(problem("分割时源文件发生变化，请重试"));
+        }
+        checked(stop)?;
+        Ok(created.len())
+    })();
+    if result.is_err() {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+    }
+    result
+}
+
 /// 固定的分片名取代清单中的路径，仅从用户选定目录读取。清单最后写，取消时不会误报可合并。
 fn split(source: &Path, size: u64, dir: Option<&Path>, stop: &AtomicUsize) -> io::Result<String> {
     let meta = ordinary(source)?;
@@ -612,7 +757,7 @@ fn merge(list: &Path, dir: Option<&Path>, stop: &AtomicUsize) -> io::Result<Stri
 }
 
 /// 同一张图先找满足大小的最高质量，质量过低时按面积比缩小，再确认实际输出字节数。
-fn compress(pic: &Canvas, limit: u64, stop: &AtomicUsize) -> io::Result<(Vec<u8>, u32, i32, i32)> {
+pub(super) fn compress(pic: &Canvas, limit: u64, stop: &AtomicUsize) -> io::Result<(Vec<u8>, u32, i32, i32)> {
     let mut scaled = None;
     for _ in 0..16 {
         let image = scaled.as_ref().unwrap_or(pic);
@@ -769,6 +914,42 @@ pub(super) fn process(
         out.text = match id {
             79 => rename(&paths, &plan(&paths, &arg, mode == 1)?, target, stop)?,
             80 => compare(&paths, mode, stop)?,
+            100 => {
+                let dir = target.ok_or_else(|| problem("请选择输出位置"))?;
+                let count = split_utf8(Path::new(paths[0]), dir, mode, &arg, stop)?;
+                format!("已写入 {count} 个 UTF-8 文件。保留原件、换行和全部文字。")
+            }
+            108 => {
+                if paths.len() != 1 {
+                    return Err(problem("一次只能拆分一张 GIF"));
+                }
+                let mut gif =
+                    paint::Gif::read(paths[0]).ok_or_else(|| problem("请提供多帧 GIF，最多 64 MB、8000 帧"))?;
+                let mut pic = Canvas::load_size(paths[0], 32768, 24000000)?.0;
+                let n = gif.frames();
+                let mut body = format!("{} × {} · 共 {n} 帧\n", pic.w, pic.h);
+                let thumb = Canvas::thumbnail(pic.pixels(), pic.w as usize, pic.area(), rect(0, 0, 800, 540))?;
+                out.image = Some((thumb.w, thumb.h, thumb.pixels().to_vec()));
+                if target.is_some() && pic.pixels().len().saturating_mul(n) > 1_200_000_000 {
+                    return Err(problem("展开后过大，请先裁剪 GIF"));
+                }
+                let mut total = 0u64;
+                for i in 0..n {
+                    checked(stop)?;
+                    let delay = gif.delay();
+                    total += delay as u64;
+                    body.push_str(&format!("帧 {:04}    {} ms\n", i + 1, delay));
+                    if let Some(dir) = target {
+                        pic.save_copy(&dir.join(format!("frame-{:04}-{delay}ms.png", i + 1)), None)?;
+                    }
+                    if i + 1 < n {
+                        pic = gif.step(false)?;
+                    }
+                    next(stop)?;
+                }
+                format!("总时长 {:.2} 秒 · {body}", total as f64 / 1000.)
+            }
+            109..=113 => collection::run(id, mode, &paths, &arg, target, stop)?,
             81 => split(Path::new(paths[0]), num(&arg, 1, 4096)? * 1024 * 1024, target, stop)?,
             82 => merge(Path::new(paths[0]), target, stop)?,
             83..=85 | 90 => {
@@ -799,6 +980,27 @@ pub(super) fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_text_roundtrip_across_utf8_boundary() {
+        let root = std::env::temp_dir().join(format!("rack-split-{}-{}", std::process::id(), now()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("原文.txt");
+        let data = format!("{}我爱中文\r\nTest\r\n\r\n文件末尾\n", "z".repeat(65535));
+        fs::write(&file, data.as_bytes()).unwrap();
+        for (mode, n) in ["2", "30000", "1"].into_iter().enumerate() {
+            let dir = root.join(mode.to_string());
+            fs::create_dir(&dir).unwrap();
+            let count = split_utf8(&file, &dir, mode, n, &AtomicUsize::new(0)).unwrap();
+            assert_eq!(count, [2, 3, 2][mode]);
+            let back = (1..=count)
+                .map(|i| fs::read_to_string(dir.join(format!("段落-{i:05}.txt"))).unwrap())
+                .collect::<String>();
+            assert_eq!(back, data)
+        }
+        assert!(split_utf8(&file, &root, 0, "1", &AtomicUsize::new(usize::MAX)).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), data);
+        fs::remove_dir_all(root).unwrap()
+    }
     #[test]
     fn new_names_reject_collisions_and_protect_sources() {
         let root = std::env::temp_dir().join(format!("rack-names-{}-{}", std::process::id(), now()));

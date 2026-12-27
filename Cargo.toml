@@ -1,6 +1,6 @@
 [package]
 name = "clothesrack"
-version = "3.8.1"
+version = "4.0.0"
 edition = "2021"
 description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
 repository = "https://github.com/weisun23/ClothesRack-Rust"
@@ -21,7 +21,18 @@ name = "pack"
 path = "tools/pack.rs"
 
 [dependencies]
-pinyin = { version = "0.11", default-features = false, features = ["plain"] }
+pinyin = { version = "0.11", default-features = false, features = ["plain","with_tone"] }
+gif = "0.14"
+encoding_rs = "0.8"
+chardetng = "1"
+# 仅在本地处理，禁用 JSON Schema 的网络和文件引用加载器。
+jsonschema = { version = "0.67", default-features = false }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
+windows = { version = "0.62", features = [
+    "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Com", "Win32_System_Memory",
+    "Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"
+] }
 calamine = { version = "0.38", default-features = false }
 rust_xlsxwriter = { version = "0.107", default-features = false }
 # 9.0 系列兼容 Rust 自带 Windows GNU 工具链，不需要额外安装系统汇编工具。
@@ -44,7 +55,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole",
-    "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Security", "Win32_Security_Cryptography",
+    "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography",
     "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation",
     "Win32_System_SystemServices", "Win32_System_Registry", "Win32_Storage_FileSystem","Win32_Storage_Xps",
     "Win32_UI_HiDpi", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",

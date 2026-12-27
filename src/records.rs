@@ -7,13 +7,99 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
-pub fn root() -> io::Result<PathBuf> {
-    let path = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("无法定位本机数据目录"))?
-        .join("ClothesRack-Rust");
+/// 独立目录只针对免安装副本，避免覆盖安装版资料或无意把资料存入程序升级目录。
+pub fn portable(exe: &Path, requested: bool) -> bool {
+    !exe.with_file_name(".clothesrack-rust").is_file()
+        && (requested || exe.with_file_name("ClothesRack.portable").is_file())
+}
+pub fn root(portable: bool) -> io::Result<PathBuf> {
+    let path = if portable {
+        let dir = std::env::current_exe()?.with_file_name("PortableData");
+        if dir.try_exists()? && is_link(&dir)? {
+            return Err(io::Error::other("便携资料目录不能是链接"));
+        }
+        dir
+    } else {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("无法定位本机数据目录"))?
+            .join("ClothesRack-Rust")
+    };
     fs::create_dir_all(path.join("Captures"))?;
     Ok(path)
+}
+fn is_link(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    Ok(fs::symlink_metadata(path)?.file_attributes() & 0x400 != 0)
+}
+/// 崩溃时仅记版本、时刻、模块和源码行号，绝不保存输入、堆栈参数或错误正文。
+pub fn install_crash_log(root: &Path) {
+    let folder = root.to_path_buf();
+    std::panic::set_hook(Box::new(move |info| {
+        let Some(loc) = info.location() else { return };
+        let name = Path::new(loc.file()).file_name().and_then(|s| s.to_str()).unwrap_or("unknown");
+        if name.len() > 64 || !name.bytes().all(|v| v.is_ascii_alphanumeric() || matches!(v, b'.' | b'_' | b'-')) {
+            return;
+        }
+        let path = folder.join("crash.log");
+        if path.exists() && (is_link(&path).unwrap_or(true) || fs::metadata(&path).map_or(true, |v| v.len() > 65000)) {
+            return;
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{} {} {} {}", now(), env!("CARGO_PKG_VERSION"), name, loc.line());
+        }
+    }));
+}
+pub fn crash_summary(root: &Path) -> String {
+    let Ok(path) = legacy_file(root, "crash.log") else { return String::new() };
+    if fs::metadata(&path).map_or(true, |m| m.len() > 66000) {
+        return String::new();
+    }
+    let lines = fs::read_to_string(path).unwrap_or_default();
+    let mut entries = vec![];
+    for row in lines.lines().rev().take(4) {
+        let parts: Vec<_> = row.split_whitespace().collect();
+        if let [stamp, version, module, line] = &parts[..] {
+            if stamp.parse::<u64>().is_ok()
+                && version.len() <= 16
+                && version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                && matches!(
+                    *module,
+                    "main.rs"
+                        | "tools.rs"
+                        | "update.rs"
+                        | "native.rs"
+                        | "paint.rs"
+                        | "editor.rs"
+                        | "stitch.rs"
+                        | "pin.rs"
+                        | "records.rs"
+                        | "storage.rs"
+                        | "model.rs"
+                        | "files.rs"
+                        | "desk.rs"
+                        | "organize.rs"
+                        | "batch.rs"
+                        | "convert.rs"
+                        | "record.rs"
+                        | "media.rs"
+                        | "sticky.rs"
+                        | "translate.rs"
+                        | "flow.rs"
+                        | "demo.rs"
+                        | "sheet.rs"
+                        | "shot.rs"
+                        | "extra.rs"
+                        | "collection.rs"
+                        | "graphics.rs"
+                )
+                && line.parse::<u32>().is_ok()
+            {
+                entries.push(format!("\r\n异常 {stamp}   {version}   {module} 第 {line} 行"));
+            }
+        }
+    }
+    entries.concat()
 }
 /// 1.x 迁移只拷贝指定数据目录中的普通文件，拒绝目录联接和越界引用。
 pub fn legacy_file(dir: &Path, name: &str) -> io::Result<PathBuf> {
@@ -185,6 +271,8 @@ struct Line {
 pub struct Recognized {
     pub text: String,
     pub masks: Vec<crate::Area>,
+    /// OCR 原始行和坐标仅留在本次识别内存，供脱敏复核与译文排版使用。
+    pub regions: Vec<(crate::Area, String)>,
 }
 pub fn recognize_selection(pixels: Vec<u32>, w: i32, h: i32, table: bool) -> io::Result<Recognized> {
     use std::{
@@ -229,16 +317,22 @@ pub fn recognize_selection(pixels: Vec<u32>, w: i32, h: i32, table: bool) -> io:
         rows.last_mut().unwrap().push(word);
     }
     let mut masks = vec![];
+    let mut regions = vec![];
     let mut cells = vec![];
     for row in &mut rows {
         row.sort_by_key(|v| v.x);
         let joined = row.iter().map(|v| v.text.as_str()).collect::<String>();
-        if private_line(&joined) {
+        {
             let x = row.iter().map(|v| v.x).min().unwrap().saturating_sub(5).max(0);
             let y = row.iter().map(|v| v.y).min().unwrap().saturating_sub(4).max(0);
             let right = row.iter().map(|v| v.x + v.w).max().unwrap() + 5;
             let bottom = row.iter().map(|v| v.y + v.h).max().unwrap() + 4;
-            masks.push(crate::rect(x, y, right.min(w) - x, bottom.min(h) - y));
+            let area = crate::rect(x, y, right.min(w) - x, bottom.min(h) - y);
+            if private_line(&joined) {
+                masks.push(area)
+            }
+            let text = row.iter().map(|v| v.text.as_str()).collect::<Vec<_>>().join(" ");
+            regions.push((area, text));
         }
         if !table {
             continue;
@@ -282,7 +376,61 @@ pub fn recognize_selection(pixels: Vec<u32>, w: i32, h: i32, table: bool) -> io:
     } else {
         raw
     };
-    Ok(Recognized { text, masks })
+    Ok(Recognized { text, masks, regions })
+}
+
+/// 本机规则不允许运行脚本，限制编译规模并同时兼容 OCR 拆字。
+pub fn mask_patterns(rules: &[String]) -> io::Result<regex::RegexSet> {
+    if rules.len() > 12 || rules.iter().any(|p| p.len() > 300) {
+        return Err(io::Error::other("最多 12 条规则，每条不超过 300 字节"));
+    }
+    let patterns = regex::RegexSetBuilder::new(rules)
+        .size_limit(1024 * 1024)
+        .dfa_size_limit(1024 * 1024)
+        .build()
+        .map_err(|_| io::Error::other("正则无效或过于复杂，未更改原规则"))?;
+    if patterns.is_match("") {
+        return Err(io::Error::other("正则不能匹配空字符串"));
+    }
+    Ok(patterns)
+}
+impl Recognized {
+    pub fn add_masks(&mut self, rules: &[String]) -> io::Result<()> {
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let patterns = mask_patterns(rules)?;
+        for (area, line) in &self.regions {
+            if !self.masks.contains(area)
+                && (patterns.is_match(line) || patterns.is_match(&line.split_whitespace().collect::<String>()))
+            {
+                self.masks.push(*area)
+            }
+        }
+        self.masks.sort_by_key(|r| r.y);
+        Ok(())
+    }
+    /// 编号关联原始坐标，不用用户编辑后的正文反查，以免相同的文字遮错行。
+    pub fn review(&self, selection: &str) -> Vec<crate::Area> {
+        let mut chosen = Vec::new();
+        for line in selection.lines() {
+            let Some(index) = line
+                .trim_start()
+                .strip_prefix("[x]")
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|i| i.checked_sub(1))
+            else {
+                continue;
+            };
+            if let Some(&area) = self.masks.get(index) {
+                if !chosen.contains(&area) {
+                    chosen.push(area)
+                }
+            }
+        }
+        chosen
+    }
 }
 
 fn private_line(s: &str) -> bool {
@@ -374,8 +522,15 @@ pub fn log(root: &Path, event: &str) {
     }
 }
 pub fn save_picture(root: &Path, img: &Canvas) -> io::Result<String> {
+    store_png(root, &img.png()?)
+}
+/// 每个截图先写入独占临时文件，避免保存失败后留下截断的 PNG。
+pub fn store_png(root: &Path, png: &[u8]) -> io::Result<String> {
     let dir = root.join("Captures");
     fs::create_dir_all(&dir)?;
+    if is_link(&dir)? {
+        return Err(io::Error::other("截图保存目录不能是链接"));
+    }
     let mut id = now();
     let p = loop {
         let name = dir.join(format!("截图_{id}.png"));
@@ -385,8 +540,13 @@ pub fn save_picture(root: &Path, img: &Canvas) -> io::Result<String> {
         id += 1
     };
     let temp = p.with_extension("partial");
-    img.save(&temp)?;
-    fs::rename(temp, &p)?;
+    let mut f = fs::File::create_new(&temp)?;
+    let result = f.write_all(png).and_then(|_| f.flush());
+    drop(f);
+    if let Err(e) = result.and_then(|_| fs::rename(&temp, &p)) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
     Ok(p.to_string_lossy().into_owned())
 }
 /// 正常提交的主文件优先，恢复时先使用最近备份，首次保存被中断时还可采用完整的临时文件。
@@ -524,6 +684,14 @@ pub fn restore_records(current: &mut State, old: State) -> (usize, usize, usize)
 pub fn sensitive(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     let digits = lower.bytes().filter(u8::is_ascii_digit).count();
+    if (lower.starts_with("sk-") && lower.len() > 18 && !lower.contains(char::is_whitespace))
+        || (lower.starts_with("eyj")
+            && lower.matches('.').count() == 2
+            && lower.len() > 32
+            && !lower.contains(char::is_whitespace))
+    {
+        return true;
+    }
     if (4..=8).contains(&digits) && lower.len() == digits {
         return true;
     }
@@ -668,6 +836,22 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rules_match_ocr_words_and_review_by_index() {
+        let (a, b) = (crate::rect(1, 1, 20, 8), crate::rect(1, 13, 20, 8));
+        let mut result = Recognized {
+            text: String::new(),
+            regions: vec![(a, "Internal 123".into()), (b, "内 部 编 号".into())],
+            masks: vec![b],
+        };
+        result.add_masks(&[r"Internal\s+\d+".into(), "内部编号".into()]).unwrap();
+        assert_eq!(result.masks, vec![a, b]);
+        assert_eq!(result.review("[ ] 1 keep\n[x] 2 mask\n[x] 2 repeat\n[x] 0\n[x] 3"), vec![b]);
+        assert!(mask_patterns(&["[".into()]).is_err() && mask_patterns(&[".*".into()]).is_err());
+        assert_eq!(crate::launcher::category("select a from b"), "SQL");
+        assert_eq!(crate::launcher::category(r#"{"v":true}"#), "JSON");
+        assert_eq!(crate::launcher::category("hello"), "");
+    }
     #[test]
     fn backup_disabled_daily_retention_restore_and_recover() {
         let root = std::env::temp_dir().join(format!("Rack-snap-{}-{}", std::process::id(), now()));

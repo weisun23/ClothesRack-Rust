@@ -321,7 +321,11 @@ impl App {
             }
             self.presentation_pins.clear();
         } else {
-            if self.recycling.is_some() || self.captured || self.down.is_some() {
+            if self.recycling.is_some()
+                || self.captured
+                || self.down.is_some()
+                || self.recorder.as_ref().is_some_and(record::Panel::busy)
+            {
                 self.flash("请先完成当前操作");
                 return Ok(());
             }
@@ -351,6 +355,7 @@ impl App {
             }
         }
         self.sync();
+        self.sync_sticky()?;
         records::log(&self.root, &format!("演示模式 开启={}", self.s.presenting));
         self.flash(if self.s.presenting { "演示中 · 右键托盘可退出" } else { "已退出演示模式" });
         Ok(())
@@ -660,6 +665,7 @@ mod tests {
         assert_eq!(s.route(&item, ""), None);
         s.rack_mut().rods[0].rule = "代码\n*.txt".into();
         s.rack_mut().rods.push(Rod {
+            marker: None,
             name: "测试".into(),
             items: vec![],
             pull_locked: false,

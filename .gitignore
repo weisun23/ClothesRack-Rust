@@ -38,3 +38,10 @@
 /check-*/
 /安装校验-*/
 /verify-error.txt
+/PortableData/
+/ClothesRack.portable
+/translation-service.json
+/translation.tsv
+/removed-records.json
+/tool-session.json
+/.rack-record-*

@@ -13,6 +13,7 @@ Copyright (c) 2026 Alejandro Buján
 工具箱使用 regex 匹配文本、similar 对比差异、csv 处理表格、quick-xml 和 sqlformat 整理代码、qrcode 生成二维码。
 快捷启动拼音匹配使用 pinyin。工具箱使用 calamine、rust_xlsxwriter、zip 处理 Excel 文件，使用 yaml_serde、pulldown-cmark 解析 YAML 和 Markdown。
 日期与时间换算使用 chrono、chrono-tz，Cron 计划解析使用 croner。
+工具箱使用 jsonschema 校验本机数据，使用 resvg 渲染 SVG、gif 写入动图、encoding_rs 和 chardetng 处理文字编码。MP4 和音频通过 windows 调用本机媒体组件，发布包不附带第三方录制程序。
 依赖版本见 Cargo.lock。发布包的 LICENSE.txt 包含第三方许可全文。
 
 ---

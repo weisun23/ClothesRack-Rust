@@ -18,6 +18,8 @@ pub struct Release {
     pub digest: String,
     pub size: u64,
     pub public: bool,
+    /// 发布页摘要只作纯文本展示，绝不自动访问其中的链接。
+    pub notes: String,
     asset_id: u64,
 }
 pub enum ResultItem {
@@ -31,6 +33,8 @@ pub struct Job {
     // 两个通道均从已保留的断点继续计数。
     pub progress: Option<(PathBuf, u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     pub task: thread::JoinHandle<io::Result<ResultItem>>,
+    pub retrying: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub sample: Option<(std::time::Instant, u64, u64)>,
 }
 fn active(cancel: &std::sync::atomic::AtomicBool) -> io::Result<()> {
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -62,6 +66,20 @@ fn version(text: &str) -> Option<(u32, u32, u32, u8, u32)> {
     let v = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?, stage, seq);
     (it.next().is_none() && clean.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))).then_some(v)
 }
+/// 优先保留短标题和变更条目，长发布说明可通过发布记录打开。
+fn release_notes(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.starts_with(['[', '!', '|', '<']) && !v.contains("://"))
+        .map(|v| v.trim_start_matches('#').trim().replace("**", "").replace('`', ""))
+        .take(12)
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        .chars()
+        .filter(|v| !v.is_control() || matches!(v, '\r' | '\n'))
+        .take(620)
+        .collect()
+}
 fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
     let all: Vec<serde_json::Value> = serde_json::from_slice(data)?;
     let installed = version(installed).ok_or_else(|| invalid("本地版本格式异常"))?;
@@ -90,6 +108,7 @@ fn latest(data: &[u8], installed: &str) -> io::Result<Option<Release>> {
         newest = v;
         found = Some(Release {
             tag: tag.into(),
+            notes: release_notes(row["body"].as_str().unwrap_or_default()),
             digest: digest.to_lowercase(),
             size,
             public: false,
@@ -109,6 +128,7 @@ fn public_request(
     range: Option<(u64, u64)>,
     cancel: &std::sync::atomic::AtomicBool,
     head: bool,
+    progress: Option<&std::sync::atomic::AtomicU64>,
 ) -> io::Result<(Vec<u8>, u64)> {
     active(cancel)?;
     use windows_sys::Win32::Networking::WinHttp::*;
@@ -121,7 +141,10 @@ fn public_request(
         let mut server = null_mut();
         let mut request = null_mut();
         let result = (|| {
-            if WinHttpSetTimeouts(session, 5000, 6500, 8000, 20000) == 0 {
+            let retries = 1u32;
+            if WinHttpSetTimeouts(session, 6000, 10000, 12000, 24000) == 0
+                || WinHttpSetOption(session, WINHTTP_OPTION_CONNECT_RETRIES, (&retries as *const u32).cast(), 4) == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             server = WinHttpConnect(session, wide(host).as_ptr(), 443, 0);
@@ -140,6 +163,11 @@ fn public_request(
             let policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
             let redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
             let header = range.map(|(a, b)| wide(&format!("Range: bytes={a}-{b}\r\n")));
+            let header = if host == "api.github.com" && range.is_some() {
+                range.map(|(a, b)| wide(&format!("Range: bytes={a}-{b}\r\nAccept: application/octet-stream\r\n")))
+            } else {
+                header
+            };
             let (headers, len) = header.as_ref().map_or((null(), 0), |s| (s.as_ptr(), u32::MAX));
             if request.is_null()
                 || WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, (&policy as *const u32).cast(), 4) == 0
@@ -182,9 +210,14 @@ fn public_request(
                 {
                     return Err(invalid("更新数据范围不匹配"));
                 }
+            } else if matches!(code, 408 | 429 | 500 | 502 | 503 | 504) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("GitHub 暂不可用 HTTP {code}")));
+            } else if matches!(code, 403 | 404) && range.is_some() {
+                // 镜像未同步或匿名额度暂时耗尽时，仍可走已确认版本的原始发布地址。
+                return Err(io::Error::new(io::ErrorKind::NotConnected, format!("GitHub 下载入口不可用 HTTP {code}")));
             } else if code != 200 {
                 return Err(invalid(&match code {
-                    403 | 429 => format!("请求受限 HTTP {code}，请稍后重试"),
+                    403 => format!("请求受限 HTTP {code}，请稍后重试"),
                     404 => "未找到发布附件，请稍后重试".into(),
                     _ => format!("GitHub 响应 {code}"),
                 }));
@@ -210,6 +243,7 @@ fn public_request(
                 return Ok((final_url.into_bytes(), if known == 0 { 0 } else { u64::from(length) }));
             }
             let mut data = Vec::new();
+            let offset = if code == 206 { range.map_or(0, |r| r.0) } else { 0 };
             let mut buf = [0u8; 32768];
             loop {
                 active(cancel)?;
@@ -224,6 +258,9 @@ fn public_request(
                     return Err(invalid("更新数据超出预期大小"));
                 }
                 data.extend_from_slice(&buf[..len as usize]);
+                if let Some(bytes) = progress {
+                    bytes.store(offset + data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             if let Some((a, b)) = range {
                 check_size(code, data.len(), a, b, limit as u64)?;
@@ -289,7 +326,10 @@ fn gh(args: &[&str], cancel: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u
         if let Some(status) = child.try_wait()? {
             let out = reader.join().map_err(|_| invalid("读取 GitHub 输出中断"))??;
             if !status.success() {
-                return Err(invalid("GitHub CLI 无法访问发布，请检查网络或访问权限。"));
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "GitHub CLI 无法访问发布，请检查网络或访问权限。",
+                ));
             }
             return Ok(out);
         }
@@ -377,20 +417,20 @@ fn checksum_text(data: &[u8]) -> io::Result<String> {
 /// 匿名 API 额度耗尽时走 GitHub 正式发布页和同版本校验附件。确认下载前仅读取头部和摘要文件。
 pub(super) fn from_page(installed: &str, cancel: &std::sync::atomic::AtomicBool) -> io::Result<ResultItem> {
     let route = format!("/{REPO}/releases/latest");
-    let (final_url, _) = public_request("github.com", &route, 0, None, cancel, true)?;
+    let (final_url, _) = public_request("github.com", &route, 0, None, cancel, true, None)?;
     let url = std::str::from_utf8(&final_url).map_err(|_| invalid("无效的发布地址"))?;
     let tag = stable_tag(url)?;
     if version(tag) <= version(installed) {
         return Ok(ResultItem::Current);
     }
     let download = format!("/{REPO}/releases/download/{tag}/{NAME}");
-    let (sum, _) = public_request("github.com", &format!("{download}.sha256"), 512, None, cancel, false)?;
+    let (sum, _) = public_request("github.com", &format!("{download}.sha256"), 512, None, cancel, false, None)?;
     let digest = checksum_text(&sum)?;
-    let (_, size) = public_request("github.com", &download, 0, None, cancel, true)?;
+    let (_, size) = public_request("github.com", &download, 0, None, cancel, true, None)?;
     if !(1..=67108864).contains(&size) {
         return Err(invalid("安装器长度异常"));
     }
-    Ok(ResultItem::Found(Release { tag: tag.into(), digest, size, public: true, asset_id: 0 }))
+    Ok(ResultItem::Found(Release { tag: tag.into(), digest, size, public: true, asset_id: 0, notes: String::new() }))
 }
 
 /// 仅获取版本和校验信息。用户确认下载前不创建安装包。
@@ -400,25 +440,34 @@ pub fn check(manual: bool, installed: &'static str) -> Job {
         cancelled: cancel.clone(),
         manual,
         progress: None,
+        retrying: Default::default(),
+        sample: None,
         task: thread::spawn(move || {
             let route = format!("repos/{REPO}/releases?per_page=30");
-            let (out, public) =
-                match public_request("api.github.com", &format!("/{route}"), 4 * 1024 * 1024, None, &cancel, false) {
-                    Ok((data, _)) => (data, true),
-                    Err(http) => {
-                        active(&cancel)?;
-                        match from_page(installed, &cancel) {
-                            Ok(result) => return Ok(result),
-                            Err(page) => {
-                                active(&cancel)?;
-                                let data = gh(&["api", &route], &cancel).map_err(|cli| {
-                                    invalid(&format!("读取发布列表失败。{http}。发布页不可用。{page}。{cli}"))
-                                })?;
-                                (data, false)
-                            }
+            let (out, public) = match public_request(
+                "api.github.com",
+                &format!("/{route}"),
+                4 * 1024 * 1024,
+                None,
+                &cancel,
+                false,
+                None,
+            ) {
+                Ok((data, _)) => (data, true),
+                Err(http) => {
+                    active(&cancel)?;
+                    match from_page(installed, &cancel) {
+                        Ok(result) => return Ok(result),
+                        Err(page) => {
+                            active(&cancel)?;
+                            let data = gh(&["api", &route], &cancel).map_err(|cli| {
+                                invalid(&format!("读取发布列表失败。{http}。发布页不可用。{page}。{cli}"))
+                            })?;
+                            (data, false)
                         }
                     }
-                };
+                }
+            };
             Ok(match latest(&out, installed)? {
                 Some(mut release) => {
                     release.public = public;
@@ -516,11 +565,82 @@ fn parse_chunk(raw: &[u8], start: u64, end: u64, total: u64) -> io::Result<&[u8]
     }
     Err(invalid("未收到完整的下载响应"))
 }
-fn chunk(release: &Release, start: u64, end: u64, cancel: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u8>> {
+/// 仅重试网络故障，数据范围、长度、签名信息和文件系统错误直接返回。
+fn retryable(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(12002 | 12007 | 12029 | 12030 | 12031 | 12032 | 12152))
+        || matches!(
+            e.kind(),
+            io::ErrorKind::NotConnected
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::UnexpectedEof
+        )
+}
+fn retry<T>(
+    cancel: &std::sync::atomic::AtomicBool,
+    status: &std::sync::atomic::AtomicUsize,
+    mut attempt: impl FnMut(usize) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::sync::atomic::Ordering;
+    for n in 0..=3 {
+        active(cancel)?;
+        if n > 0 {
+            status.store(n, Ordering::Relaxed);
+            for _ in 0..(3 << (n - 1)) {
+                active(cancel)?;
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        active(cancel)?;
+        let result = attempt(n);
+        status.store(0, Ordering::Relaxed);
+        match &result {
+            Err(e) if n < 3 && retryable(e) => continue,
+            _ => return result,
+        }
+    }
+    Err(invalid("下载重试已结束"))
+}
+
+fn chunk(
+    release: &Release,
+    start: u64,
+    end: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    attempt: usize,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+) -> io::Result<Vec<u8>> {
     if release.public {
-        let route = format!("/{REPO}/releases/download/{}/{NAME}", release.tag);
-        return public_request("github.com", &route, release.size as usize, Some((start, end)), cancel, false)
+        // 重试走同一仓库的另一个 HTTPS 入口。两条路径必须匹配首次确认的版本、长度及摘要。
+        if attempt % 2 == 1 && release.asset_id != 0 {
+            let route = format!("/repos/{REPO}/releases/assets/{}", release.asset_id);
+            return public_request(
+                "api.github.com",
+                &route,
+                release.size as usize,
+                Some((start, end)),
+                cancel,
+                false,
+                progress,
+            )
             .map(|v| v.0);
+        }
+        let route = if attempt % 2 == 1 && version(&release.tag).is_some_and(|v| v.3 == 3) {
+            format!("/{REPO}/releases/latest/download/{NAME}")
+        } else {
+            format!("/{REPO}/releases/download/{}/{NAME}", release.tag)
+        };
+        return public_request(
+            "github.com",
+            &route,
+            release.size as usize,
+            Some((start, end)),
+            cancel,
+            false,
+            progress,
+        )
+        .map(|v| v.0);
     }
     if release.asset_id == 0 {
         return Err(invalid("无法识别发布附件"));
@@ -535,7 +655,10 @@ fn partial(root: &Path, release: &Release) -> PathBuf {
 }
 /// 联网验收用真实发布的首段模拟中断，验证重试时读取的起点。
 pub fn verify_first_chunk(root: &Path, release: &Release) -> io::Result<u64> {
-    let data = chunk(release, 0, 65535.min(release.size - 1), &std::sync::atomic::AtomicBool::new(false))?;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let data = retry(&cancel, &std::sync::atomic::AtomicUsize::new(0), |attempt| {
+        chunk(release, 0, 65535.min(release.size - 1), &cancel, attempt, None)
+    })?;
     fs::create_dir(root.join("Updates"))?;
     let part = partial(root, release);
     fs::write(&part, &data)?;
@@ -543,11 +666,14 @@ pub fn verify_first_chunk(root: &Path, release: &Release) -> io::Result<u64> {
 }
 pub fn download(root: PathBuf, release: Release) -> Job {
     let part = partial(&root, &release);
+    let retrying = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     Job {
         cancelled: cancel.clone(),
         progress: Some((part.clone(), release.size, bytes.clone())),
+        retrying: retrying.clone(),
+        sample: None,
         manual: true,
         task: thread::spawn(move || {
             use std::{
@@ -589,10 +715,24 @@ pub fn download(root: PathBuf, release: Release) -> Job {
                 f.write_all(&data)?;
                 drop(data);
                 fs::rename(&out, &part)?;
+                // 首选上一次可用的通道，避免每一段都先等待已知不通的入口。
+                let mut channel = 0;
                 while start < release.size {
-                    let end = (start + 1024 * 1024).min(release.size) - 1;
+                    let end = (start + 4 * 1024 * 1024).min(release.size) - 1;
                     active(&cancel)?;
-                    let next = chunk(&release, start, end, &cancel)?;
+                    let next = retry(&cancel, &retrying, |n| {
+                        if n > 0 {
+                            crate::records::log(
+                                &root,
+                                &format!("更新分段重试 版本={} 起点={start} 次数={n}", release.tag),
+                            );
+                        }
+                        bytes.store(start, Ordering::Relaxed);
+                        let selected = (channel + n) % 2;
+                        let data = chunk(&release, start, end, &cancel, selected, Some(&bytes))?;
+                        channel = selected;
+                        Ok(data)
+                    })?;
                     active(&cancel)?;
                     if next.len() as u64 == release.size && start != 0 {
                         use std::io::Seek;
@@ -628,6 +768,7 @@ pub fn verify_package(path: &Path) -> io::Result<()> {
         tag: format!("v{}", env!("CARGO_PKG_VERSION")),
         size: data.len() as u64,
         digest: digest(&data)?,
+        notes: String::new(),
         public: false,
         asset_id: 0,
     };
@@ -669,7 +810,7 @@ mod tests {
     fn cancelled_never_uses_network_or_discards_resume() {
         let cancel = std::sync::atomic::AtomicBool::new(true);
         assert_eq!(
-            public_request("localhost", "/", 1, None, &cancel, false).unwrap_err().kind(),
+            public_request("localhost", "/", 1, None, &cancel, false, None).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
         assert_eq!(gh(&[], &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -689,6 +830,31 @@ mod tests {
         assert!(checksum_text(format!("{sha}  ClothesRack.exe").as_bytes()).is_err());
         assert!(checksum_text(format!("{sha}  {NAME}\nextra").as_bytes()).is_err());
         assert!(checksum_text(&[]).is_err());
+    }
+    #[test]
+    fn retry_preserves_validation_and_cancel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let cancel = AtomicBool::new(false);
+        let status = AtomicUsize::new(0);
+        let mut tries = vec![];
+        let value = retry(&cancel, &status, |n| {
+            tries.push(n);
+            if n == 0 {
+                Err(io::Error::from_raw_os_error(12002))
+            } else {
+                Ok(67)
+            }
+        })
+        .unwrap();
+        assert_eq!((value, tries, status.load(Ordering::Relaxed)), (67, vec![0, 1], 0));
+        assert!(retry(&cancel, &status, |n| {
+            assert_eq!(n, 0);
+            Err::<(), _>(invalid("分段不匹配"))
+        })
+        .is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(retry::<()>(&cancel, &status, |_| panic!("取消不应联网")).is_err());
+        assert_eq!(release_notes("## 新增\n[下载](https://example.invalid)\n- **原文**\0"), "新增\r\n- 原文");
     }
     #[test]
     fn binary_ranges() {

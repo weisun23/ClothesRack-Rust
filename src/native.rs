@@ -232,6 +232,57 @@ pub fn child_bounds(mut h: HWND, screen: Area, p: (i32, i32), mut parent: Area, 
         }
     }
 }
+/// 只从截图前缓存的目标窗口向下查找，不让当前置顶的截图遮罩成为候选。
+/// 只读取边界，不访问 Value、Name、文本或控件操作。拒绝无限枚举和无响应的辅助程序。
+fn uia_bounds(
+    h: HWND,
+    screen: Area,
+    point: (i32, i32),
+    parent: Area,
+    out: &mut Vec<Area>,
+) -> windows::core::Result<()> {
+    use windows::Win32::{
+        System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+        UI::Accessibility::{CUIAutomation8, IUIAutomation2},
+    };
+    unsafe {
+        let client: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        client.SetConnectionTimeout(140)?;
+        client.SetTransactionTimeout(110)?;
+        let start = std::time::Instant::now();
+        let mut current = client.ElementFromHandle(windows::Win32::Foundation::HWND(h))?;
+        let walker = client.ControlViewWalker()?;
+        let mut scanned = 0;
+        for _ in 0..18 {
+            let mut child = walker.GetFirstChildElement(&current);
+            let mut next = None;
+            while let Ok(node) = child {
+                scanned += 1;
+                if scanned > 120 || start.elapsed().as_millis() > 260 {
+                    return Ok(());
+                }
+                if let Ok(r) = node.CurrentBoundingRectangle() {
+                    let x = r.left.saturating_sub(screen.x).max(parent.x);
+                    let y = r.top.saturating_sub(screen.y).max(parent.y);
+                    let b = r.right.saturating_sub(screen.x).min(parent.x + parent.w);
+                    let d = r.bottom.saturating_sub(screen.y).min(parent.y + parent.h);
+                    if x <= point.0 && point.0 < b && y <= point.1 && point.1 < d {
+                        let a = rect(x, y, b - x, d - y);
+                        if a.w >= 12 && a.h >= 10 && a != parent && !out.contains(&a) {
+                            out.push(a)
+                        }
+                        next = Some(node);
+                        break;
+                    }
+                }
+                child = walker.GetNextSiblingElement(&node);
+            }
+            let Some(node) = next else { break };
+            current = node;
+        }
+    }
+    Ok(())
+}
 /// 从截图前缓存的目标窗口进入系统辅助功能树，避免命中截图遮罩。只读取控件边界。
 pub fn accessible_regions(hwnd: usize, screen: Area, point: (i32, i32), parent: Area) -> Vec<Area> {
     use std::ffi::c_void;
@@ -329,6 +380,10 @@ pub fn accessible_regions(hwnd: usize, screen: Area, point: (i32, i32), parent: 
                 current = next;
             }
             release(current);
+        }
+        // 老式 Win32 不一定实现 UIA，失败时保留上方 MSAA 已找到的候选。
+        if IsWindow(root) != 0 && (result.is_empty() || result.iter().all(|a| a.w > 260 || a.h > 100)) {
+            let _ = uia_bounds(h, screen, point, parent, &mut result);
         }
         CoUninitialize();
     }
@@ -646,6 +701,16 @@ pub fn paste_target() -> Option<(HWND, HWND)> {
         }
     }
 }
+/// 普通 Edit 不支持位图粘贴，保留图像供用户在目标应用中使用。
+pub fn image_target() -> Option<(usize, usize)> {
+    let (window, field) = paste_target()?;
+    let mut name = [0u16; 64];
+    let n = unsafe { GetClassNameW(field, name.as_mut_ptr(), 64) } as usize;
+    String::from_utf16_lossy(&name[..n])
+        .to_ascii_lowercase()
+        .starts_with("richedit")
+        .then_some((window as usize, field as usize))
+}
 pub fn paste_to(target: (HWND, HWND)) -> bool {
     unsafe {
         paste_target() == Some(target)
@@ -805,10 +870,12 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
             "ts" => "TypeScript 文件\0*.ts\0",
             "java" => "Java 源文件\0*.java\0",
             "xlsx" => "Excel 工作簿\0*.xlsx\0",
+            "zip"=>"ZIP 压缩包\0*.zip\0","gif"=>"GIF 动画\0*.gif\0","svg"=>"SVG 图片\0*.svg\0",
+            "ico"=>"Windows 图标\0*.ico\0","mp4"=>"MP4 视频\0*.mp4\0",
             "yaml" => "YAML 文件\0*.yaml;*.yml\0",
             "rackshot" => "晾衣架可编辑截图\0*.rackshot\0",
             "rackparts" => "晾衣架分片清单\0*.rackparts\0",
-            "pdf"=>"PDF 文档\0*.pdf\0",
+            "video"=>"录制文件\0*.mp4;*.gif\0","pdf"=>"PDF 文档\0*.pdf\0",
             "png" => "PNG 图片（保留透明）\0*.png\0JPEG 图片（白底）\0*.jpg;*.jpeg\0BMP 图片（白底）\0*.bmp\0无损 WebP\0*.webp\0",
             _ => "所有文件\0*.*\0",
         });
@@ -1102,6 +1169,21 @@ pub fn edit_dialog(
     note: bool,
     read_only: bool,
 ) -> Option<(String, bool)> {
+    text_dialog(title, value, multi, record_keys, note, read_only, false)
+}
+/// 不回填已有密钥，输入仅交给 Windows 凭据管理器。
+pub fn key_dialog() -> Option<String> {
+    text_dialog("翻译服务密钥 · 留空移除，Esc 取消", "", false, false, false, false, true).map(|(s, _)| s)
+}
+fn text_dialog(
+    title: &str,
+    value: &str,
+    multi: bool,
+    record_keys: bool,
+    note: bool,
+    read_only: bool,
+    password: bool,
+) -> Option<(String, bool)> {
     unsafe {
         let (area, ratio) = monitor(true);
         let w = ((if note || read_only { 536. } else { 430. }) * ratio) as i32;
@@ -1146,7 +1228,13 @@ pub fn edit_dialog(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_TABSTOP
-                | if read_only { ES_READONLY as u32 } else { 0 }
+                | if read_only {
+                    ES_READONLY as u32
+                } else if password {
+                    ES_PASSWORD as u32
+                } else {
+                    0
+                }
                 | if multi {
                     WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
                 } else {
@@ -1524,6 +1612,16 @@ pub fn unicode(bytes: &[u8]) -> String {
     let chars: Vec<_> =
         bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0).collect();
     String::from_utf16_lossy(&chars)
+}
+/// 只在用户选择收藏时获取资源管理器文件列表，不自动采集。
+pub fn copied_files() -> Option<Vec<String>> {
+    let _lock = clipboard(null_mut())?;
+    Some(unsafe { files(GetClipboardData(CF_HDROP as u32)) })
+}
+/// 加锁后重新核对版本，避免清除倒计时内新复制的内容。占用时由短定时器重试。
+pub fn clear_matching(owner: HWND, sequence: u32) -> Option<bool> {
+    let _lock = clipboard(owner)?;
+    unsafe { Some(GetClipboardSequenceNumber() == sequence && EmptyClipboard() != 0) }
 }
 pub fn files(h: HDROP) -> Vec<String> {
     unsafe {

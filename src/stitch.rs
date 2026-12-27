@@ -189,6 +189,18 @@ impl Stitch {
         self.unmatched = true;
         self.status = message;
     }
+    /// 下次自动滚动给大步长或慢渲染页面预留更多稳定时间，始终尊重用户速度档位。
+    pub fn delay(&self, speed: usize, elapsed: std::time::Duration) -> u32 {
+        let base = [820u32, 560, 360][speed.min(2)];
+        let extra = if self.candidate * 2 >= self.h {
+            base / 2
+        } else if self.candidate * 4 >= self.h {
+            base / 5
+        } else {
+            0
+        };
+        (base + extra).max((elapsed.as_millis().min(600) as u32) * 3).min(1800)
+    }
     pub fn push(&mut self, img: &Canvas) -> bool {
         if self.stopped || self.paused {
             return false;
@@ -277,7 +289,19 @@ impl Stitch {
                 seam = best;
             }
         }
-        let Some(cut) = seam else { return false };
+        let Some(mid) = seam else { return false };
+        // 已确认位移后优先在接缝两侧完全相同的行切换，避开浮标或动画造成的断笔。
+        let base = self.height() - self.h;
+        let cut = (mid.saturating_sub(40).max(first)..(mid + 41).min(end - dy))
+            .filter(|&y| old[y + dy] == next[y])
+            .min_by_key(|&y| {
+                let start = y.saturating_sub(2);
+                let stop = (y + 3).min(end - dy);
+                let prior = &self.pixels[(base + start + dy) * self.w..(base + stop + dy) * self.w];
+                let after = &img.pixels()[start * self.w..stop * self.w];
+                (prior.iter().zip(after).step_by(3).filter(|(a, b)| a != b).count(), y.abs_diff(mid))
+            })
+            .unwrap_or(mid);
         self.append(img, next, dy, cut)
     }
     fn append(&mut self, img: &Canvas, next: Vec<[u64; 4]>, dy: usize, cut: usize) -> bool {

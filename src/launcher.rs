@@ -82,6 +82,30 @@ pub(crate) fn recommendations(text: &str) -> Vec<usize> {
     ids
 }
 
+/// 智能分组与启动器共用格式判断，只应用于未手动归类的新内容。
+pub fn category(v: &str) -> &'static str {
+    match recommendations(v).first().copied() {
+        Some(18) => "JSON",
+        Some(47) => "链接",
+        Some(24) => "时间戳",
+        Some(25) => "颜色",
+        Some(38) => "SQL",
+        Some(39 | 64) => "代码",
+        Some(19) => "表格",
+        Some(70) => "Markdown",
+        Some(89) => "模板",
+        _ if v.contains("=>")
+            || v.contains("fn ") && v.contains('{')
+            || v.contains("function ")
+            || v.contains("def ") && v.contains(':')
+            || v.contains("();") =>
+        {
+            "代码"
+        }
+        _ => "",
+    }
+}
+
 /// 计算器只接受十进制数字、括号及算术运算符，限制输入和嵌套深度。
 pub(crate) fn calculate(text: &str) -> io::Result<String> {
     fn error() -> io::Error {

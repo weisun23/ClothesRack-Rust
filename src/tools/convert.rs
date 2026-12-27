@@ -1,7 +1,9 @@
 //! 工具箱的本机转换。工作线程只接收本次用户明确提供的输入，不碰应用窗口、剪贴板和历史记录。
 use super::*;
 use regex::RegexBuilder;
+mod extra;
 mod formats;
+mod graphics;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -19,6 +21,7 @@ fn invalid(reason: impl Into<String>) -> io::Error {
 #[derive(Default)]
 pub(super) struct Output {
     pub text: String,
+    pub translation: Option<super::translate::PageData>,
     pub image: Option<(i32, i32, Vec<u32>)>,
     pub color: Option<u32>,
     pub preview: Grid,
@@ -370,6 +373,8 @@ pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &Ato
             out.image = Some((w as i32, w as i32, pixels));
             format!("{w} × {w} px")
         }
+        105..=107 => return graphics::convert_image(id, m, v, a, stop),
+        91..=104 | 115..=118 => extra::run(id, m, v, a, b, stop)?,
         61 => launcher::calculate(s)?,
         62..=77 | 89 => formats::run(id, m, v, a, b, &mut out, stop)?,
         54 => aspect(s, a, m)?,
@@ -1654,7 +1659,7 @@ use windows_sys::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime,
 };
 
-fn date_ms(s: &str, local: bool) -> io::Result<i64> {
+pub(crate) fn date_ms(s: &str, local: bool) -> io::Result<i64> {
     let re=regex::Regex::new(r"^([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})(?:[ T]([0-9]{1,2}):([0-9]{1,2})(?::([0-9]{1,2})(?:\.([0-9]{1,3}))?)?)?(Z)?$").unwrap();
     let cap = re.captures(s).ok_or_else(|| invalid("请输入 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss.SSS"))?;
     let part = |i: usize| cap.get(i).map_or(0, |s| s.as_str().parse::<u16>().unwrap_or_default());
@@ -1857,7 +1862,25 @@ mod tests {
             }
             for m in 0..super::super::modes(id).len().max(1) {
                 let (v, a, b) = super::super::sample(id, m);
-                let value = process(id, m, v, a, b, &AtomicUsize::new(0)).unwrap_or_else(|e| panic!("{id}/{m} {e}"));
+                let stop = AtomicUsize::new(0);
+                let value = match id {
+                    114 => {
+                        assert_eq!(super::super::clock_input("25:00").unwrap().as_secs(), 1500);
+                        continue;
+                    }
+                    121 => {
+                        assert!(!super::super::translate::offline(v, m == 1, "").unwrap().is_empty());
+                        continue;
+                    }
+                    119 => super::super::flow::run(v.into(), a, None, &stop),
+                    120 => {
+                        let sheet = super::super::sheet::Sheet::read(v).unwrap();
+                        assert_eq!(sheet.cells[1][1], "230");
+                        continue;
+                    }
+                    _ => process(id, m, v, a, b, &stop),
+                }
+                .unwrap_or_else(|e| panic!("{id}/{m} {e}"));
                 if id == 53 {
                     let (w, h, data) = value.image.unwrap();
                     let mut c = Canvas::new(w, h).unwrap();

@@ -464,8 +464,8 @@ impl App {
                 refs.insert(key(row.item.path()));
             }
         }
-        if let Some((_, path, _)) = &self.shot {
-            refs.insert(key(path));
+        if let Some(card) = &self.shot {
+            refs.insert(key(&card.path));
         }
         Ok(refs)
     }

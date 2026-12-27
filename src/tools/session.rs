@@ -10,8 +10,8 @@ struct Session {
     doc: usize,
 }
 const SESSION: &str = "tool-session.json";
-fn eligible(id: usize) -> bool {
-    id < CARDS.len() && !shortcut(id) && !from_file(id) && !matches!(id, 12 | 55 | 56)
+pub(super) fn eligible(id: usize) -> bool {
+    id < CARDS.len() && !shortcut(id) && !from_file(id) && !matches!(id, 12 | 55 | 56 | 91 | 114 | 119..=121)
 }
 fn accept(id: usize, mode: usize, fields: &[String; 3]) -> bool {
     eligible(id)
@@ -169,7 +169,7 @@ impl Toolbox {
         self.render()
     }
 }
-fn toggle_todo(line: &str) -> String {
+pub(crate) fn toggle_todo(line: &str) -> String {
     let trimmed = line.trim_start();
     let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
     let checked = body.starts_with("[x]") || body.starts_with("[X]") || body.starts_with('☑');
@@ -261,7 +261,7 @@ impl App {
         }
         let Some(t) = self.toolbox.as_ref() else { return Ok(()) };
         let Some(id) = t.selected else { return Ok(()) };
-        if matches!(id, 55 | 56) && t.clocks[id - 55].start.is_some() {
+        if matches!(id, 55 | 56 | 114) && t.clocks[if id == 114 { 2 } else { id - 55 }].start.is_some() {
             return Err(io::Error::other("请先暂停正在运行的计时"));
         }
         let mut win = Toolbox::new(self.ico, &self.s, true)?;
@@ -272,6 +272,9 @@ impl App {
                 mode: t.draft.mode,
                 dirty: t.draft.dirty,
                 selection: t.draft.selection.clone(),
+                sheet: t.draft.sheet.clone(),
+                translation: t.draft.translation.clone(),
+                result: if id == 121 { t.draft.result.clone() } else { String::new() },
                 ..Default::default()
             },
         );

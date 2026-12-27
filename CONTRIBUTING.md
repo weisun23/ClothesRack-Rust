@@ -13,10 +13,13 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --compon
 rustup override set stable-x86_64-pc-windows-gnu
 rustc -Vv
 cargo fetch --locked --target x86_64-pc-windows-gnu
-cargo test --locked --bin ClothesRack
 ```
 
+按下方说明补齐链接工具后再执行测试和发布构建。
+
 在 `rustc -Vv` 的输出中检查 `host`。如果 GNU 链接器提示 `cannot open output file`，先将项目放到不含中文的目录，例如 `D:\dev\ClothesRack-Rust`，再重新构建。本次验证中，带空格的英文路径可以构建，中文路径在链接阶段失败。这个限制只影响源码构建，正常使用不需要安装 Rust。
+
+Windows API 的原生导入需要可用的 `dlltool`。已有完整 MinGW-w64 工具链时可使用 GNU binutils 的 `dlltool.exe` 和 `as.exe`。若使用 LLVM MinGW，将 LLVM 的 `dlltool.exe` 和所需运行库放在本地 `.toolchain/dlltool/`。运行 `./build.ps1 -Verify` 时会配对使用 Rust 自带的 LLD，避免混用不同格式的导入库。此目录不提交，也不随应用分发。
 
 个人调试前请留意，开发版和安装版使用同一份用户数据和单实例锁。想验证行为又不接触个人资料时，请使用下方的隔离验收命令。若目录下有项目专用的 `.toolchain/cargo/bin` 和 `.toolchain/rustup`，构建脚本会优先使用它们。普通克隆无需复制这些目录。
 
@@ -25,6 +28,9 @@ cargo test --locked --bin ClothesRack
 | 文件 | 负责的功能 |
 | --- | --- |
 | [src/main.rs](src/main.rs) | Windows 消息循环、托盘、快捷键、截图与后台任务调度 |
+| [src/record.rs](src/record.rs) · [媒体](src/record/media.rs) · [裁剪](src/record/trim.rs) | 范围选择、控制条、音画采集、按需加载系统编码器和时间滑块 |
+| [src/shot.rs](src/shot.rs) · [src/sticky.rs](src/sticky.rs) · [src/demo.rs](src/demo.rs) | 截图操作卡、后台保存、桌面便签和演示图层 |
+| [工具组合](src/tools/flow.rs) · [表格](src/tools/sheet.rs) · [翻译](src/tools/translate.rs) | 本机步骤、OCR 校对、离线词库、逐次联网确认与凭据 |
 | [src/desk.rs](src/desk.rs)、[src/paint.rs](src/paint.rs) | 挂架和面板绘制、交互命中、位图处理及二维码解码 |
 | [src/editor.rs](src/editor.rs)、[src/stitch.rs](src/stitch.rs) | 选区、标注、撤销和滚动拼接 |
 | [src/pin.rs](src/pin.rs)、[src/transfer.rs](src/transfer.rs) | 贴图组、恢复及 OLE 拖放 |
@@ -41,6 +47,12 @@ cargo test --locked --bin ClothesRack
 ## 验证改动
 
 ```powershell
+# 若有项目内 LLVM dlltool，先运行 ./build.ps1 -Verify 生成与之匹配的 ld.exe
+if (Test-Path -LiteralPath '.toolchain/dlltool/dlltool.exe') {
+    $env:Path = "$((Resolve-Path -LiteralPath '.toolchain/dlltool').Path);$env:Path"
+    $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static', '-C', "link-arg=-B$((Resolve-Path -LiteralPath '.toolchain/cargo-lld').Path)/") -join [char]31
+}
+cargo test --locked --bin ClothesRack
 cargo fmt --all --check
 cargo clippy --locked --bins --tests -- -D warnings
 ./build.ps1 -Verify
@@ -60,7 +72,9 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 
 | 将第二个参数换成 | 覆盖范围 |
 | --- | --- |
-| `--ocr-test` | 合成图片的文字识别和检索，需要本机中文 OCR 语言包 |
+| `--record-test` | 离屏合成窗口、MP4 与 GIF 编解码、时间滑块、裁剪、便签和演示辅助，需要 Windows 媒体组件。不采集真实桌面及音频设备 |
+| `--panel-test` | 侧边预览、保留规则、面板切换和窗口坐标 |
+| `--ocr-test` | 合成图片的文字识别、译文覆盖和检索，需要本机中文 OCR 语言包 |
 | `--scroll-test` | 隔离滚动控件和长图拼接 |
 | `--plus-test` | 挂架多选、快捷启动、存储与恢复、截图工程、批注、确认框回车取消、瀑布流与加载 |
 | `--tools-test` | 工具页面、文件预览、标签、独立工具窗口、会话超限保护、连续重绘倒计时和表格往返 |

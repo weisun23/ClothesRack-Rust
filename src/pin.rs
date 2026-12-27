@@ -105,6 +105,8 @@ pub struct Pin {
     pub placement: Option<Placement>,
     pub smooth: bool,
     pub sample: Option<u32>,
+    /// 原图后台就绪时按当时的指针位置重取样，避免缩略像素混色。
+    pub sample_at: Option<(i32, i32)>,
     image_bounds: Area,
     viewport: Area,
     pan: (i32, i32),
@@ -159,6 +161,7 @@ impl Pin {
             placement: None,
             smooth: true,
             sample: None,
+            sample_at: None,
             image_bounds: Area::default(),
             resize: None,
             viewport: Area::default(),
@@ -254,6 +257,19 @@ impl Pin {
         self.scale =
             (work.w as f32 * frac / self.img.w as f32).min((work.h - 60) as f32 * frac / self.img.h as f32).min(1.);
         self.draw(false)
+    }
+    /// 在同一视窗中按原始像素查看大图，保留临时预览身份。
+    pub fn actual(&mut self, reset: bool) -> io::Result<()> {
+        if !reset && (self.scale - 1.).abs() < 0.001 {
+            return self.fit(true);
+        }
+        if reset {
+            self.alpha = 255
+        }
+        self.mini = false;
+        self.scale = 1.;
+        self.pan = (0, 0);
+        self.draw(reset)
     }
     pub fn zoom(&mut self, up: bool, opacity: bool) -> io::Result<()> {
         if opacity {
@@ -499,9 +515,8 @@ impl Pin {
                     }
                 }
                 WM_LBUTTONDOWN if action == Act::None => {
-                    if self.preview {
-                        self.fixed();
-                        let _ = self.draw(false);
+                    if self.preview && self.side.is_some() {
+                        return Act::Lock;
                     }
                     let b = pos(self.hwnd);
                     let side = if x <= 12 {
@@ -571,6 +586,7 @@ impl Pin {
 
                 WM_MOUSEMOVE => {
                     let r = self.image_bounds;
+                    self.sample_at = self.viewport.hit(x, y).then_some((x, y));
                     self.sample = self.viewport.hit(x, y).then(|| {
                         let sx = (x - r.x) * self.img.w / r.w;
                         let sy = (y - r.y) * self.img.h / r.h;
@@ -584,13 +600,7 @@ impl Pin {
                         ));
                     }
                 }
-                WM_MBUTTONUP => {
-                    self.mini = false;
-                    self.scale = 1.;
-                    self.pan = (0, 0);
-                    self.alpha = 255;
-                    let _ = self.draw(true);
-                }
+                WM_MBUTTONUP => return Act::Tool(10),
                 WM_LBUTTONUP => {
                     if self.resize.take().is_some() || self.panning.take().is_some() {
                         ReleaseCapture();
@@ -608,20 +618,7 @@ impl Pin {
                     if shift || self.mini {
                         return Act::Lock;
                     }
-                    if self.viewport.hit(x, y) {
-                        if (self.scale - 1.).abs() < 0.001 {
-                            if let Err(e) = self.fit(true) {
-                                error(&e.to_string())
-                            }
-                            return Act::None;
-                        }
-                        self.scale = 1.;
-                        self.pan = (0, 0);
-                        if let Err(e) = self.draw(false) {
-                            error(&e.to_string())
-                        }
-                    }
-                    return Act::None;
+                    return if self.viewport.hit(x, y) { Act::Tool(9) } else { Act::None };
                 }
                 WM_RBUTTONUP => return Act::PinMenu,
                 WM_MOUSEWHEEL => {

@@ -188,6 +188,9 @@ pub struct Temporary {
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Rod {
+    /// 材质仍全架共用，色标仅跟随本杆，用于多杆辨认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<u32>,
     /// 空表示普通杆，非空时每行一种自动接收条件。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rule: String,
@@ -259,6 +262,7 @@ impl Scene {
             trigger_key: (0, 0),
             foreground: String::new(),
             rods: vec![Rod {
+                marker: None,
                 rule: String::new(),
                 name: "默认绳子".into(),
                 items: vec![],
@@ -411,6 +415,8 @@ pub struct State {
     pub image_added: HashMap<String, u64>,
     pub images: Vec<String>,
     pub texts: Vec<Note>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stickies: Vec<crate::sticky::Layout>,
     pub owned: HashSet<String>,
     /// 图片来源和可删除权限分别存储，备份导入只恢复来源。
     pub screenshots: HashSet<String>,
@@ -456,6 +462,23 @@ pub struct State {
     pub favorite_tools: Vec<usize>,
     /// 最近工具只存编号，不记录曾经输入或打开的内容。
     pub recent_tools: Vec<usize>,
+    /// 仅保存运行方向和非敏感数值，不保存文件名、输入文字或剪贴板。
+    pub tool_modes: HashMap<usize, usize>,
+    pub tool_numbers: HashMap<usize, String>,
+    pub tool_zoom: i32,
+    pub tool_theme: usize,
+    pub remember_tools: bool,
+    pub common_tools: Vec<usize>,
+    pub setting_favorites: Vec<String>,
+    /// 主卡片上的三个常用动作，其余始终保留在更多菜单。
+    pub shot_actions: [u8; 3],
+    pub suggest_shot: bool,
+    pub smart_clip: bool,
+    /// 只保存用户手动收藏的文件路径，不保留文件内容或程序启动命令。
+    pub file_clips: Vec<String>,
+    pub expire_secret: u32,
+    pub redact_rules: Vec<String>,
+    pub minimal_rack: bool,
     pub click_copy: bool,
     pub click_open: bool,
     pub double_open: bool,
@@ -484,6 +507,10 @@ pub struct State {
     /// 工具箱和快捷启动单独登记，保留旧版快捷键的顺序和含义。
     pub toolbox_key: (u32, u32),
     pub launcher_key: (u32, u32),
+    pub flow_key: (u32, u32),
+    pub recording_key: (u32, u32),
+    /// 主动保存的工具组合只记录名称和步骤，不携带当次处理的文件与正文。
+    pub recipes: Vec<(String, String)>,
     /// 图片筛选、分月与列表统一使用加入日期，允许改回文件修改日期。
     pub use_file_date: bool,
     /// 只在本机设置后生效，禁止通过导入文件静默开启历史留存。
@@ -563,6 +590,7 @@ impl Default for State {
             image_added: HashMap::new(),
             images: vec![],
             texts: vec![],
+            stickies: vec![],
             owned: HashSet::new(),
             screenshots: HashSet::new(),
             preferred_display: String::new(),
@@ -600,6 +628,20 @@ impl Default for State {
             toolbox: true,
             favorite_tools: Vec::new(),
             recent_tools: Vec::new(),
+            tool_modes: HashMap::new(),
+            tool_numbers: HashMap::new(),
+            tool_zoom: 16,
+            tool_theme: 0,
+            remember_tools: true,
+            common_tools: vec![],
+            setting_favorites: vec![],
+            shot_actions: [1, 2, 3],
+            suggest_shot: false,
+            smart_clip: false,
+            file_clips: vec![],
+            expire_secret: 0,
+            redact_rules: vec![],
+            minimal_rack: false,
             click_copy: true,
             click_open: true,
             double_open: true,
@@ -622,6 +664,9 @@ impl Default for State {
             find_key: (0, 0),
             toolbox_key: (0, 0),
             launcher_key: (0, 0),
+            flow_key: (0, 0),
+            recording_key: (0, 0),
+            recipes: vec![],
             use_file_date: false,
             tool_recovery: false,
             trash_days: 0,
@@ -660,7 +705,7 @@ impl Default for State {
         }
     }
 }
-pub const SHORTCUTS: [(&str, usize); 22] = [
+pub const SHORTCUTS: [(&str, usize); 24] = [
     ("展开挂架", 14),
     ("区域截图", 1),
     ("搜索全部", 13),
@@ -683,6 +728,8 @@ pub const SHORTCUTS: [(&str, usize); 22] = [
     ("快速搜索", 19),
     ("工具箱", 20),
     ("快捷启动", 21),
+    ("工具组合", 22),
+    ("屏幕录制", 23),
 ];
 impl State {
     /// 滑动、数值录入与恢复默认共用同一组上下限。
@@ -759,6 +806,8 @@ impl State {
             19 => self.find_key,
             20 => self.toolbox_key,
             21 => self.launcher_key,
+            22 => self.flow_key,
+            23 => self.recording_key,
             _ => self.extra_keys[index - 2],
         }
     }
@@ -772,6 +821,8 @@ impl State {
             19 => self.find_key = binding,
             20 => self.toolbox_key = binding,
             21 => self.launcher_key = binding,
+            22 => self.flow_key = binding,
+            23 => self.recording_key = binding,
             _ => self.extra_keys[index - 2] = binding,
         }
     }
@@ -953,6 +1004,7 @@ impl State {
         }
         if !notes.is_empty() {
             self.texts.retain(|n| !notes.contains(&n.id));
+            self.stickies.retain(|p| !notes.contains(&p.id));
         }
         for (i, scene) in self.scenes.iter_mut().enumerate() {
             let keep =
@@ -1025,7 +1077,12 @@ impl State {
         } else {
             self.texts
                 .iter()
-                .filter(|n| !n.pinned && n.activity() > 0 && n.activity() < cutoff)
+                .filter(|n| {
+                    !n.pinned
+                        && n.activity() > 0
+                        && n.activity() < cutoff
+                        && !self.stickies.iter().any(|p| p.id == n.id)
+                })
                 .map(|n| Item::Note(n.id.clone()))
                 .filter(|it| !protected.contains(it))
                 .collect()
@@ -1125,6 +1182,34 @@ impl State {
         tools.clear();
         self.recent_tools.retain(|&i| i < crate::tools::CARDS.len() && tools.insert(i));
         self.recent_tools.truncate(12);
+        self.recipes.retain(|(n, r)| {
+            n.chars().count() <= 36 && !n.contains(['\0', '\r', '\n']) && r.len() <= 12000 && !r.contains('\0')
+        });
+        self.recipes.truncate(40);
+        self.tool_zoom = self.tool_zoom.clamp(12, 32);
+        self.tool_theme = self.tool_theme.min(2);
+        self.tool_modes.retain(|&id, m| id < crate::tools::CARDS.len() && *m < 16);
+        self.tool_numbers.retain(|&id, v| {
+            matches!(id, 2 | 49 | 52 | 59 | 83 | 93 | 100 | 105 | 107 | 117)
+                && v.len() <= 6
+                && v.bytes().all(|b| b.is_ascii_digit())
+        });
+        tools.clear();
+        self.common_tools.retain(|&id| id < crate::tools::CARDS.len() && tools.insert(id));
+        self.common_tools.truncate(12);
+        self.setting_favorites.retain(|l| l.len() < 120);
+        self.setting_favorites.truncate(32);
+        self.file_clips.retain(|s| s.len() <= 32767 && !s.contains(['\0', '\r', '\n']) && Path::new(s).is_absolute());
+        self.file_clips.truncate(50);
+        self.redact_rules.retain(|r| !r.is_empty() && r.len() <= 300);
+        self.redact_rules.truncate(12);
+        if !matches!(self.expire_secret, 0 | 15 | 30 | 60 | 120 | 300) {
+            self.expire_secret = 0
+        }
+        tools.clear();
+        if !self.shot_actions.iter().all(|&a| (a as usize) < crate::shot::ACTIONS.len() && tools.insert(a as usize)) {
+            self.shot_actions = [1, 2, 3];
+        }
         self.font_scale = self.font_scale.clamp(90, 115);
         if !matches!(self.trash_days, 0 | 1 | 7 | 14 | 30) {
             self.trash_days = 0;
@@ -1290,6 +1375,11 @@ impl State {
         self.folded = prior.folded;
         self.panel_zoom = prior.panel_zoom;
         self.tool_window = prior.tool_window;
+        self.file_clips.clone_from(&prior.file_clips);
+        self.suggest_shot = prior.suggest_shot;
+        self.smart_clip = prior.smart_clip;
+        self.expire_secret = prior.expire_secret;
+        self.redact_rules.clone_from(&prior.redact_rules);
         self.preferred_display.clone_from(&prior.preferred_display);
         self.disabled_displays.clone_from(&prior.disabled_displays);
         self.watch = prior.watch;
@@ -1342,6 +1432,12 @@ impl State {
             state.disk_limit_mb = 0;
             state.recent_tools.clear();
             state.tool_window = None;
+            state.stickies.clear();
+            state.file_clips.clear();
+            state.smart_clip = false;
+            state.expire_secret = 0;
+            state.suggest_shot = false;
+            state.redact_rules.clear();
             state.note_retention = None;
             state.image_retention = None;
             state.image_added.clear();
@@ -1506,6 +1602,7 @@ impl State {
                     items.push(it);
                 }
                 scene.rods.push(Rod {
+                    marker: None,
                     rule: String::new(),
                     name: string(&r["Name"]),
                     items,
@@ -1606,6 +1703,18 @@ impl State {
     }
     /// 清掉已完全移除的文件与网址别名，不影响仍被其他场景引用的同一项目。
     pub fn prune_labels(&mut self) {
+        if !self.stickies.is_empty() {
+            let mut ids = HashSet::new();
+            self.stickies.truncate(24);
+            self.stickies.retain_mut(|p| {
+                p.normalize();
+                ids.insert(p.id.clone())
+                    && self
+                        .texts
+                        .iter()
+                        .any(|n| n.id == p.id && n.content.len() <= 64000 && n.content.lines().count() <= 3000)
+            });
+        }
         for scene in &mut self.scenes {
             scene.prune_bundles()
         }
@@ -1703,7 +1812,16 @@ impl State {
             sequence_key,
             find_key,
             toolbox_key,
+            shot_actions,
+            tool_zoom,
+            tool_theme,
+            remember_tools,
+            common_tools,
+            minimal_rack,
+            setting_favorites,
             launcher_key,
+            flow_key,
+            recording_key,
             use_file_date,
             accent,
             font_scale,

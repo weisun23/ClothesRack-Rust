@@ -140,6 +140,25 @@ impl Gif {
             Some(gif)
         }
     }
+    /// 按动画自身的各帧延时定位，避免拖动预览时从头逐帧解码。
+    pub fn at_time(&mut self, at: i64) -> io::Result<(Canvas, i64)> {
+        let mut elapsed = 0i64;
+        let mut index = None;
+        for (i, delay) in self.delays.iter().enumerate() {
+            elapsed += i64::from(*delay);
+            if elapsed > at && index.is_none() {
+                index = Some(i)
+            }
+        }
+        self.frame = index.unwrap_or(self.delays.len() - 1);
+        unsafe {
+            check(GdipImageSelectActiveFrame(self.image.cast(), &FrameDimensionTime, self.frame as u32) == 0)?;
+        }
+        Ok((Canvas::decoded(self.image, 32768)?, elapsed))
+    }
+    pub fn frames(&self) -> usize {
+        self.delays.len()
+    }
     pub fn delay(&self) -> u32 {
         (self.delays[self.frame] as f32 / self.speed).max(15.) as u32
     }

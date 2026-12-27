@@ -11,15 +11,18 @@ use std::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 mod batch;
-mod convert;
+pub(crate) mod convert;
+mod flow;
 mod icons;
-mod session;
+pub(crate) mod session;
+mod sheet;
+mod translate;
 
 const GROUPS: [&str; 8] =
     ["常用工具", "我的收藏", "开发工具", "文本处理", "编码转换", "日常工具", "图像与屏幕", "系统工具"];
 const PICKS: [usize; 12] = [18, 40, 41, 24, 22, 53, 19, 38, 27, 13, 25, 26];
 /// 顺序用于保存收藏。图标、名称、用途和搜索别名同时供目录与工作区使用。
-pub(super) const CARDS: [(usize, &str, &str, &str, &str); 91] = [
+pub(super) const CARDS: [(usize, &str, &str, &str, &str); 128] = [
     (6, "▣", "区域截图", "框选、标注与固定", "snip"),
     (6, "↕", "滚动长图", "在选区内滚动", "scroll"),
     (6, "▧", "图片工具", "缩放、旋转、另存及批量处理", "webp jpg png"),
@@ -111,11 +114,74 @@ pub(super) const CARDS: [(usize, &str, &str, &str, &str); 91] = [
     (7, "⌕", "快捷启动", "快速查找工具、标签、记录和计算结果", "launcher search 搜索"),
     (3, "T", "文字模板", "用变量生成多份文本，也能复用常用模板", "variables template"),
     (6, "✎", "多图标注", "将第一张的标注等比应用到多张副本", "annotate batch"),
+    (2, "JWT", "JWT 查看", "读取头部、载荷和到期时间，不验证签名", "claims exp token"),
+    (2, "{}", "JSON Schema", "按 Schema 校验数据或从样例生成 Schema", "schema validate 数据结构"),
+    (2, "{…}", "JSON 模拟数据", "按字段规则批量生成测试数据", "mock 模板 随机"),
+    (2, "≡", "堆栈整理", "还原转义换行，提取调用链和异常原因", "java stacktrace exception"),
+    (2, "LOG", "日志分析", "按级别统计、筛选日志和聚合重复错误", "log level error"),
+    (2, "J", "SQL 转 Java", "解析建表语句并生成实体、字段和注释", "sql ddl bean"),
+    (2, "DDL", "建表语句解析", "查看列名、类型、主键和允许空值", "table create sql"),
+    (2, "?", "SQL 参数填充", "预览位置或命名参数替换，不执行 SQL", "sql jdbc params prepared"),
+    (2, "M", "MyBatis 转 SQL", "读取映射、展开条件和集合，输出 SQL", "mapper xml sql"),
+    (3, "↕", "大文本分割", "按行、字符或空行分组，支持大文件导出", "split lines chunks"),
+    (3, "Ⅱ", "按列提取", "按列号或标题提取，支持换序及引号", "columns csv tsv"),
+    (3, "≋", "文本过滤", "按关键词或正则保留或排除行", "filter grep"),
+    (3, "拼", "中文转拼音", "转换全拼或首字母，保留非中文内容", "pinyin chinese"),
+    (4, "Aa", "文件编码", "检测常见文本编码，预览和转换编码", "encoding charset GBK UTF-8"),
+    (6, "SVG", "SVG 预览", "离线绘制矢量图并导出透明 PNG", "svg png vector"),
+    (6, "ICO", "生成图标", "一张图片生成 Windows 多尺寸图标", "icon ico favicon"),
+    (6, "◩", "图片去背景", "从边缘或角点移除相近背景色", "透明 抠图 background"),
+    (6, "GIF", "GIF 拆帧", "查看帧时长和画面，导出合成后的透明 PNG", "gif frames"),
+    (7, "ZIP", "ZIP 压缩解压", "选择文件和目录打包或解压到新目录", "archive zip"),
+    (7, "≡", "重复文件查找", "按大小和内容查重，只列出相同文件", "duplicate checksum"),
+    (7, "Σ", "文件夹统计", "查看文件数、目录大小与类型分布", "file size directory"),
+    (7, "Aa", "文件名提取", "提取名称、路径或扩展名，批量复制", "file name list"),
+    (7, "↗", "文件中转站", "汇总多处文件，分类复制、打包或拖出", "file collect staging"),
+    (5, "25", "番茄钟", "专注与休息交替，支持暂停和跳过", "pomodoro timer"),
+    (5, "月", "日历", "查看月份、星期和年内序号", "calendar 月历"),
+    (5, "日", "工作日计算", "计算周一至周五，支持自定义补班和放假", "weekday business"),
+    (5, "组", "随机分组", "均衡随机分队或按每队人数分组", "random teams"),
+    (5, "¥", "简易记账", "输入收支明细，按月或分类合计", "expense ledger"),
+    (2, "→", "工具组合", "串联文本、表格、提字和图片任务", "pipeline workflow 流程"),
+    (6, "表", "截图转表格", "识别表格、校对行列并导出 Excel", "table ocr xlsx"),
+    (6, "译", "截图翻译", "本机词库或自定义翻译服务，对照和覆盖", "translate OCR"),
+    (6, "REC", "屏幕录制", "区域、窗口或全屏录制，保存 MP4 或 GIF", "record recorder video"),
+    (6, "光", "演示聚光灯", "突出显示指针附近区域，滚轮调整", "spotlight"),
+    (6, "笔", "演示画笔", "在屏幕上绘制、擦除和撤销", "pen draw"),
+    (6, "＋", "局部放大镜", "跟随鼠标放大局部内容，滚轮缩放", "magnifier"),
+    (5, "贴", "桌面便签", "待办、提醒、颜色和 Markdown", "sticky note"),
+    (6, "剪", "录屏裁剪", "调整录制片段起止时间和画面范围", "trim mp4 gif"),
 ];
 
 /// 相同工具的处理方向放在编辑区上方切换，操作编号与工具箱中的顺序无关。
 fn modes(id: usize) -> &'static [&'static str] {
     match id {
+        121 => &["译为中文", "译为英语"],
+        91 => &["载荷", "头部", "全部"],
+        92 => &["校验", "生成结构"],
+        93 => &["对象数组", "逐行 JSON"],
+        94 => &["格式化", "根因", "调用帧"],
+        95 => &["概览", "筛选", "聚类"],
+        96 => &["实体类", "record", "MyBatis"],
+        97 => &["字段表", "JSON", "Markdown"],
+        98 => &["位置参数", "命名参数"],
+        99 => &["预览 SQL", "占位符"],
+        100 => &["按行", "按字符", "空行分段"],
+        101 => &["制表符", "CSV", "空白"],
+        102 => &["包含", "排除", "正则", "排除正则"],
+        103 => &["全拼", "首字母", "大写首字母", "带声调"],
+        104 => &["自动识别", "UTF-8", "GB18030", "UTF-16LE", "Big5"],
+        105 => &["原色", "白底", "深色"],
+        106 => &["多尺寸", "桌面", "网站"],
+        107 => &["边缘", "左上角", "白底"],
+        109 => &["压缩", "解压"],
+        111 => &["按子目录", "按类型", "按大小"],
+        112 => &["完整名称", "无扩展名", "完整路径", "扩展名"],
+        113 => &["原名复制", "分类复制", "ZIP 打包", "批量改名"],
+        115 => &["月历", "日期信息"],
+        116 => &["区间工作日", "推算日期"],
+        117 => &["按组数", "按人数"],
+        118 => &["分类汇总", "月度汇总", "流水", "CSV"],
         12 => &["原文", "去空行", "精确去重", "格式化 JSON", "修剪空格"],
         13 => &["精确去重", "忽略大小写", "忽略首尾空格", "仅重复项"],
         14 => &["删除空行", "合并连续空行"],
@@ -172,6 +238,19 @@ fn modes(id: usize) -> &'static [&'static str] {
 
 fn options(id: usize, mode: usize) -> (&'static str, &'static str) {
     match id {
+        93 => ("条数", ""),
+        95 => ("关键词（可选）", ""),
+        96 => ("类名（可选）", ""),
+        100 if mode == 2 => ("", ""),
+        100 => (if mode == 1 { "每段字符" } else { "每段行数" }, ""),
+        101 => ("列号或标题", ""),
+        102 => ("关键词或正则", ""),
+        103 => ("分隔符（可选）", ""),
+        105 => ("长边像素", ""),
+        107 => ("容差 0～255", ""),
+        113 => ("命名规则", ""),
+        116 => ("结束日期或天数", "放假日期和 +补班日期"),
+        117 => ("数量", ""),
         30 => ("预期 SHA-256（可选）", ""),
         36 => ("路径", ""),
         37 | 60 => ("类型名", ""),
@@ -213,6 +292,14 @@ fn initial(id: usize) -> (&'static str, &'static str) {
         56 => ("05:00", ""),
         66 | 75 => ("", "Asia/Shanghai"),
         67 => ("", "orders"),
+        93 => ("", "5"),
+        100 => ("", "100"),
+        101 => ("", "1"),
+        103 => ("", " "),
+        105 => ("", "1024"),
+        107 => ("", "35"),
+        113 => ("", "{文件名}-{序号}"),
+        117 => ("", "2"),
         69 => ("", "Sheet1"),
         79 => ("", "{文件名}-{序号}"),
         81 => ("", "100"),
@@ -279,6 +366,29 @@ fn sample(id: usize, m: usize) -> (&'static str, &'static str, &'static str) {
         76 => ("元旦 2027-01-01\n发布日 2027-01-15","2026-12-26",""),
         77 => ("[ ] 整理今日截图\n[x] 完成报表\n[ ] 写下明天的计划","",""),
         89 => ("{{日期}}，{{姓名}}，请确认第 {{序号}} 份记录。",r#"[{"姓名":"小林"},{"姓名":"小高"}]"#,""),
+        91=>("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIiwiZXhwIjoxODkzNDU2MDAwfQ.ZGVtbw","",""),
+        92=>("{\"title\":\"晾衣架\",\"count\":4}","{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\",\"minimum\":0}}}",""),
+        93=>("{\"id\":\"@序号\",\"城市\":\"@选择(杭州|北京|上海)\",\"名称\":\"用户{{序号}}\",\"数量\":\"@整数(1,100)\",\"有效\":\"@布尔\",\"编号\":\"@UUID\"}","5",""),
+        94=>("java.lang.IllegalStateException: failure\\n at example.Handler.open(Handler.java:23)\\nCaused by: java.io.IOException: timeout\\n at example.Loader.run(Loader.java:8)","",""),
+        95=>("08:21:00 INFO 服务就绪\n08:21:05 WARN 等待响应 328 ms\n08:22:30 ERROR 连接失败 404\n08:23:09 ERROR 连接失败 502","ERROR",""),
+        96=>("CREATE TABLE order_line (\n  id BIGINT PRIMARY KEY,\n  product_name VARCHAR(80) NOT NULL COMMENT '商品名',\n  created_at DATETIME,\n  amount DECIMAL(12,2)\n);","OrderLine",""),
+        97=>("CREATE TABLE sample (id INT NOT NULL, note varchar(120), amount DECIMAL(13,2), PRIMARY KEY (id));","",""),
+        98 if m==1=>("SELECT * FROM orders WHERE id = :id AND city = :city",r#"{"id":27,"city":"西安"}"#,""),
+        98=>("SELECT * FROM orders WHERE id = ? AND city = ? AND missing IS NULL","[27, \"西安\"]",""),
+        99=>("<select id=\"byId\">\n SELECT * FROM product\n <where>\n <if test=\"name != null\"> AND name = #{name} </if>\n AND id IN <foreach item=\"id\" collection=\"ids\" open=\"(\" close=\")\" separator=\",\">#{id}</foreach>\n </where>\n</select>","{\"name\":\"样品\",\"ids\":[2,5,7]}",""),
+        100=>("第一行\n第二行\n第三行\n第四行\n\n下一段","2",""),
+        101 if m==1=>("城市,人数,分类\n武汉,42,研发\n上海,38,设计","分类,城市",""),
+        101=>("城市\t人数\t分类\n武汉\t42\t研发\n上海\t38\t设计","分类,城市",""),
+        102=>("北京 研发\n广州 设计\n上海 研发","研发",""),
+        103=>("晾衣架 · 上海 2027"," ",""),
+        115=>("2026-12-27","",""),
+        116 if m==1=>("2026-12-21","5","2026-12-25,+2026-12-26"),
+        116=>("2026-12-21","2026-12-31","2026-12-25,+2026-12-26"),
+        117=>("小林\n小周\n小许\n小陈\n小李\n小王","3",""),
+        119=>("  上海  \n 北京\n 上海","修剪\n去重",""),
+        120=>("城市\t金额\n武汉\t230","", ""),
+        121=>("Settings\nOpen file","", ""),
+        118=>("2026-12-01\t工资\t8000\t月初\n2026-12-04\t餐饮\t-29.80\t午餐\n2026-12-04\t交通\t-6\t地铁\n2026-12-10\t餐饮\t-55.20\t晚餐","",""),
         _ => ("Hello, 世界!","",""),
     }
 }
@@ -302,6 +412,9 @@ impl App {
             86 => return self.open_project(),
             87 => Act::Usage,
             88 => Act::Launcher,
+            122 | 127 => return self.open_recorder(i == 127),
+            123..=125 => return self.demo(i as u32),
+            126 => return self.desktop_note(None),
             32..=35 => {
                 let file = ["calc.exe", "Magnify.exe", "notepad.exe", "charmap.exe"][i - 32];
                 let mut dir = [0u16; 32768];
@@ -478,6 +591,17 @@ enum Action {
     OpenOther,
     ExportBatch,
     OpenFolder,
+    Style,
+    MoveCard(usize, usize),
+    Flow(usize),
+    Translate(usize),
+    Cell(usize, usize),
+    CellEdit,
+    TableOps,
+    TableScroll(usize),
+    DragFiles,
+    RemoveFile,
+    CopyFiles,
     ToggleNode,
     ExpandNodes,
     FocusError,
@@ -487,6 +611,8 @@ enum Action {
 struct Draft {
     // 仅在本次工具箱会话保存，退出时整体释放。
     fields: [String; 3],
+    sheet: sheet::Sheet,
+    translation: translate::PageData,
     mode: usize,
     result: String,
     status: String,
@@ -560,6 +686,9 @@ pub(super) struct Toolbox {
     list: Vec<usize>,
     favorites: Vec<usize>,
     recent: Vec<usize>,
+    common: Vec<usize>,
+    modes: HashMap<usize, usize>,
+    numbers: HashMap<usize, String>,
     tabs: Vec<usize>,
     separate: bool,
     recover: bool,
@@ -590,7 +719,10 @@ pub(super) struct Toolbox {
     find: bool,
     find_pos: usize,
     find_query: String,
-    clocks: [Clock; 2],
+    clocks: [Clock; 3],
+    // 番茄计时只在工具窗口存活时推进，阶段切换不写入用户输入。
+    rounds: usize,
+    resting: bool,
     // 相同间隔不能重复调用 SetTimer，否则连续重绘会把到期消息一直推迟。
     clock_interval: u32,
     clipboard_seq: u32,
@@ -646,16 +778,16 @@ pub(super) fn search_tools(q: &str) -> Vec<usize> {
         .collect()
 }
 fn shortcut(id: usize) -> bool {
-    matches!(id,0|1|5..=11|23|32..=35|78|86..=88)
+    matches!(id,0|1|5..=11|23|32..=35|78|86..=88|122..=127)
 }
 fn from_file(id: usize) -> bool {
-    matches!(id, 2..=4 | 30 | 68 | 74 | 79..=85 | 90)
+    matches!(id, 2..=4 | 30 | 68 | 74 | 79..=85 | 90 | 104..=113)
 }
 fn can_reuse(id: usize) -> bool {
     matches!(id,12..=16|18..=22|38|39|40|42..=46|49|51|58)
 }
 fn manual(id: usize) -> bool {
-    matches!(id, 2..=4 | 27 | 30 | 52 | 53 | 55 | 56 | 59 | 61 | 68 | 74 | 79..=85 | 90)
+    matches!(id, 2..=4 | 27 | 30 | 52 | 53 | 55 | 56 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 91..=100 | 104..=114 | 117 | 119..=121)
 }
 
 fn get_text(h: HWND) -> String {
@@ -762,13 +894,20 @@ impl Toolbox {
                 font_size: (0, 0),
                 frame: None,
                 ratio: dpi,
-                dark: dark_mode(s.appearance),
+                dark: match s.tool_theme {
+                    1 => false,
+                    2 => true,
+                    _ => dark_mode(s.appearance),
+                },
                 style: (s.accent, s.font_scale, s.compact_panel),
                 group: 0,
                 query: String::new(),
                 list: vec![],
                 favorites: s.favorite_tools.clone(),
                 recent: s.recent_tools.clone(),
+                common: s.common_tools.clone(),
+                modes: s.tool_modes.clone(),
+                numbers: s.tool_numbers.clone(),
                 tabs: vec![],
                 separate,
                 recover: s.tool_recovery,
@@ -776,7 +915,7 @@ impl Toolbox {
                 per_page: 1,
                 selected: None,
                 collapsed: false,
-                zoom: 16,
+                zoom: s.tool_zoom,
                 split: 0,
                 split_area: Area::default(),
                 hits: vec![],
@@ -799,6 +938,8 @@ impl Toolbox {
                 find_pos: 0,
                 find_query: String::new(),
                 clocks: Default::default(),
+                rounds: 0,
+                resting: false,
                 clock_interval: 0,
                 clipboard_seq: 0,
                 lang: lang::english(),
@@ -899,11 +1040,17 @@ impl Toolbox {
         self.arm_clock()
     }
     pub(super) fn sync_preferences(&mut self, s: &State) -> io::Result<()> {
-        let dark = dark_mode(s.appearance);
+        let dark = match s.tool_theme {
+            1 => false,
+            2 => true,
+            _ => dark_mode(s.appearance),
+        };
         self.recover = s.tool_recovery;
         let style = (s.accent, s.font_scale, s.compact_panel);
         if self.dark != dark
             || self.favorites != s.favorite_tools
+            || self.common != s.common_tools
+            || !self.separate && self.zoom != s.tool_zoom
             || self.lang != lang::english()
             || self.style != style
         {
@@ -915,6 +1062,10 @@ impl Toolbox {
             }
             self.dark = dark;
             self.favorites.clone_from(&s.favorite_tools);
+            self.common.clone_from(&s.common_tools);
+            if !self.separate {
+                self.zoom = s.tool_zoom;
+            }
             self.filter();
             self.render()?;
             self.show_output();
@@ -958,13 +1109,15 @@ impl Toolbox {
             search_tools(&q)
         } else if self.group == 0 {
             let mut items = vec![];
-            for &id in self.favorites.iter().chain(&self.recent).chain(&PICKS) {
+            for &id in self.common.iter().chain(&self.favorites).chain(&self.recent).chain(&PICKS) {
                 if !items.contains(&id) {
                     items.push(id)
                 }
             }
             items.truncate(12);
             items
+        } else if self.group == 8 {
+            self.recent.clone()
         } else if self.group == 1 {
             self.favorites.clone()
         } else {
@@ -985,7 +1138,7 @@ impl Toolbox {
         if let Some(old) = self.selected {
             let mut draft = std::mem::take(&mut self.draft);
             // 随机生成、抽签和用户选择的文件结果不能在切回时悄悄重算。
-            if !matches!(old, 3 | 4 | 27 | 30 | 52 | 59 | 61 | 68 | 74 | 79..=85 | 90) {
+            if !matches!(old, 3 | 4 | 27 | 30 | 52 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 108..=113 | 121) {
                 draft.result = String::new();
                 draft.invalid = false;
                 draft.status.clear();
@@ -1025,11 +1178,28 @@ impl Toolbox {
                     ..Default::default()
                 }
             });
+            if fresh && id == 119 {
+                self.draft.fields[1] = "修剪\n去空行\n去重".into();
+            }
+            if fresh && matches!(id, 115 | 116) {
+                self.draft.fields[0] = date(now());
+                if id == 116 {
+                    self.draft.fields[1] = date(now());
+                }
+            }
             if id == 2 && fresh {
                 self.draft.fields[2] = "90".into()
             }
             if id == 75 && fresh {
                 self.draft.fields[2] = "Europe/London, America/New_York".into()
+            }
+            if fresh {
+                if let Some(&m) = self.modes.get(&id).filter(|&&m| m < modes(id).len()) {
+                    self.draft.mode = m;
+                }
+                if let Some(n) = self.numbers.get(&id) {
+                    self.draft.fields[1] = n.clone()
+                }
             }
             if id == 12 && fresh {
                 // 只有点进“编辑剪贴板”才取文字。再次切回保留草稿，手动粘贴可刷新。
@@ -1049,9 +1219,12 @@ impl Toolbox {
             }
             self.write_fields();
             let length = self.draft.fields[0].len() + self.draft.fields[1].len();
-            if self.draft.selection.is_some()
+            if id == 121 && !self.draft.translation.png.is_empty() {
+                self.image = Canvas::memory(&self.draft.translation.png, 4096).ok()
+            }
+            if self.draft.selection.is_some() && id != 119
                 || (!fresh
-                    && matches!(id, 2 | 83..=85 | 90)
+                    && matches!(id, 2 | 83..=85 | 90 | 105..=108)
                     && self.draft.exported.is_none()
                     && !self.draft.fields[0].is_empty())
                 || (!manual(id) || id == 53 && !fresh) && !self.draft.fields[0].is_empty() && length <= 100000
@@ -1073,21 +1246,26 @@ impl Toolbox {
         let [v, a, b] = &self.draft.fields;
         // 文件列表与编辑区复用同一控件，文件路径只允许从选择框或拖放进入。
         unsafe {
-            SendMessageW(self.edit[SOURCE], 0xcf, usize::from(matches!(self.selected, Some(79..=85 | 90))), 0);
+            SendMessageW(
+                self.edit[SOURCE],
+                0xcf,
+                usize::from(matches!(self.selected, Some(79..=85 | 90 | 108..=113))),
+                0,
+            );
         }
         let single = self.selected.is_some_and(|id| !presets(id).is_empty() || id == 56);
         for (i, t) in [
             (
                 SOURCE,
-                if single || self.selected.is_some_and(|id| from_file(id) && !matches!(id, 79..=85 | 90)) {
+                if single || self.selected.is_some_and(|id| from_file(id) && !matches!(id, 79..=85 | 90 | 108..=113)) {
                     ""
                 } else {
                     v.as_str()
                 },
             ),
             (NUMBER, if single { v } else { "" }),
-            (OTHER, if matches!(self.selected, Some(41 | 63 | 73)) { a } else { "" }),
-            (ARG, if matches!(self.selected, Some(41 | 63 | 73)) { "" } else { a }),
+            (OTHER, if matches!(self.selected, Some(41 | 63 | 73 | 92 | 98 | 99 | 119)) { a } else { "" }),
+            (ARG, if matches!(self.selected, Some(41 | 63 | 73 | 92 | 98 | 99 | 119)) { "" } else { a }),
             (REPLACE, b),
         ] {
             set_text(self.edit[i], t);
@@ -1104,7 +1282,9 @@ impl Toolbox {
         self.draft.exported = None;
         self.folded_nodes.clear();
         self.workbook = None;
-        self.image = None;
+        if self.selected != Some(121) {
+            self.image = None
+        }
         self.color = None;
         self.preview = Default::default();
         self.info("", false);
@@ -1114,13 +1294,13 @@ impl Toolbox {
         }
         if let Some(id) = self.selected {
             let v = &self.draft.fields[0];
-            if matches!(id, 2 | 79 | 81 | 83 | 84) && !v.is_empty() {
+            if matches!(id, 2 | 79 | 81 | 83 | 84 | 105 | 107 | 113) && !v.is_empty() {
                 self.pending = true;
                 self.timer(RUN, 450);
             } else if !manual(id)
                 && (!v.is_empty()
                     || id == 75 && self.draft.mode == 1
-                    || matches!(id, 41 | 63 | 73) && !self.draft.fields[1].is_empty())
+                    || matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) && !self.draft.fields[1].is_empty())
                 && (options(id, self.draft.mode).0.is_empty() || !self.draft.fields[1].is_empty())
                 && v.len() + self.draft.fields[1].len() <= 100000
             {
@@ -1159,8 +1339,8 @@ impl Toolbox {
         let i = match index {
             SOURCE if !from_file(id) && presets(id).is_empty() && id != 56 => 0,
             NUMBER if !presets(id).is_empty() || id == 56 => 0,
-            OTHER if matches!(id, 41 | 63 | 73) => 1,
-            ARG if !matches!(id, 41 | 63 | 73) => 1,
+            OTHER if matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) => 1,
+            ARG if !matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) => 1,
             REPLACE => 2,
             _ => return false,
         };
@@ -1195,10 +1375,14 @@ impl Toolbox {
         let stop = Arc::new(AtomicUsize::new(0));
         let cancel = stop.clone();
         let selection = self.draft.selection.clone();
+        if id == 119 {
+            self.clipboard_seq = unsafe { GetClipboardSequenceNumber() };
+        }
         let worker = std::thread::Builder::new().name("local-tools".into()).spawn(move || match (id, selection) {
             (2, Some(bytes)) => convert::picture("", Some(&bytes), mode, &a, &b),
             (74, Some(bytes)) => convert::png_data(&bytes, mode),
-            (79..=85 | 90, _) => batch::process(id, mode, [v, a, b], dest, &cancel),
+            (119, bytes) => flow::run(v, &a, bytes.as_deref(), &cancel),
+            (79..=85 | 90 | 108..=113, _) => batch::process(id, mode, [v, a, b], dest, &cancel),
             _ => convert::process(id, mode, &v, &a, &b, &cancel),
         })?;
         self.job = Some(Job { worker, stop, tag: self.tag });
@@ -1208,8 +1392,10 @@ impl Toolbox {
     }
     fn finish(&mut self) -> io::Result<bool> {
         if !self.job.as_ref().is_some_and(|job| job.worker.is_finished()) {
-            if let Some(job) =
-                self.job.as_ref().filter(|j| j.tag == self.tag && matches!(self.selected, Some(79..=85 | 90)))
+            if let Some(job) = self
+                .job
+                .as_ref()
+                .filter(|j| j.tag == self.tag && matches!(self.selected, Some(79..=85 | 90 | 100 | 108..=113)))
             {
                 let progress = job.stop.load(Ordering::Relaxed);
                 let status = format!("正在处理，已完成 {progress} 项");
@@ -1232,6 +1418,10 @@ impl Toolbox {
             self.preview = Default::default();
             match data {
                 Ok(output) => {
+                    if self.selected == Some(120) {
+                        self.draft.sheet = sheet::Sheet::read(&output.text)?;
+                        self.draft.dirty = true;
+                    }
                     self.draft.result = output.text.replace("\r\n", "\n");
                     self.workbook = output.workbook;
                     self.draft.exported = output.exported;
@@ -1248,11 +1438,38 @@ impl Toolbox {
                         canvas.data().copy_from_slice(&pixels);
                         self.image = Some(canvas)
                     }
-                    self.info(if self.draft.result.is_empty() { "处理完成，结果为空" } else { "处理完成" }, false);
+                    if self.selected == Some(121) {
+                        if let Some(page) = output.translation {
+                            self.draft.fields[0] = page.source.clone();
+                            self.draft.translation = page;
+                            self.draft.dirty = true;
+                            self.write_fields();
+                            self.info("本机提字完成 · 校对左侧原文后选择离线或联网翻译", false)
+                        } else if self.draft.fields[0] == self.draft.result {
+                            self.info("未找到匹配的译文，已保留原文。可导入词库或手动校对", false)
+                        } else {
+                            self.info("翻译完成 · 校对译文时请保留原文行数", false)
+                        }
+                        if !self.draft.translation.png.is_empty() {
+                            self.image = Some(Canvas::memory(&self.draft.translation.png, 4096)?)
+                        }
+                    } else {
+                        self.info(if self.draft.result.is_empty() { "处理完成，结果为空" } else { "处理完成" }, false);
+                    }
                 }
                 Err(e) => self.info(&e.to_string(), true),
             }
             self.show_output();
+            if self.selected == Some(119)
+                && !self.draft.invalid
+                && self.draft.fields[1].trim().lines().next_back().is_some_and(|v| v.trim() == "复制")
+            {
+                if self.clipboard_seq == unsafe { GetClipboardSequenceNumber() } {
+                    self.copy()?;
+                } else {
+                    self.info("剪贴板已变化，结果保留在窗口", false)
+                }
+            }
             self.find_pos = 0;
         }
         if self.pending {
@@ -1480,9 +1697,10 @@ impl Toolbox {
             fields[SEARCH_BOX].w -= 22;
         }
         if self.selected.is_none() {
-            let pitch = ((h - 185) / 8).clamp(39, 49);
-            for (g, title) in GROUPS.iter().enumerate() {
-                let top = 124 + g as i32 * pitch + if g >= 2 { 28 } else { 0 };
+            let pitch = ((h - 172) / 9).clamp(34, 49);
+            for (index, g) in [0, 1, 8, 2, 3, 4, 5, 6, 7].into_iter().enumerate() {
+                let title = if g == 8 { "最近使用" } else { GROUPS[g] };
+                let top = 119 + index as i32 * pitch + if g >= 2 && g != 8 { 17 } else { 0 };
                 let r = rect(12, top, w - 25, pitch - 4);
                 if g == 2 {
                     c.fill(rect(22, top - 15, w - 44, 1), HAIR)
@@ -1513,6 +1731,7 @@ impl Toolbox {
                 let count = match g {
                     0 => 12,
                     1 => self.favorites.len(),
+                    8 => self.recent.len(),
                     _ => CARDS.iter().filter(|t| t.0 == g).count(),
                 };
                 c.text(
@@ -1574,7 +1793,7 @@ impl Toolbox {
                 self.link(c, rect(w - 48, h - 42, 32, 31), "↓", Action::More(true));
             }
         }
-        if self.selected.is_none() || self.list.len() <= self.per_page {
+        if self.selected != Some(121) && (self.selected.is_none() || self.list.len() <= self.per_page) {
             c.rounded(rect(23, h - 31, 8, 8), 4, 0xff1abc99);
             c.text("本机处理", rect(39, h - 42, w - 45, 30), 12, MUTED, false, false);
         }
@@ -1582,10 +1801,23 @@ impl Toolbox {
 
     fn directory(&mut self, c: &mut Canvas, r: Area) {
         let (x, w, h) = (r.x, r.w, r.h);
-        let title = if self.query.is_empty() { GROUPS[self.group] } else { "搜索结果" };
+        let title = if self.query.is_empty() {
+            if self.group == 8 {
+                "最近使用"
+            } else {
+                GROUPS[self.group]
+            }
+        } else {
+            "搜索结果"
+        };
+        self.link(c, rect(x + w - 263, 18, 111, 34), "编辑器设置", Action::Style);
         c.text(title, rect(x, 14, w - 212, 40), 24, INK, true, false);
         let help = if self.query.is_empty() {
-            local("点击星标收藏，右键挂架工具箱可以直接打开。", "Star tools for quick access from the rack.")
+            if self.group < 2 {
+                local("拖动卡片调整顺序，点击星标收藏。", "Drag to reorder. Select a star to save.")
+            } else {
+                local("点击星标收藏，右键挂架工具箱可以直接打开。", "Star tools for quick access from the rack.")
+            }
         } else {
             local("↑ ↓ 选择工具，Enter 打开，Esc 清空搜索。", "Use arrows to select, Enter to open, Esc to clear.")
         };
@@ -1600,7 +1832,15 @@ impl Toolbox {
         );
         if self.list.is_empty() {
             c.text(
-                if self.query.is_empty() { "还没有收藏的工具" } else { "没有匹配项" },
+                if self.query.is_empty() {
+                    if self.group == 8 {
+                        "打开一个工具后就会出现在这里"
+                    } else {
+                        "点工具卡片上的星标即可收藏"
+                    }
+                } else {
+                    "试试名称、关键词或拼音首字母"
+                },
                 rect(x, h / 2 - 55, w, 52),
                 21,
                 INK,
@@ -1714,7 +1954,8 @@ impl Toolbox {
         self.button(c, rect(x, 18, 36, 33), if self.collapsed { "»" } else { "«" }, Action::Collapse, false);
         c.rounded(rect(x + 48, 14, 43, 43), 12, paper);
         icons::icon(c, id, rect(x + 48, 14, 43, 43), fg);
-        c.text(title, rect(x + 103, 10, w - 419, 44), 20, INK, true, false);
+        c.text(title, rect(x + 103, 10, w - 460, 44), if w < 815 { 17 } else { 20 }, INK, true, false);
+        self.link(c, rect(x + w - 357, 18, 45, 32), "样式", Action::Style);
         if !self.separate {
             self.link(c, rect(x + w - 310, 18, 76, 32), "新窗口", Action::Detach)
         }
@@ -1732,7 +1973,19 @@ impl Toolbox {
             116
         };
         self.tab_bar(c, id, x, w - space);
-        if matches!(id, 79..=85 | 90) {
+        if id == 119 {
+            self.flow_page(c, area, fields);
+            return;
+        }
+        if id == 121 {
+            self.translate_page(c, area, fields);
+            return;
+        }
+        if id == 120 {
+            self.sheet_page(c, area);
+            return;
+        }
+        if matches!(id, 79..=85 | 90 | 108..=113) {
             self.batch_page(c, id, area, fields);
             return;
         }
@@ -1740,8 +1993,12 @@ impl Toolbox {
             self.picture(c, area, fields);
             return;
         }
-        if matches!(id, 55 | 56) {
-            self.draw_clock(c, id, area, fields);
+        if matches!(id, 55 | 56 | 114) {
+            if id == 114 {
+                self.draw_pomodoro(c, area)
+            } else {
+                self.draw_clock(c, id, area, fields);
+            }
             return;
         }
         let modes = modes(id);
@@ -1786,6 +2043,9 @@ impl Toolbox {
                 _ => "",
             };
             c.literal(helper, rect(x, y, w - 150, 32), 13, MUTED, false, false);
+        }
+        if id == 100 {
+            self.button(c, rect(x + w - 300, y - 2, 148, 37), "按文件分割…", Action::ExportBatch, false)
         }
         let running = self.job.as_ref().is_some_and(|job| job.tag == self.tag);
         self.button(
@@ -1873,7 +2133,7 @@ impl Toolbox {
         let gap = 14;
         let bottom = h - 47;
         let auto = if matches!(id, 24..=29 | 49 | 52 | 54 | 57 | 59) { (w * 39 / 100).max(335) } else { (w - gap) / 2 };
-        let width = if matches!(id, 41 | 63 | 73) {
+        let width = if matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) {
             (w - 2 * gap) / 3
         } else {
             let ideal = if self.split == 0 { auto } else { (w - gap) * self.split / 1000 };
@@ -1888,7 +2148,7 @@ impl Toolbox {
             self.hits.push((bar, Action::Split));
             width
         };
-        let parts = if matches!(id, 41 | 63 | 73) { 3 } else { 2 };
+        let parts = if matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) { 3 } else { 2 };
         for j in 0..parts {
             let left = x + j * (width + gap);
             let box_ = rect(left, y, if j == parts - 1 { x + w - left } else { width }, bottom - y);
@@ -1909,9 +2169,13 @@ impl Toolbox {
                 } else {
                     "输出结果"
                 }
-            } else if matches!(id, 41 | 63 | 73) {
+            } else if matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) {
                 if j == 0 {
                     "原文"
+                } else if id == 92 {
+                    "Schema"
+                } else if matches!(id, 98 | 99) {
+                    "参数 JSON"
                 } else if id == 73 {
                     "替换规则"
                 } else {
@@ -1954,7 +2218,7 @@ impl Toolbox {
                 if r.w >= 266 {
                     self.link(c, rect(right - 117, y + 8, 53, 30), "粘贴", Action::Paste);
                 }
-                if matches!(id, 41 | 63 | 73) && r.w < 318 {
+                if matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) && r.w < 318 {
                     self.link(c, rect(right - 60, bottom - 35, 50, 27), "打开", Action::Open)
                 } else if r.w >= 318 {
                     self.link(c, rect(right - 174, y + 8, 54, 30), "打开", Action::Open);
@@ -2071,7 +2335,7 @@ impl Toolbox {
             };
             let more = result && id != 53 && !self.draft.result.is_empty() && self.draft.result.len() <= 1_000_000;
             let reuse = result && can_reuse(id) && r.w < 382;
-            let pad = if !result && matches!(id, 41 | 63 | 73) && r.w < 318 {
+            let pad = if !result && matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) && r.w < 318 {
                 117
             } else if more && reuse {
                 154
@@ -2084,7 +2348,12 @@ impl Toolbox {
             if j == 0 {
                 self.link(
                     c,
-                    rect(right - if matches!(id, 41 | 63 | 73) && r.w < 318 { 121 } else { 68 }, bottom - 35, 58, 28),
+                    rect(
+                        right - if matches!(id, 41 | 63 | 73 | 92 | 98 | 99 | 119) && r.w < 318 { 121 } else { 68 },
+                        bottom - 35,
+                        58,
+                        28,
+                    ),
                     if self.draft.restore.is_some() && self.draft.fields[0].is_empty() { "恢复" } else { "清空" },
                     if self.draft.restore.is_some() && self.draft.fields[0].is_empty() {
                         Action::Restore
@@ -2105,7 +2374,9 @@ impl Toolbox {
         } else if self.busy() {
             "正在处理…"
         } else if self.draft.status.is_empty() {
-            if self.recover && !self.separate && !from_file(id) && !matches!(id, 12 | 55 | 56) {
+            if id == 91 {
+                "仅本地解码，不验证签名，不进入工具恢复"
+            } else if self.recover && !self.separate && session::eligible(id) {
                 local("已开启本机工具恢复，关闭后可继续。", "Local session recovery on.")
             } else {
                 local("仅在本机处理，关闭工具箱后清除输入。", "Local only. Input clears when this window closes.")
@@ -2127,7 +2398,9 @@ impl Toolbox {
             false,
             false,
         );
-        if self.draft.restore.is_some() && !self.draft.fields[0].is_empty() {
+        if self.draft.invalid && id != 18 && !from_file(id) {
+            self.link(c, rect(x + w - 179, h - 39, 95, 31), "定位错误", Action::FocusError)
+        } else if self.draft.restore.is_some() && !self.draft.fields[0].is_empty() {
             self.link(c, rect(x + w - 179, h - 39, 95, 31), "恢复原文", Action::Restore)
         }
         c.text("Ctrl+K", rect(x + w - 74, h - 43, 70, 40), 12, MUTED, false, true)
@@ -2313,7 +2586,7 @@ impl Toolbox {
         let visible = self.selected == Some(55) && unsafe { IsIconic(self.h) == 0 && IsWindowVisible(self.h) != 0 };
         let delay = if visible && self.clocks[0].start.is_some() {
             94
-        } else if self.clocks[1].start.is_some() {
+        } else if self.clocks[1].start.is_some() || self.clocks[2].start.is_some() {
             240
         } else {
             0
@@ -2322,7 +2595,90 @@ impl Toolbox {
             self.clock_interval = delay;
         }
     }
+    fn pomodoro(&mut self, action: Action) {
+        let timer = &mut self.clocks[2];
+        if action == Action::Reset {
+            self.rounds = 0;
+            self.resting = false;
+            *timer = Clock::default();
+            return;
+        }
+        if action == Action::Lap {
+            self.resting = !self.resting;
+            timer.elapsed = Duration::ZERO;
+            timer.limit = Duration::ZERO;
+            if timer.start.is_some() {
+                timer.start = Some(Instant::now())
+            }
+        } else if let Some(old) = timer.start.take() {
+            timer.elapsed += old.elapsed()
+        } else {
+            timer.start = Some(Instant::now())
+        }
+        timer.limit = Duration::from_secs(if self.resting {
+            if self.rounds > 0 && self.rounds.is_multiple_of(4) {
+                900
+            } else {
+                300
+            }
+        } else {
+            1500
+        });
+    }
+    fn draw_pomodoro(&mut self, c: &mut Canvas, r: Area) {
+        let (cx, cy) = (r.x + r.w / 2, r.h / 2 + 22);
+        let clock = &self.clocks[2];
+        let running = clock.start.is_some();
+        let label = if clock.limit.is_zero() { "00:25:00".to_string() } else { clock.display() };
+        let ratio = if clock.limit.is_zero() {
+            0.
+        } else {
+            (clock.duration().as_secs_f32() / clock.limit.as_secs_f32()).min(1.)
+        };
+        c.rounded(rect(r.x, 102, r.w, r.h - 148), 16, WHITE);
+        let col = if self.resting { 0xff107864 } else { 0xffb94c42 };
+        c.text(
+            if self.resting { "休息时间" } else { "保持专注" },
+            rect(cx - 170, cy - 156, 340, 41),
+            21,
+            col,
+            true,
+            true,
+        );
+        c.text(&label, rect(cx - 290, cy - 104, 580, 98), 77, INK, true, true);
+        c.rounded(rect(cx - 220, cy + 6, 440, 7), 3, HAIR);
+        c.rounded(rect(cx - 220, cy + 6, (440. * ratio) as i32, 7), 3, col);
+        c.text(
+            &format!("本次已完成 {} 轮   ·   专注 25 分钟，休息 5 分钟，每 4 轮长休息 15 分钟", self.rounds),
+            rect(cx - 306, cy + 26, 612, 38),
+            13,
+            MUTED,
+            false,
+            true,
+        );
+        self.button(c, rect(cx - 197, cy + 90, 95, 41), "重置", Action::Reset, false);
+        self.button(
+            c,
+            rect(cx - 84, cy + 90, 168, 41),
+            if running { "暂停" } else { "开始 / 继续" },
+            Action::Run,
+            true,
+        );
+        self.button(c, rect(cx + 102, cy + 90, 95, 41), "跳过", Action::Lap, false);
+        c.text("切换标签或最小化继续计时，关闭窗口结束计时", rect(cx - 242, r.h - 42, 484, 39), 12, MUTED, false, true);
+    }
     fn clock_tick(&mut self, quiet: bool) -> bool {
+        if self.clocks[2].start.is_some() && self.clocks[2].duration() >= self.clocks[2].limit {
+            if !self.resting {
+                self.rounds += 1
+            }
+            self.pomodoro(Action::Lap);
+            if !quiet {
+                unsafe {
+                    FlashWindow(self.h, 1);
+                }
+            }
+        }
         let clock = &mut self.clocks[1];
         if clock.start.is_some() && clock.duration() >= clock.limit {
             clock.elapsed = clock.limit;
@@ -2339,7 +2695,7 @@ impl Toolbox {
             self.arm_clock();
             return true;
         }
-        matches!(self.selected, Some(55 | 56)) && unsafe { IsWindowVisible(self.h) != 0 }
+        matches!(self.selected, Some(55 | 56 | 114)) && unsafe { IsWindowVisible(self.h) != 0 }
     }
 
     fn page(&mut self, down: bool, step: usize) {
@@ -2457,10 +2813,16 @@ impl Toolbox {
     }
     fn open_path(&mut self, path: &str) -> io::Result<()> {
         let Some(id) = self.selected else { return Err(io::Error::other("请先选择工具")) };
-        if matches!(id, 55 | 56) {
+        if id == 121 && model::is_image(path) {
+            return self.translate_image(Some(path.into()), None);
+        }
+        if id == 119 && model::is_image(path) {
+            return self.flow_image(path);
+        }
+        if matches!(id, 55 | 56 | 114) {
             return Err(io::Error::other("请在文件或文字工具中拖入文件"));
         }
-        if matches!(id, 79..=85 | 90) {
+        if matches!(id, 79..=85 | 90 | 108..=113) {
             return self.batch_paths(id, vec![path.into()]);
         }
         if from_file(id) {
@@ -2496,7 +2858,9 @@ impl Toolbox {
         if self.busy() {
             return Err(io::Error::other("请等当前任务完成"));
         }
-        let ok = if matches!(self.selected, Some(2 | 53)) {
+        let ok = if matches!(self.selected, Some(2 | 53 | 105..=107))
+            || self.selected == Some(119) && self.image.is_some()
+        {
             let img = self.image.as_ref().ok_or_else(|| io::Error::other("请先生成预览"))?;
             copy_image(self.h, img, None)
         } else {
@@ -2515,9 +2879,25 @@ impl Toolbox {
         let id = self.selected.unwrap_or(usize::MAX);
         let mut focus = None;
         match a {
-            Action::Open | Action::OpenOther | Action::ExportBatch | Action::OpenFolder
-                if matches!(id, 79..=85 | 90) =>
-            {
+            Action::ExportBatch if id == 100 => {
+                if self.job.is_some() {
+                    return Err(io::Error::other("请先结束当前操作"));
+                }
+                let Some(src) = choose(false, "") else { return Ok(()) };
+                let Some(dir) = select_directory("选择新目录的上级文件夹") else { return Ok(()) };
+                let stop = Arc::new(AtomicUsize::new(0));
+                let counter = stop.clone();
+                let mode = self.draft.mode;
+                let arg = self.draft.fields[1].clone();
+                self.cancel();
+                let worker = std::thread::Builder::new()
+                    .name("split-utf8".into())
+                    .spawn(move || batch::process(100, mode, [src, arg, String::new()], Some(dir.into()), &counter))?;
+                self.job = Some(Job { worker, stop, tag: self.tag });
+                self.timer(DONE, 60);
+                self.info("正在分割 UTF-8 文件，原件保持不变", false)
+            }
+            Action::Open | Action::OpenOther | Action::ExportBatch | Action::OpenFolder if matches!(id, 79..=85 | 90 | 108..=113) => {
                 self.batch_action(id, a)?
             }
             Action::ToggleNode | Action::ExpandNodes if id == 62 && self.draft.mode == 0 => {
@@ -2556,27 +2936,42 @@ impl Toolbox {
                 focus = Some(SOURCE);
             }
             Action::FocusError => {
-                let text = &self.draft.fields[0];
-                if let Err(err) = serde_json::from_str::<serde::de::IgnoredAny>(text) {
-                    let mut lines = text.split('\n');
-                    let offset = lines
-                        .by_ref()
-                        .take(err.line().saturating_sub(1))
-                        .map(|s| s.encode_utf16().count() + 2)
-                        .sum::<usize>();
-                    let line = lines.next().unwrap_or("");
-                    let mut col = err.column().saturating_sub(1).min(line.len());
-                    while !line.is_char_boundary(col) {
-                        col -= 1
-                    }
-                    let offset = offset + line[..col].encode_utf16().count();
-                    let end = offset + line[col..].chars().next().map_or(0, char::len_utf16);
-                    unsafe {
-                        SendMessageW(self.edit[SOURCE], EM_SEL, offset, end as isize);
-                        SendMessageW(self.edit[SOURCE], 0xb7, 0, 0);
-                    }
-                    focus = Some(SOURCE)
+                let right =
+                    matches!(id, 92 | 98 | 99) && (self.draft.status.starts_with("Schema") || matches!(id, 98 | 99));
+                let (text, field) =
+                    if right { (&self.draft.fields[1], OTHER) } else { (&self.draft.fields[0], SOURCE) };
+                let status = &self.draft.status;
+                let position =
+                    regex::Regex::new(r"(?:第\s*|line\s+)(\d+)(?:\s*行[，,]\s*第\s*|\s+column\s+)?(\d+)?").unwrap();
+                let (line_no, col) = if let Some(groups) = position.captures(status) {
+                    (
+                        groups[1].parse::<usize>().unwrap_or(1),
+                        groups.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1),
+                    )
+                } else if let Some(bytes) =
+                    status.split("字节位置 ").nth(1).and_then(|v| v.split_whitespace().next()?.parse::<usize>().ok())
+                {
+                    let prefix = String::from_utf8_lossy(&text.as_bytes()[..bytes.min(text.len())]);
+                    (
+                        prefix.matches('\n').count() + 1,
+                        prefix.rsplit('\n').next().unwrap_or_default().chars().count() + 1,
+                    )
+                } else {
+                    self.focus(if !options(id, self.draft.mode).0.is_empty() { ARG } else { field });
+                    return Ok(());
+                };
+                let mut lines = text.split('\n');
+                let offset =
+                    lines.by_ref().take(line_no.saturating_sub(1)).map(|s| s.encode_utf16().count() + 2).sum::<usize>();
+                let line = lines.next().unwrap_or("");
+                let mut chars = line.chars();
+                let offset = offset + chars.by_ref().take(col.saturating_sub(1)).map(char::len_utf16).sum::<usize>();
+                let end = offset + chars.next().map_or(0, char::len_utf16);
+                unsafe {
+                    SendMessageW(self.edit[field], EM_SEL, offset, end as isize);
+                    SendMessageW(self.edit[field], 0xb7, 0, 0);
                 }
+                focus = Some(field)
             }
             Action::Group(g) => {
                 self.group = g;
@@ -2597,6 +2992,13 @@ impl Toolbox {
             }
             Action::Collapse => self.collapsed = !self.collapsed,
             Action::Mode(mode) => {
+                if id == 116
+                    && self.draft.mode != mode
+                    && (self.draft.fields[1] == date(now()) || self.draft.fields[1] == sample(116, self.draft.mode).1)
+                {
+                    self.draft.fields[1] = sample(116, mode).1.into();
+                    self.write_fields();
+                }
                 if id == 66 && self.draft.mode != mode {
                     if matches!(mode, 3 | 4) {
                         if !matches!(self.draft.mode, 3 | 4) {
@@ -2610,13 +3012,17 @@ impl Toolbox {
                 }
                 self.draft.mode = mode;
                 self.changed();
-                if matches!(id, 79 | 84 | 74) && !self.draft.fields[0].is_empty() {
+                if matches!(id, 79 | 84 | 74 | 104..=109 | 112..=113) && !self.draft.fields[0].is_empty() {
                     self.start()?
                 }
             }
             Action::Zoom(by) => self.zoom = (self.zoom + by * 2).clamp(12, 32),
-            Action::Run | Action::Lap | Action::Reset | Action::Sample if matches!(id, 55 | 56) => {
-                self.clock_action(id, a)?
+            Action::Run | Action::Lap | Action::Reset | Action::Sample if matches!(id, 55 | 56 | 114) => {
+                if id == 114 {
+                    self.pomodoro(a)
+                } else {
+                    self.clock_action(id, a)?
+                }
             }
             Action::Sample => {
                 let (v, p, q) = sample(id, self.draft.mode);
@@ -2637,12 +3043,33 @@ impl Toolbox {
                 if id == 66 {
                     self.draft.mode = 0
                 }
+                let steps = self.draft.fields[1].clone();
                 self.draft.fields = match id {
+                    119 => [String::new(), steps, String::new()],
                     2 => [String::new(), "0".into(), "90".into()],
                     75 => [String::new(), "Asia/Shanghai".into(), "Europe/London, America/New_York".into()],
-                    27 | 36 | 37 | 49 | 52 | 54 | 59 | 60 | 66 | 67 | 69 | 79..=85 | 89 | 90 => {
-                        [String::new(), initial(id).1.into(), String::new()]
-                    }
+                    27
+                    | 36
+                    | 37
+                    | 49
+                    | 52
+                    | 54
+                    | 59
+                    | 60
+                    | 66
+                    | 67
+                    | 69
+                    | 79..=85
+                    | 89
+                    | 90
+                    | 93
+                    | 100
+                    | 101
+                    | 103
+                    | 105
+                    | 107
+                    | 113
+                    | 117 => [String::new(), initial(id).1.into(), String::new()],
                     _ => Default::default(),
                 };
                 self.write_fields();
@@ -2723,7 +3150,9 @@ impl Toolbox {
             Action::Open => {
                 if let Some(path) = choose(
                     false,
-                    if matches!(id, 2..=4 | 74) {
+                    if id == 105 {
+                        "svg"
+                    } else if matches!(id, 2..=4 | 74 | 106 | 107) {
                         "png"
                     } else if id == 68 {
                         "xlsx"
@@ -2738,17 +3167,74 @@ impl Toolbox {
                 if self.draft.result.is_empty() || self.busy() {
                     return Err(io::Error::other("暂无可保存的结果"));
                 }
-                if id == 69 {
+                if id == 119 {
+                    if let Some(bytes) = &self.workbook {
+                        let ext = if self.image.is_some() { "jpg" } else { "xlsx" };
+                        if let Some(path) = choose(true, ext) {
+                            save_bytes(Path::new(&path), bytes)?;
+                        }
+                    } else if let Some(pic) = &self.image {
+                        if let Some(path) = choose(true, "png") {
+                            pic.save_copy(Path::new(&path), None)?
+                        }
+                    } else if let Some(path) = choose(true, "txt") {
+                        save_text(Path::new(&path), &self.draft.result)?
+                    }
+                } else if matches!(id, 104 | 106) {
+                    let (ext, body) = if id == 106 {
+                        ("ico", self.workbook.as_ref().ok_or_else(|| io::Error::other("请先生成图标"))?.clone())
+                    } else {
+                        let val = self.draft.result.split_once("\n\n").map_or("", |v| v.1);
+                        let mode = popup(
+                            self.h,
+                            &[
+                                (1, "UTF-8", false),
+                                (2, "UTF-8 BOM", false),
+                                (3, "GB18030", false),
+                                (4, "UTF-16 LE", false),
+                                (5, "Big5", false),
+                            ],
+                        );
+                        if mode == 0 {
+                            return Ok(());
+                        }
+                        let body = match mode {
+                            1 => val.as_bytes().to_vec(),
+                            2 => [b"\xef\xbb\xbf".as_slice(), val.as_bytes()].concat(),
+                            4 => {
+                                [0xff, 0xfe].into_iter().chain(val.encode_utf16().flat_map(u16::to_le_bytes)).collect()
+                            }
+                            _ => {
+                                let (bytes, _, errors) =
+                                    if mode == 3 { encoding_rs::GB18030 } else { encoding_rs::BIG5 }.encode(val);
+                                if errors {
+                                    return Err(io::Error::other("目标编码无法无损表示正文，请选择 UTF-8"));
+                                }
+                                bytes.to_vec()
+                            }
+                        };
+                        ("txt", body)
+                    };
+                    if let Some(dest) = choose(true, ext) {
+                        if Path::new(&dest).canonicalize().is_ok_and(|dst| {
+                            Path::new(&self.draft.fields[0]).canonicalize().is_ok_and(|src| src == dst)
+                        }) {
+                            return Err(io::Error::other("请另存副本，不要覆盖原件"));
+                        }
+                        save_bytes(Path::new(&dest), &body)?;
+                        self.info("已保存副本", false)
+                    }
+                } else if id == 69 {
                     let data = self.workbook.as_ref().ok_or_else(|| io::Error::other("请重新生成工作簿"))?;
                     if let Some(dest) = choose(true, "xlsx") {
                         save_bytes(Path::new(&dest), data)?;
                         self.info("已保存 XLSX 工作簿", false);
                     }
-                } else if matches!(id, 2 | 53) {
+                } else if matches!(id, 2 | 53 | 105 | 107) {
                     if let Some(img) = &self.image {
                         if let Some(path) = choose(true, "png") {
-                            let source =
-                                (id == 2 && self.draft.selection.is_none()).then_some(self.draft.fields[0].as_str());
+                            let source = (matches!(id, 2 | 105 | 107) && self.draft.selection.is_none())
+                                .then_some(self.draft.fields[0].as_str());
                             let quality = if id == 2 { convert::quality(&self.draft.fields[2])? } else { 100 };
                             img.save_quality(Path::new(&path), source, quality)?;
                             self.info("已保存图片", false)
@@ -2761,7 +3247,11 @@ impl Toolbox {
                         (19, 2 | 4) => "csv",
                         (19, 3) => "md",
                         (37, _) => "ts",
-                        (60, _) => "java",
+                        (60, _) | (96, 0 | 1) => "java",
+                        (96, 2) => "xml",
+                        (98 | 99, _) => "sql",
+                        (93, 0) | (92, 1) | (97, 1) => "json",
+                        (118, 3) => "csv",
                         (38 | 67, _) => "sql",
                         (62, 2) | (64, 0) | (65, 0) | (68, _) => "json",
                         (65, _) => "yaml",
@@ -2908,7 +3398,13 @@ fn group_icon(c: &mut Canvas, g: usize, x: i32, y: i32, col: u32) {
 impl App {
     /// 挂架右键优先保留个人收藏顺序。未收藏时选开发和日常高频入口，取消时保持挂架原状。
     pub(super) fn rack_tools(&mut self) -> io::Result<()> {
-        let mut items = vec![(1, "打开工具箱", false), (2, "快捷启动", false), (0, "", false)];
+        let mut items = vec![
+            (1, "打开工具箱", false),
+            (2, "快捷启动", false),
+            (3, "运行工具组合…", false),
+            (4, "文件中转站", false),
+            (0, "", false),
+        ];
         let list = if self.s.favorite_tools.is_empty() { &PICKS[..8] } else { &self.s.favorite_tools };
         for &i in list.iter().take(12) {
             items.push((10 + i as u32, CARDS[i].2, false))
@@ -2916,6 +3412,8 @@ impl App {
         match popup(self.h, &items) {
             1 => self.open_tools(),
             2 => self.launcher(),
+            3 => self.flow_menu(),
+            4 => self.direct_tool(113),
             n if n >= 10 => self.direct_tool(n as usize - 10),
             _ => Ok(()),
         }
@@ -2962,12 +3460,45 @@ impl App {
         Ok(())
     }
     /// 工具使用已合成的选区，同时剪贴板、原图、历史记录均不改变。
-    pub(super) fn send_crop(&mut self, id: usize, png: Vec<u8>) -> io::Result<()> {
+    pub(super) fn send_crop(&mut self, id: usize, png: Vec<u8>) -> io::Result<bool> {
+        if id == 121 {
+            self.direct_tool(id)?;
+            if let Some(t) = self.toolbox.as_mut() {
+                t.translate_image(None, Some(png.into()))?;
+                return Ok(t.busy());
+            }
+            return Ok(false);
+        }
+        if id == 119 {
+            self.direct_tool(id)?;
+            if let Some(t) = self.toolbox.as_mut() {
+                if t.draft.dirty
+                    && (!t.draft.fields[0].is_empty() || t.draft.selection.is_some())
+                    && !confirm("要把当前组合的输入换成截图吗？")
+                {
+                    return Ok(false);
+                }
+                t.draft.selection = Some(png.into());
+                t.draft.fields[0].clear();
+                t.set_flow("提字\n修剪\n去空行\n去重");
+                t.render()?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if id == 120 {
+            self.direct_tool(id)?;
+            if let Some(t) = self.toolbox.as_mut() {
+                t.identify_table(vec!["选区".into()], Some(png.into()))?;
+                return Ok(t.busy());
+            }
+            return Ok(false);
+        }
         if !matches!(id, 2 | 74) {
             return Err(io::Error::other("此工具无法接收截图"));
         }
         self.direct_tool(id)?;
-        let Some(t) = self.toolbox.as_mut() else { return Ok(()) };
+        let Some(t) = self.toolbox.as_mut() else { return Ok(false) };
         t.draft = Draft {
             fields: ["截图选区.png".into(), initial(id).1.into(), if id == 2 { "94".into() } else { String::new() }],
             selection: Some(png.into()),
@@ -2979,7 +3510,7 @@ impl App {
         t.start()?;
         t.render()?;
         records::log(&self.root, &format!("截图选区发送到工具 编号={id}"));
-        Ok(())
+        Ok(true)
     }
     /// 在用户主动选择后将文字或文件交给目标工具，不以剪贴板作为中转。
     pub(super) fn send_text(&mut self, id: usize, text: String, other: Option<String>) -> io::Result<()> {
@@ -2992,6 +3523,10 @@ impl App {
         }
         self.direct_tool(id)?;
         let Some(t) = self.toolbox.as_mut() else { return Ok(()) };
+        if id == 121 {
+            t.draft.translation = translate::PageData::default();
+            t.image = None;
+        }
         if let Some(other) = other {
             t.draft.restore = Some((t.draft.fields.clone(), t.draft.mode));
             t.draft.fields = [text, other, String::new()];
@@ -3025,6 +3560,25 @@ impl App {
         }
         if items.iter().all(|it| matches!(it, Item::Image(_))) {
             if items.len() > 1 {
+                match popup(
+                    self.h,
+                    &[(1, "图片篮子批处理", false), (2, "多图识别为表格", false), (3, "加入文件中转站", false)],
+                ) {
+                    n @ (2 | 3) => {
+                        self.direct_tool(if n == 2 { 120 } else { 113 })?;
+                        if let Some(t) = self.toolbox.as_mut() {
+                            let paths = items.iter().map(|i| i.path().to_owned()).collect();
+                            if n == 2 {
+                                return t.identify_table(paths, None);
+                            }
+                            t.batch_paths(113, paths)?;
+                            return t.render();
+                        }
+                        return Ok(());
+                    }
+                    0 => return Ok(()),
+                    _ => {}
+                }
                 self.open(Page::Images)?;
                 self.ui.days = 0;
                 self.ui.filter = 0;
@@ -3034,10 +3588,17 @@ impl App {
                 self.paint()?;
                 return self.image_tools();
             }
-            let ids = [2usize, 3, 4, 74, 83, 84, 85, 90];
+            let ids = [2usize, 3, 4, 120, 121, 74, 83, 84, 85, 90, 106, 107, 108, 113, 119];
             let menu = ids.iter().map(|&i| (i as u32, CARDS[i].2, false)).collect::<Vec<_>>();
             let id = popup(self.h, &menu) as usize;
             if id == 0 {
+                return Ok(());
+            }
+            if id == 120 {
+                self.direct_tool(id)?;
+                if let Some(t) = self.toolbox.as_mut() {
+                    return t.identify_table(vec![items[0].path().to_owned()], None);
+                }
                 return Ok(());
             }
             if matches!(id, 83..=85 | 90) {
@@ -3050,20 +3611,36 @@ impl App {
         }
         if let [Item::File(path)] = &items[..] {
             if Path::new(path).is_dir() {
-                self.direct_tool(80)?;
+                let items = [113, 109, 110, 111, 112, 80].map(|id| (id as u32, CARDS[id].2, false));
+                let id = popup(self.h, &items) as usize;
+                if id == 0 {
+                    return Ok(());
+                }
+                self.direct_tool(id)?;
                 if let Some(t) = self.toolbox.as_mut() {
-                    t.batch_paths(80, vec![path.clone()])?;
+                    t.batch_paths(id, vec![path.clone()])?;
                     t.render()?
                 }
                 return Ok(());
             }
-            let id = if path.to_lowercase().ends_with(".xlsx") {
+            let id = if path.to_lowercase().ends_with(".svg") {
+                105
+            } else if path.to_lowercase().ends_with(".xlsx") {
                 68
             } else if path.to_lowercase().ends_with(".rackparts") {
                 82
             } else {
-                let choice =
-                    popup(self.h, &[(30, "计算文件摘要", false), (79, "批量重命名", false), (81, "大文件拆分", false)]);
+                let choice = popup(
+                    self.h,
+                    &[
+                        (113, "加入文件中转站", false),
+                        (109, "ZIP 压缩解压", false),
+                        (104, "检测文件编码", false),
+                        (30, "计算文件摘要", false),
+                        (79, "批量重命名", false),
+                        (81, "大文件拆分", false),
+                    ],
+                );
                 if choice == 0 {
                     return Ok(());
                 }
@@ -3071,6 +3648,9 @@ impl App {
             };
             self.direct_tool(id)?;
             if let Some(t) = self.toolbox.as_mut() {
+                if id == 109 && path.to_ascii_lowercase().ends_with(".zip") {
+                    t.draft.mode = 1
+                }
                 t.open_path(path)?;
                 t.render()?
             }
@@ -3078,11 +3658,30 @@ impl App {
         }
         if items.iter().all(|it| matches!(it, Item::File(_))) {
             let dirs = items.len() == 2 && items.iter().all(|it| Path::new(it.path()).is_dir());
-            let id = if dirs { 80 } else { 79 };
+            let id = if dirs {
+                let chosen = popup(
+                    self.h,
+                    &[(80, "比较目录", false), (113, "加入文件中转站", false), (110, "重复文件查找", false)],
+                );
+                if chosen == 0 {
+                    return Ok(());
+                }
+                chosen as usize
+            } else {
+                113
+            };
             self.direct_tool(id)?;
             if let Some(t) = self.toolbox.as_mut() {
                 t.batch_paths(id, items.iter().map(|it| it.path().to_owned()).collect())?;
                 t.render()?
+            }
+            return Ok(());
+        }
+        if items.iter().all(|it| matches!(it, Item::File(_) | Item::Image(_))) {
+            self.direct_tool(113)?;
+            if let Some(win) = self.toolbox.as_mut() {
+                win.batch_paths(113, items.iter().map(|i| i.path().to_string()).collect())?;
+                win.render()?;
             }
             return Ok(());
         }
@@ -3108,6 +3707,7 @@ impl App {
             self.flash("没有可用文字");
             return Ok(());
         }
+        ids.extend([119, 121]);
         if lines.len() == 2 {
             ids.insert(0, 41);
             if lines.iter().all(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok()) {
@@ -3141,6 +3741,64 @@ impl App {
             }
         }
         match a {
+            Action::Cell(_, _)
+            | Action::CellEdit
+            | Action::TableOps
+            | Action::TableScroll(_)
+            | Action::Open
+            | Action::Cancel
+            | Action::Sample
+            | Action::Paste
+            | Action::Copy
+            | Action::Save
+            | Action::Run
+                if t.selected == Some(120) =>
+            {
+                t.table_action(if a == Action::Run { Action::Open } else { a })
+            }
+            Action::Translate(_)
+            | Action::Open
+            | Action::Run
+            | Action::Save
+            | Action::Sample
+            | Action::Paste
+            | Action::Clear
+                if t.selected == Some(121) =>
+            {
+                let result = t.translate_action(a, &self.root);
+                // 用户在凭据设置期间复制的内容不进入信封或定时清除任务。
+                if a == Action::Translate(1) {
+                    self.notified = unsafe { GetClipboardSequenceNumber() };
+                    self.read_cancelled = true
+                }
+                result
+            }
+            Action::Flow(i) => self.flow_action(i),
+            Action::RemoveFile if t.selected == Some(113) => {
+                let row = unsafe { SendMessageW(t.edit[SOURCE], 0xc9, usize::MAX, 0) }.max(0) as usize;
+                let mut current = t.draft.fields[0].lines().collect::<Vec<_>>();
+                if row < current.len() {
+                    current.remove(row);
+                }
+                let text = current.join("\n");
+                t.draft.restore = None;
+                t.draft.fields[0] = text;
+                t.write_fields();
+                t.changed();
+                if !t.draft.fields[0].is_empty() {
+                    t.start()?
+                }
+                t.render()
+            }
+            Action::CopyFiles if t.selected == Some(113) => {
+                let list = t.draft.fields[0].lines().collect::<Vec<_>>();
+                if list.is_empty() || !copy_paths(t.h, &list) {
+                    return Err(io::Error::other("无法复制所选文件"));
+                }
+                self.notified = unsafe { GetClipboardSequenceNumber() };
+                t.info("文件已复制，可粘贴到目标目录", false);
+                t.render()
+            }
             Action::ExportBatch
                 if t.selected == Some(79)
                     && t.draft.mode == 1
@@ -3178,6 +3836,68 @@ impl App {
                 }
                 self.close();
                 self.show_editor(ed, area, k)
+            }
+            Action::Style => {
+                let choice = popup(
+                    t.h,
+                    &[
+                        (1, "跟随主面板", self.s.tool_theme == 0),
+                        (2, "浅色编辑器", self.s.tool_theme == 1),
+                        (3, "深色编辑器", self.s.tool_theme == 2),
+                        (0, "", false),
+                        (4, "记住工具模式和数字参数", self.s.remember_tools),
+                        (5, "恢复默认字号", false),
+                        (6, "恢复常用工具顺序", false),
+                        (7, "清空最近使用", false),
+                    ],
+                );
+                match choice {
+                    1..=3 => self.s.tool_theme = choice as usize - 1,
+                    4 => {
+                        self.s.remember_tools = !self.s.remember_tools;
+                        if !self.s.remember_tools {
+                            self.s.tool_modes.clear();
+                            self.s.tool_numbers.clear();
+                            t.modes.clear();
+                            t.numbers.clear();
+                        }
+                    }
+                    5 => {
+                        self.s.tool_zoom = 16;
+                        t.zoom = 16;
+                    }
+                    6 => self.s.common_tools.clear(),
+                    7 => {
+                        self.s.recent_tools.clear();
+                        t.recent.clear();
+                        t.filter();
+                    }
+                    _ => return Ok(()),
+                }
+                records::save(&self.root, &self.s)?;
+                t.sync_preferences(&self.s)?;
+                t.render()
+            }
+            Action::Zoom(n) if !t.separate => {
+                t.act(Action::Zoom(n))?;
+                self.s.tool_zoom = t.zoom;
+                self.recent_changed = true;
+                Ok(())
+            }
+            Action::MoveCard(from, to) => {
+                let mut list = t.list.clone();
+                if let (Some(i), Some(j)) = (list.iter().position(|v| *v == from), list.iter().position(|v| *v == to)) {
+                    list.remove(i);
+                    list.insert(j, from);
+                    if t.group == 1 {
+                        self.s.favorite_tools = list
+                    } else {
+                        self.s.common_tools = list
+                    }
+                    records::save(&self.root, &self.s)?;
+                    t.sync_preferences(&self.s)?;
+                }
+                t.render()
             }
             Action::Detach => self.pop_out(),
             Action::Order(id) => self.order_favorite(id),
@@ -3355,9 +4075,17 @@ impl App {
                 }
                 DONE => update = t.finish()?,
                 TICK => {
+                    let resting = t.resting;
                     let before = t.clocks[1].ended;
                     let quiet = self.s.focused() || self.s.presenting || self.captured;
                     update = t.clock_tick(quiet);
+                    if !quiet && t.resting != resting && self.down.is_none() {
+                        let msg =
+                            if t.resting { "专注完成，休息一下" } else { "休息结束，开始下一轮" };
+                        t.render()?;
+                        self.flash(msg);
+                        return Ok(true);
+                    }
                     if !quiet && !before && t.clocks[1].ended && self.down.is_none() {
                         t.render()?;
                         self.flash("倒计时结束");
@@ -3378,13 +4106,15 @@ impl App {
                         if paths.iter().all(|p| model::is_image(p)) {
                             83
                         } else {
-                            79
+                            113
                         }
                     } else if model::is_image(&paths[0]) {
                         2
                     } else {
                         match ext.as_str() {
                             "xlsx" => 68,
+                            "svg" => 105,
+                            "zip" => 109,
                             "rackparts" => 82,
                             "json" => 18,
                             "yml" | "yaml" => 65,
@@ -3402,8 +4132,15 @@ impl App {
                     set_text(t.edit[SEARCH_BOX], "");
                     t.filter();
                     t.select(Some(id));
+                    if id == 109 && ext == "zip" {
+                        t.draft.mode = 1
+                    }
                 }
-                if let Some(id @ (79..=85 | 90)) = t.selected {
+                if t.selected == Some(120) {
+                    if let Err(e) = t.identify_table(paths, None) {
+                        t.info(&e.to_string(), true)
+                    }
+                } else if let Some(id @ (79..=85 | 90 | 108..=113)) = t.selected {
                     if let Err(e) = t.batch_paths(id, paths) {
                         t.info(&e.to_string(), true)
                     }
@@ -3430,7 +4167,9 @@ impl App {
                 let (x, _) = signed(m.lParam);
                 let side = (t.frame.as_ref().map_or(0, |c| c.w) as f32 / t.ratio / 6.).clamp(182., 235.) * t.ratio;
                 let down = ((m.wParam >> 16) as i16) < 0;
-                if pressed(17) {
+                if t.selected == Some(120) && !pressed(17) && (t.collapsed || x >= pos(h).x + side as i32) {
+                    a = Action::TableScroll((if pressed(16) { 0 } else { 2 }) + usize::from(down))
+                } else if pressed(17) {
                     a = Action::Zoom(if down { -1 } else { 1 })
                 } else if t.selected.is_none() || !t.collapsed && x < pos(h).x + side as i32 {
                     t.page(down, if t.selected.is_some() { 3 } else { t.per_page });
@@ -3443,6 +4182,35 @@ impl App {
                 let (px, py) = signed(m.lParam);
                 let (x, y) = ((px as f32 / t.ratio) as i32, (py as f32 / t.ratio) as i32);
                 let target = t.hits.iter().rev().find(|(rect, _)| rect.hit(x, y)).map_or(Action::None, |(_, a)| *a);
+                if m.message == WM_LBUTTONDBLCLK && matches!(target, Action::Cell(..)) {
+                    t.table_action(target)?;
+                    t.table_action(Action::CellEdit)?;
+                    return Ok(true);
+                }
+                if m.message == WM_LBUTTONDOWN && target == Action::DragFiles && t.selected == Some(113) {
+                    let list = t.draft.fields[0].lines().collect::<Vec<_>>();
+                    if !list.is_empty() {
+                        let sent = transfer::drag_selection(
+                            &t.draft.fields[0],
+                            &list,
+                            false,
+                            false,
+                            (pos(h), Area::default()),
+                        )?;
+                        t.info(if sent { "已拖出副本，原件保留" } else { "已取消拖出" }, false);
+                        t.render()?;
+                    }
+                    return Ok(true);
+                }
+                if t.selected.is_none() && t.group <= 1 && t.query.is_empty() && m.message == WM_LBUTTONUP {
+                    if let (Action::Tool(from), Action::Tool(to)) = (t.down, target) {
+                        if from != to {
+                            t.down = Action::None;
+                            self.tools_action(Action::MoveCard(from, to))?;
+                            return Ok(true);
+                        }
+                    }
+                }
                 if target == Action::Split || t.down == Action::Split {
                     unsafe {
                         SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
@@ -3520,7 +4288,9 @@ impl App {
                         return Ok(true);
                     }
                     70 if ctrl => {
-                        if t.selected.is_some() && !matches!(t.selected, Some(2 | 53 | 55 | 56 | 79..=85 | 90)) {
+                        if t.selected.is_some()
+                            && !matches!(t.selected, Some(2 | 53 | 55 | 56 | 79..=85 | 90 | 108..=114 | 119..=121))
+                        {
                             t.find = true;
                             t.render()?;
                             t.focus(FIND)
@@ -3593,6 +4363,37 @@ impl App {
             _ => return Ok(false),
         }
         if a != Action::None {
+            if self.s.remember_tools
+                && !t.separate
+                && !self.s.focused()
+                && matches!(
+                    a,
+                    Action::Mode(_) | Action::Run | Action::ExportBatch | Action::Tool(_) | Action::Back | Action::Save
+                )
+            {
+                if let Some(id) = t.selected {
+                    let m = if let Action::Mode(m) = a { m } else { t.draft.mode };
+                    if !modes(id).is_empty()
+                        && !matches!(id, 12 | 79 | 91 | 109 | 113)
+                        && self.s.tool_modes.get(&id) != Some(&m)
+                    {
+                        self.s.tool_modes.insert(id, m);
+                        t.modes.insert(id, m);
+                        self.recent_changed = true;
+                    }
+                    let n = &t.draft.fields[1];
+                    if matches!(id, 2 | 49 | 52 | 59 | 83 | 93 | 100 | 105 | 107 | 117)
+                        && !n.is_empty()
+                        && n.len() <= 6
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                        && self.s.tool_numbers.get(&id) != Some(n)
+                    {
+                        self.s.tool_numbers.insert(id, n.clone());
+                        t.numbers.insert(id, n.clone());
+                        self.recent_changed = true;
+                    }
+                }
+            }
             if let Err(e) = self.tools_action(a) {
                 records::log(&self.root, &format!("工具操作未完成 类型={:?}", e.kind()));
                 if let Some(t) = &mut self.toolbox {
@@ -4536,6 +5337,121 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     writeln!(report, "通过 工具工作恢复超限时保留当前窗口、后台文档和上次有效记录")?;
     app.clear_session()?;
     app.s.tool_recovery = old;
+    // 新增工作页使用真实命中区完成示例、转换、复制前校对和保存验证。
+    for id in (91..=103).chain(115..=118) {
+        app.direct_tool(id)?;
+        click(app, Action::Sample)?;
+        settle(app)?;
+        let t = app.toolbox.as_ref().unwrap();
+        assert_ok(!t.draft.invalid && !t.draft.result.is_empty(), &format!("新增工具示例 {id} {}", t.draft.status))?;
+        if matches!(id, 92 | 96 | 99 | 115 | 118) {
+            t.snapshot(&root.join(format!("新版工具-{id}.png")))?
+        }
+    }
+
+    // 工具使用和导出均在隔离目录中。验证解码及批量工具真正返回结果，原件字节不变。
+    let samples = root.join("示例文件");
+    fs::create_dir(&samples)?;
+    let text_file = samples.join("数据.txt");
+    let demo_text = "合成记录\t数字\n演示内容\t2026";
+    let (legacy, _, bad) = encoding_rs::GB18030.encode(demo_text);
+    assert_ok(!bad, "合成文本编码失败")?;
+    fs::write(&text_file, &legacy)?;
+    fs::write(samples.join("对照.txt"), &legacy)?;
+    let svg_file = samples.join("演示.svg");
+    fs::write(
+        &svg_file,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90"><rect width="160" height="90" rx="12" fill="#116b7c"/><circle cx="80" cy="45" r="23" fill="#83deca"/></svg>"##,
+    )?;
+    for (id, path) in [(104, &text_file), (105, &svg_file), (106, &input), (107, &input)] {
+        app.direct_tool(id)?;
+        let t = app.toolbox.as_mut().unwrap();
+        if id == 104 {
+            t.draft.mode = 2
+        }
+        t.open_path(&path.to_string_lossy())?;
+        settle(app)?;
+        let t = app.toolbox.as_ref().unwrap();
+        assert_ok(!t.draft.invalid && !t.draft.result.is_empty(), &format!("工具 {id} 处理失败 {}", t.draft.status))?;
+        if id == 104 {
+            assert_ok(t.draft.result.contains("演示内容"), "GB18030 回读不一致")?
+        } else {
+            assert_ok(t.image.is_some(), "未生成图像预览")?
+        }
+        if id == 106 {
+            assert_ok(t.workbook.as_ref().is_some_and(|d| d.starts_with(&[0, 0, 1, 0])), "图标输出错误")?
+        }
+    }
+    let gif_path = root.join("拆帧样本.gif");
+    {
+        let mut gif =
+            gif::Encoder::new(fs::File::create_new(&gif_path)?, 64, 48, &[0x16, 0x44, 0x66, 0xd1, 0x55, 0x23])
+                .map_err(io::Error::other)?;
+        for color in [0, 1] {
+            let mut frame = gif::Frame::from_indexed_pixels(64, 48, vec![color; 64 * 48], None);
+            frame.delay = 10;
+            gif.write_frame(&frame).map_err(io::Error::other)?;
+        }
+    }
+    for id in 108..=113 {
+        app.direct_tool(id)?;
+        let path = if id == 108 { &gif_path } else { &samples };
+        let t = app.toolbox.as_mut().unwrap();
+        t.batch_paths(id, vec![path.to_string_lossy().into()])?;
+        if matches!(id, 110 | 111) {
+            t.start()?
+        }
+        settle(app)?;
+        let t = app.toolbox.as_ref().unwrap();
+        let keyword = match id {
+            108 => "共 2 帧",
+            110 => "重复 1 组",
+            112 => "数据.txt",
+            _ => "3 个文件",
+        };
+        assert_ok(
+            !t.draft.invalid && t.draft.result.contains(keyword),
+            &format!("文件工具 {id} 预览异常 {}", t.draft.status),
+        )?;
+        if matches!(id, 108 | 109 | 113) {
+            app.toolbox.as_mut().unwrap().launch_job(Some(root.to_path_buf()))?;
+            settle(app)?;
+            let t = app.toolbox.as_ref().unwrap();
+            let out = t
+                .draft
+                .exported
+                .as_ref()
+                .ok_or_else(|| io::Error::other(format!("文件工具 {id} 未导出 {}", t.draft.status)))?;
+            let expected = match id {
+                108 => "frame-0002-100ms.png",
+                109 => "中转文件.zip",
+                _ => "示例文件/数据.txt",
+            };
+            assert_ok(out.join(expected).is_file(), "批量导出缺失目标文件")?;
+        }
+    }
+    assert_ok(fs::read(&text_file)? == legacy && fs::read(&input)? == original, "批处理修改了源文件")?;
+    writeln!(report, "通过 工具页 GB18030、SVG、ICO、去背景、GIF 拆帧、ZIP、查重、统计、文件名与中转复制")?;
+
+    app.direct_tool(114)?;
+    click(app, Action::Run)?;
+    click(app, Action::Lap)?;
+    assert_ok(app.toolbox.as_ref().unwrap().resting, "番茄钟没有切换休息")?;
+    app.toolbox.as_ref().unwrap().snapshot(&root.join("工具-番茄钟.png"))?;
+    click(app, Action::Reset)?;
+    app.direct_tool(119)?;
+    click(app, Action::Flow(4))?;
+    click(app, Action::Run)?;
+    settle(app)?;
+    let t = app.toolbox.as_ref().unwrap();
+    assert_ok(!t.draft.invalid && t.draft.result.lines().count() == 3, "工具组合未按顺序清理")?;
+    t.snapshot(&root.join("工具-工具组合.png"))?;
+    app.direct_tool(120)?;
+    click(app, Action::Sample)?;
+    let t = app.toolbox.as_ref().unwrap();
+    assert_ok(t.draft.sheet.cells.len() == 5, "表格编辑示例行数错误")?;
+    t.snapshot(&root.join("工具-截图转表格.png"))?;
+    writeln!(report, "通过 开发和日常新增 17 个示例、番茄计时、组合执行与表格校对")?;
     writeln!(
         report,
         "通过 13 个新增示例和 XLSX 往返、5 款文件工具、代码预览、待办、多标签、独立窗口、会话开关和路径排除"
@@ -4846,6 +5762,54 @@ pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
         "工具箱 OCR 图片预览或文字错误",
     )?;
     t.snapshot(&app.root.join("工具-提字.png"))?;
+    app.direct_tool(121)?;
+    app.toolbox.as_mut().unwrap().open_path(path)?;
+    let until = Instant::now() + Duration::from_secs(40);
+    while app.toolbox.as_ref().unwrap().busy() && Instant::now() < until {
+        crate::verify::pump(app, 50)?
+    }
+    let t = app.toolbox.as_mut().unwrap();
+    crate::verify::assert_ok(
+        t.image.is_some() && t.draft.fields[0].contains("截图") && !t.draft.translation.boxes.is_empty(),
+        "翻译区域提字失败",
+    )?;
+    t.act(Action::Mode(1))?;
+    app.tools_action(Action::Run)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.toolbox.as_ref().unwrap().busy() && Instant::now() < until {
+        crate::verify::pump(app, 50)?
+    }
+    app.tools_action(Action::Translate(5))?;
+    let t = app.toolbox.as_ref().unwrap();
+    crate::verify::assert_ok(
+        t.draft.result.contains("Screenshot recognition") && t.image.is_some(),
+        "离线译文覆盖失败",
+    )?;
+    t.snapshot(&app.root.join("工具-翻译.png"))?;
+    app.pop_out()?;
+    let detached = app.detached.last().unwrap();
+    crate::verify::assert_ok(
+        detached.image.is_some() && detached.draft.result == app.toolbox.as_ref().unwrap().draft.result,
+        "翻译独立窗口丢失图片或译文",
+    )?;
+    app.detached.clear();
+    app.toolbox = None;
+    Ok(())
+}
+
+/// 多图提字专项从实际窗口读取工作网格，确保表头只出现一次。
+pub(super) fn check_ocr_table(app: &mut App) -> io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.toolbox.as_ref().is_some_and(Toolbox::busy) && Instant::now() < until {
+        crate::verify::pump(app, 60)?
+    }
+    let t = app.toolbox.as_ref().unwrap();
+    let cells = &t.draft.sheet.cells;
+    crate::verify::assert_ok(
+        t.image.is_some() && cells.len() == 3 && cells[1].get(1).is_some_and(|s| s == "3690") && cells[1] == cells[2],
+        "多图表头或第二行合并错误",
+    )?;
+    t.snapshot(&app.root.join("工具-双图校对.png"))?;
     app.toolbox = None;
     Ok(())
 }

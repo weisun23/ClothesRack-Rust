@@ -14,6 +14,8 @@ use windows_sys::Win32::Security::Cryptography::*;
 #[derive(Clone, Copy)]
 pub(super) enum Photo {
     Copy,
+    Queue(Option<(usize, usize)>, u64),
+    Promote(usize, Act, (u32, u32, std::time::SystemTime), Option<(i32, i32)>),
     Pin(Option<(i32, i32)>),
     Read(Option<(u32, u32, std::time::SystemTime)>),
     Edit,
@@ -265,16 +267,24 @@ fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize)
             let image = Canvas::load_size(
                 &path,
                 32768,
-                if matches!(mode, Photo::Pin(_) | Photo::Read(_)) { 24_000_000 } else { 80_000_000 },
+                if matches!(mode, Photo::Pin(_) | Photo::Read(_) | Photo::Promote(..)) {
+                    24_000_000
+                } else {
+                    80_000_000
+                },
             )?
             .0;
             check(done)?;
-            if let Photo::Read(Some((w, h, stamp))) = mode {
+            if let Photo::Read(Some((w, h, stamp))) | Photo::Promote(_, _, (w, h, stamp), _) = mode {
                 if modified != Some(stamp) || (w, h) != (image.w as u32, image.h as u32) {
                     return Err(io::Error::other("预览原件已更改，请重新选择"));
                 }
             }
-            let png = if matches!(mode, Photo::Copy) { image.png().ok() } else { None };
+            let png = if matches!(mode, Photo::Copy | Photo::Queue(..) | Photo::Promote(_, Act::Copy, _, _)) {
+                image.png().ok()
+            } else {
+                None
+            };
             check(done)?;
             let pic = Thumb {
                 width: image.w,
@@ -677,7 +687,9 @@ impl App {
             self.open(Page::Images)?;
         }
         let quick = matches!(task, Task::Photo(..) | Task::Scan(..));
-        self.stop_hover();
+        if !matches!(task, Task::Photo(Photo::Promote(..), ..)) {
+            self.stop_hover()
+        }
         let done = Arc::new(AtomicUsize::new(0));
         let counter = done.clone();
         let worker =
@@ -742,7 +754,9 @@ impl App {
                     self.flash("来源图片已变化，请重试");
                     return Ok(());
                 }
-                if matches!(mode, Photo::Copy) && unsafe { GetClipboardSequenceNumber() } != sequence {
+                if matches!(mode, Photo::Copy | Photo::Queue(..) | Photo::Promote(_, Act::Copy, _, _))
+                    && unsafe { GetClipboardSequenceNumber() } != sequence
+                {
                     self.flash("剪贴板已有新内容，已取消复制");
                     return Ok(());
                 }
@@ -750,7 +764,41 @@ impl App {
                 image.data().copy_from_slice(&pic.pixels);
                 let item = Item::Image(pic.path);
                 drop(pic.pixels);
-                if let Photo::Pin(point) = mode {
+                if let Photo::Promote(hwnd, action, expected, point) = mode {
+                    let Some(i) = self.pins.iter().position(|p| {
+                        p.hwnd as usize == hwnd
+                            && p.preview
+                            && p.item.as_ref() == Some(&item)
+                            && p.pending_size == Some(expected)
+                    }) else {
+                        return Ok(());
+                    };
+                    self.pin_capacity(&image, self.pins[i].group, Some(self.pins[i].hwnd), false)?;
+                    let pin = &mut self.pins[i];
+                    pin.promote(image);
+                    pin.draw(false)?;
+                    if action == Act::Copy {
+                        let ok = copy_ready(self.h, &pin.img, None, png.as_deref(), sequence);
+                        self.notice_copy(ok, true);
+                        if ok {
+                            self.used(&item)?
+                        }
+                    } else {
+                        if let Some((x, y)) = point.filter(|_| action == Act::PinColor) {
+                            pin.sample = pin.img.pixels().get((y * pin.img.w + x) as usize).copied()
+                        }
+                        self.pin_action(i, action)?
+                    }
+                } else if let Photo::Queue(target, version) = mode {
+                    if version != self.paste_version || self.paste_queue.front() != Some(&item) {
+                        return Ok(());
+                    }
+                    if copy_ready(self.h, &image, Some(item.path()), png.as_deref(), sequence) {
+                        self.advance_queue(target.map(|(window, field)| (window as HWND, field as HWND)))
+                    } else {
+                        self.notice_copy(false, true)
+                    }
+                } else if let Photo::Pin(point) = mode {
                     self.pin(image, None, Some(item.clone()), false)?;
                     if let Some((x, y)) = point {
                         self.place_last_pin(x, y)
@@ -839,10 +887,14 @@ impl App {
             (16, "添加文字水印…", false),
             (17, "九宫格切图…", false),
             (18, "多图标注…", false),
+            (19, "按显示顺序连续粘贴", false),
         ];
         let k = popup(self.h, options);
         if k == 0 {
             return Ok(());
+        }
+        if k == 19 {
+            return self.next_text(false);
         }
         if k == 4 || k == 5 {
             let month = k == 5;
