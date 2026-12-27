@@ -15,9 +15,9 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
-## Local preview 3.8.1
+## What's new in [3.8.1](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v3.8.1)
 
-These features are in the current source tree. The download links above point to published releases.
+To upgrade from 3.0.0, check for updates in Settings or run the installer above. Your data, shortcuts and startup preference carry over.
 
 - Press **Ctrl+K** in the main panel for the launcher. Search tools, tags and records or enter a calculation. Assign global shortcuts for the launcher and toolbox in Settings.
 - Ctrl-click or Ctrl-drag on the rack to select multiple items. Press **Ctrl+G** to stack items on one rod. Drag images and notes back to the basket or envelope to detach them.
