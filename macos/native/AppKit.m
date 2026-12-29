@@ -19,7 +19,7 @@ static int instanceLock = -1;
 static NSUInteger lastFlags;
 static BOOL polling;
 // 按下时保存修饰键，避免主线程绘图期间用户已经松键，导致复制被误判为取色。
-static uint32_t keyModifiers;
+static uint32_t crEventModifiers;
 // 切换应用是异步的。通过主窗口和第一响应者维护当前编辑目标，在真正失焦时立即清除。
 // 有些面板只收到应用激活通知，没有重复的窗口通知。控制器只根据最新状态更新预览。
 static __weak NSWindow *requestedWindow;
@@ -127,7 +127,7 @@ bool cr_pop(void *h, uint32_t kind, CREvent *out) {
         CREvent event = Data(pending[i]);
         if ((!h || event.h == (uintptr_t)h) && (!kind || event.kind == kind)) {
             *out = event;
-            if (!kind) keyModifiers = event.flags;
+            if (!kind) crEventModifiers = event.flags;
             [pending removeObjectAtIndex:i];
             return true;
         }
@@ -216,7 +216,7 @@ bool cr_event(CREvent *out, double wait) {
     return false;
 }
 void cr_pump_done(void) {
-    keyModifiers = 0;
+    crEventModifiers = 0;
     CRDrainMenuPool();
 }
 bool CRCallOnMainAndWait(dispatch_semaphore_t signal, double seconds) {
@@ -510,11 +510,11 @@ bool cr_verify_key(void *h, size_t key, bool command) {
     return true;
 }
 bool cr_state(int32_t key) {
-    if (NSThread.isMainThread && (keyModifiers & 16)) {
-        if (key == 17) return keyModifiers & 1;
-        if (key == 16) return (keyModifiers & 2) != 0;
-        if (key == 18) return (keyModifiers & 4) != 0;
-        if (key == 91 || key == 92) return (keyModifiers & 8) != 0;
+    if (NSThread.isMainThread && (crEventModifiers & 16)) {
+        if (key == 17) return crEventModifiers & 1;
+        if (key == 16) return (crEventModifiers & 2) != 0;
+        if (key == 18) return (crEventModifiers & 4) != 0;
+        if (key == 91 || key == 92) return (crEventModifiers & 8) != 0;
     }
     if (CRTesting) return false;
     CGEventSourceStateID state = kCGEventSourceStateCombinedSessionState;
