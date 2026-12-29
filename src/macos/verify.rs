@@ -54,22 +54,23 @@ include!("../verify_capture.rs");
 /// Dock 动画长度取决于机器和系统设置。必须收到窗口通知并确认原生状态，不能只等固定时长。
 fn wait_for_panel_state(app: &mut App, minimized: bool) -> io::Result<()> {
     let until = Instant::now() + Duration::from_secs(5);
+    let mut stable = None;
     loop {
         let iconic = unsafe { IsIconic(app.h) } != 0;
+        let visible = unsafe { IsWindowVisible(app.h) } != 0;
         let preview = app.theme_rack.map(|h| unsafe { IsWindowVisible(h) } != 0);
-        if app.panel_minimized == minimized && iconic == minimized && preview != Some(minimized) {
-            // 系统动画刚进入目标状态时仍可能有待派发的焦点消息，再验证一次稳定后的实际窗口。
-            pump(app, 160)?;
-            if app.panel_minimized == minimized
-                && (unsafe { IsIconic(app.h) } != 0) == minimized
-                && app.theme_rack.is_none_or(|h| (unsafe { IsWindowVisible(h) } != 0) != minimized)
-            {
+        let expected = app.panel_minimized == minimized && iconic == minimized && preview != Some(minimized);
+        if expected && (minimized || visible) {
+            // 完成后再核对一次，确保异步到达的失焦通知不会把刚打开的预览隐藏。
+            if stable.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(160) {
                 return Ok(());
             }
+        } else {
+            stable = None;
         }
         if Instant::now() >= until {
             return Err(io::Error::other(format!(
-                "面板切换超时 页面={:?} 预期最小化={minimized} 系统={iconic} 通知={} 挂架={preview:?} 活动={}",
+                "面板切换超时 页面={:?} 预期最小化={minimized} 系统={iconic} 可见={visible} 通知={} 挂架={preview:?} 活动={}",
                 app.ui.page,
                 app.panel_minimized,
                 app.panel_active()
@@ -141,6 +142,16 @@ pub fn run() -> io::Result<()> {
                 unsafe { cr_verify_status(false, true) } && native::panel_status(app.h, true),
                 "打开设置未进入 Dock",
             )?;
+            app.action(Act::Minimize)?;
+            wait_for_panel_state(&mut app, true)?;
+            assert_ok(unsafe { cr_verify_status(true, true) }, "最小化期间菜单栏或 Dock 丢失")?;
+            pump(&mut app, 80)?;
+            wait_for_panel_state(&mut app, false)?;
+            assert_ok(
+                app.ui.page == Page::Rack && unsafe { cr_verify_status(false, false) },
+                "菜单栏没有从最小化切换回挂架",
+            )?;
+            app.command(12)?;
             app.open(Page::Tools)?;
             app.close();
             pump(&mut app, 300)?;
@@ -292,8 +303,12 @@ pub fn run() -> io::Result<()> {
         }
         Some("--panel-test") => {
             verify_search_storage(&mut app, &root, &mut report)?;
-            verify_navigation(&mut app, &mut report)?;
+            return verify_navigation(&mut app, &mut report);
+        }
+        Some("--gallery-test") => {
             app.open(Page::Themes)?;
+            pump(&mut app, 250)?;
+            settle_thumbs(&mut app)?;
             return verify_gallery(&mut app, &root, &mut report);
         }
         Some("--note-test") => return plus::quick_notes(&mut app, &mut report),

@@ -11,7 +11,7 @@ def run(app, folder, report):
     with tempfile.TemporaryDirectory(prefix="rack-test-") as temp:
         samples = Path(temp)
         groups = ("shell", "workspace", "tools", "record", "note", "plus", "capture", "history", "ocr", "clipboard",
-                  "panel", "organize", "parity", "import")
+                  "panel", "gallery", "organize", "parity", "import")
         for group in groups:
             report.write(f"\n[{group}]\n")
             root = samples / group

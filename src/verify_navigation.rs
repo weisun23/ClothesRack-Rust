@@ -241,6 +241,8 @@ fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> i
     #[cfg(target_os = "macos")]
     wait_for_panel_state(app, true)?;
     app.open(Page::Rack)?;
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, false)?;
     assert_ok(unsafe { IsIconic(app.h) == 0 && IsWindowVisible(app.h) != 0 }, "从最小化窗口切换到挂架后仍最小化")?;
     #[cfg(windows)]
     assert_ok(
