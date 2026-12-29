@@ -70,6 +70,19 @@ fn wait_for_panel_state(app: &mut App, minimized: bool) -> io::Result<()> {
     }
 }
 include!("../verify_navigation.rs");
+include!("../verify_desktop.rs");
+/// 只给测试目录内的合成图设置来源标志，不修改用户的系统截屏设置。
+fn mark_screenshot(path: &Path) -> io::Result<()> {
+    let p = macos::cpath(path)?;
+    let name = c"com.apple.metadata:kMDItemIsScreenCapture";
+    let rc = unsafe {
+        libc::setxattr(p.as_ptr(), name.as_ptr(), c"1".as_ptr().cast(), 1, 0, libc::XATTR_CREATE | libc::XATTR_NOFOLLOW)
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    assert_ok(macos::system_screenshot(path), "没有读回合成截图来源标记")
+}
 pub fn run() -> io::Result<()> {
     let _rt = paint::Runtime::start()?;
     let ico = icon();
@@ -154,6 +167,7 @@ pub fn run() -> io::Result<()> {
             writeln!(report, "通过 演示画笔、聚光灯、放大镜及冻结")?;
             record::verify(&root)?;
             writeln!(report, "通过 MP4、GIF、静音 AAC、存档、时长、多段裁剪、遮挡与封面回读")?;
+            verify_video_preview(&mut app, &root, &mut report)?;
             record::verify_panel(&mut app, &root)?;
             writeln!(report, "通过 录屏面板和裁剪选区操作")?;
             return Ok(());
@@ -212,6 +226,36 @@ pub fn run() -> io::Result<()> {
     )?;
     writeln!(report, "通过 独立粘贴板文字、图片像素和多文件回读")?;
     match std::env::args().nth(2).as_deref() {
+        Some("--organize-test") => return verify_organize(&mut app, &root, &mut report),
+        Some("--parity-test") => {
+            // 与 Windows 验收相同，先在默认组保留一张已关闭的旋转贴图，再检查不同组各自的恢复历史。
+            let item = app.s.rack().rods[0].items[0].clone();
+            app.pin_item(item.clone(), false)?;
+            plus::files_ready(&mut app)?;
+            app.pin_action(0, Act::Number(0))?;
+            app.save_pins();
+            let (group, restored) = pin::restore(&root, &app.s, &mut Vec::new())?;
+            assert_ok(
+                group == 0 && restored.len() == 1 && app.pins[0].img.pixels() == restored[0].img.pixels(),
+                "贴图像素回读不一致",
+            )?;
+            drop(restored);
+            app.pin_action(0, Act::Close)?;
+            app.save_pins();
+            assert_ok(pin::restore(&root, &app.s, &mut Vec::new())?.1.is_empty(), "关闭贴图重启后重新出现")?;
+            writeln!(report, "通过 旋转贴图像素、关闭后重载和默认组恢复历史")?;
+            app.s.reduce_motion = false;
+            return parity(&mut app, &root, &item, &mut report);
+        }
+        Some("--import-test") => {
+            // 单独的空场景从边缘拖入，核对相对落点、图标和原件保护。
+            app.s.scenes.push(Scene::new("拖入验证".into()));
+            app.s.scene = app.s.scenes.len() - 1;
+            app.save()?;
+            verify_interactions(&mut app, &root, &mut report)?;
+            verify_migration(&mut app, &root, &mut report)?;
+            return verify_background(&mut app, &root, &mut report);
+        }
         Some("--panel-test") => {
             verify_search_storage(&mut app, &root, &mut report)?;
             verify_navigation(&mut app, &mut report)?;

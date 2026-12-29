@@ -719,16 +719,18 @@ static intptr_t Pack(int x, int y) {
     if (self.kind) cr_send(CRHandle(self), CRRedraw, 0x2e0, 0);
 }
 - (void)windowWillMiniaturize:(NSNotification *)n {
-    // Dock 动画开始时立即收起材质预览，无需等待动画完成。
-    cr_send(CRHandle(self), CRSize, 1, 0);
+    // 动画开始先让出焦点，完成前不能把面板标记为已收起，否则快速还原会丢失完成通知。
+    if (requestedWindow == self) requestedWindow = nil;
+    cr_send(CRHandle(self), CRInactive, 0, 0);
 }
 - (void)windowDidMiniaturize:(NSNotification *)n {
     RememberVisible(self);
-    cr_send(CRHandle(self), CRSize, 1, 0);
+    cr_send(CRHandle(self), CRSize, self.miniaturized, 0);
 }
 - (void)windowDidDeminiaturize:(NSNotification *)n {
     RememberVisible(self);
     cr_send(CRHandle(self), CRSize, 0, 0);
+    if (self.keyWindow) cr_send(CRHandle(self), CRActive, 0, 0);
 }
 - (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
     return self.kind == 1 ? [super constrainFrameRect:frame toScreen:screen] : frame;
@@ -862,6 +864,8 @@ void cr_show(void *h, int32_t mode) {
         UpdateDock();
         CRActivate(p);
     }
+    // 设置和挂架复用一扇无边框主窗，直接 orderFront 也可能结束最小化。
+    if (p.taskbar && !p.miniaturized) cr_send(h, CRSize, 0, 0);
     RememberVisible(p);
 }
 

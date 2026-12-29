@@ -594,6 +594,12 @@ pub fn verify_hotkey() -> bool {
     }
     unsafe { cr_verify_hotkey() }
 }
+pub fn verify_pin_menu(menu: HMENU) -> bool {
+    extern "C" {
+        fn cr_verify_pin_menu(menu: HMENU) -> bool;
+    }
+    unsafe { cr_verify_pin_menu(menu) }
+}
 pub fn verify_cancel() -> bool {
     extern "C" {
         fn cr_verify_cancel() -> bool;

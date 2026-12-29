@@ -32,6 +32,20 @@ void cr_option(void *h, uint32_t ident, const char *label, bool checked, void *c
     if (child) item.submenu = CFBridgingRelease(child);
     [menu addItem:item];
 }
+// 读取实际 AppKit 菜单，含子项，同时释放菜单所有权，避免验收只检查 Rust 枚举。
+bool cr_verify_pin_menu(void *h) {
+    NSMenu *menu = CFBridgingRelease(h);
+    if (!CRTesting || !menu || menu.numberOfItems > 20) return false;
+    NSMutableIndexSet *commands = [NSMutableIndexSet indexSet];
+    for (NSMenuItem *entry in menu.itemArray) {
+        for (NSMenuItem *item in entry.submenu.itemArray ?: @[ entry ])
+            if (item.tag > 0 && item.enabled && item.action == @selector(choose:))
+                [commands addIndex:(NSUInteger)item.tag];
+    }
+    for (NSUInteger i = 1; i <= 30; ++i)
+        if (i != 2 && ![commands containsIndex:i]) return false;
+    return true;
+}
 static void *menuOwner;
 void cr_select_first(void *h) {
     if (CRTesting) menuOwner = h;

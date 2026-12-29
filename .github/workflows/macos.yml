@@ -14,7 +14,9 @@ jobs:
       contains(github.event.head_commit.message, '[mac-check]') ||
       contains(github.event.head_commit.message, '[mac-verify]') ||
       contains(github.event.head_commit.message, '[mac-package]')
-    runs-on: macos-26-intel
+    # 26 版 Intel 运行机的 IconServices 有时卡住原生文件和确认框，使用可正常访问系统图标的镜像。
+    # https://github.com/actions/runner-images/issues/14773
+    runs-on: macos-15-intel
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,3 +44,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+  apple_silicon:
+    needs: macos
+    if: success() && contains(github.event.head_commit.message, '[mac-package]')
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ClothesRack-macOS-${{ github.sha }}
+          path: macos/out
+          digest-mismatch: error
+      - name: 从相同磁盘映像启动并执行 Apple 芯片原生验收
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          sw_vers
+          grep -Fxq "$GITHUB_SHA" macos/out/构建验证.txt
+          (cd macos/out && shasum -a 256 -c ClothesRack-macOS.dmg.sha256)
+          work="$(mktemp -d "$RUNNER_TEMP/rack-arm-XXXXXXXX")"
+          mkdir "$work/mount"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$work/mount" macos/out/ClothesRack-macOS.dmg
+          trap 'hdiutil detach "$work/mount"' EXIT
+          app="$work/mount/ClothesRack.app"
+          codesign --verify --strict --all-architectures --verbose=2 "$app"
+          python3 macos/verify.py "$app/Contents/MacOS/ClothesRack" "$work/retest"
+          grep -Fq 'macOS · aarch64 · 合成数据原生窗口验收' "$work/retest/窗口验收.txt"
+          echo "通过 Apple 芯片原生窗口验收，未上传额外附件"

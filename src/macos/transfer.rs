@@ -9,7 +9,7 @@ pub enum Content {
 }
 thread_local! {
     static INBOX:RefCell<std::collections::VecDeque<(POINT,Content)>>=const{RefCell::new(std::collections::VecDeque::new())};
-    // 消息循环之外的 OLE 回调只读本次绘制的落点快照，避免重入可变的 App。
+    // 消息循环之外的 AppKit 拖放回调只读本次绘制的落点快照，避免重入可变的 App。
     static ZONE:RefCell<Zone>=const{RefCell::new(Zone::Off)};
 }
 enum Zone {
@@ -48,6 +48,20 @@ extern "C" {
 #[no_mangle]
 extern "C" fn cr_drop_allowed(x: i32, y: i32, release: bool) -> bool {
     available(POINT { x, y }, release)
+}
+/// 用隔离粘贴板让 AppKit 读回文件与网址，再由正常事件循环分发。
+pub fn verify_drop(h: HWND, point: POINT, files: &[&str], text: Option<&str>, commit: bool) -> io::Result<u32> {
+    extern "C" {
+        fn cr_verify_delivery(win: HWND, json: *const u8, n: usize, x: i32, y: i32, commit: bool) -> bool;
+    }
+    let data = serde_json::to_vec(&text.map_or_else(|| files.to_vec(), |s| vec![s]))?;
+    Ok(unsafe { cr_verify_delivery(h, data.as_ptr(), data.len(), point.x, point.y, commit) } as u32)
+}
+pub fn pending_drop() -> bool {
+    extern "C" {
+        fn cr_delivery_pending() -> bool;
+    }
+    unsafe { cr_delivery_pending() }
 }
 pub fn register(h: HWND) -> bool {
     unsafe { cr_drop_target(h, true) };

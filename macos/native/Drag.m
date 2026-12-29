@@ -43,6 +43,55 @@ static BOOL Allowed(CRSurface *v, id<NSDraggingInfo> info, BOOL commit) {
     NSPoint p = Position(v, info);
     return cr_drop_allowed((int)p.x, (int)p.y, commit);
 }
+// 真实拖入与隔离验收都从粘贴板解析文件和网址，按原有顺序投递给窗口。
+static BOOL Deliver(CRSurface *view, NSPasteboard *board, NSPoint pt) {
+    NSArray *urls = [board readObjectsForClasses:@[ NSURL.class ] options:@{}];
+    if (!urls.count || urls.count > 4096) return NO;
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSURL *u in urls) {
+        if (u.isFileURL && (!u.host.length || [u.host.lowercaseString isEqualToString:@"localhost"]) &&
+            u.path.isAbsolutePath) {
+            [paths addObject:u.path];
+        } else if (urls.count == 1 && CRHandle(view.window) == CRMainWindow && u.host.length &&
+                   [@[ @"https", @"http" ] containsObject:u.scheme.lowercaseString]) {
+            [paths addObject:u.absoluteString];
+        } else
+            return NO;
+    }
+    if (!inbox) inbox = [NSMutableDictionary dictionary];
+    if (inbox.count >= 64) return NO;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@[ @((int)pt.x), @((int)pt.y), paths ] options:0 error:NULL];
+    if (!json) return NO;
+    inbox[@(++serial)] = json;
+    CRQueue((CREvent){(uintptr_t)CRHandle(view.window), CRFiles, serial, 0, (int)pt.x, (int)pt.y});
+    return YES;
+}
+// 验收创建独立粘贴板，不读写用户剪贴板，也不模拟系统鼠标。
+bool cr_verify_delivery(void *win, const uint8_t *json, size_t n, int32_t x, int32_t y, bool commit) {
+    if (!CRTesting || !win || win != CRMainWindow || !json || !n) return false;
+    CRSurface *view = (CRSurface *)CRWindowForHandle(win).contentView;
+    NSArray *names = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:n] options:0 error:NULL];
+    if (![names isKindOfClass:NSArray.class] || !names.count || ![view isKindOfClass:CRSurface.class]) return false;
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSString *name in names) {
+        if (![name isKindOfClass:NSString.class]) return false;
+        NSURL *url = name.isAbsolutePath ? [NSURL fileURLWithPath:name] : [NSURL URLWithString:name];
+        if (!url || (!url.isFileURL && !url.host.length)) return false;
+        [items addObject:url];
+    }
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    BOOL ok = [board writeObjects:items] && cr_drop_allowed(x, y, commit);
+    cr_send(win, CROver, ok, (uint16_t)x | ((uint32_t)(uint16_t)y << 16));
+    if (commit && ok) {
+        ok = Deliver(view, board, NSMakePoint(x, y));
+        cr_send(win, CROver, 0, 0);
+    }
+    [board releaseGlobally];
+    return ok;
+}
+bool cr_delivery_pending(void) {
+    return CRTesting && inbox.count != 0;
+}
 @implementation CRSurface (Drag)
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
     return [self draggingUpdated:info];
@@ -63,26 +112,7 @@ static BOOL Allowed(CRSurface *v, id<NSDraggingInfo> info, BOOL commit) {
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
     if (!Allowed(self, info, YES)) return NO;
-    NSArray *urls = [info.draggingPasteboard readObjectsForClasses:@[ NSURL.class ] options:@{}];
-    if (!urls.count || urls.count > 4096) return NO;
-    NSMutableArray *paths = [NSMutableArray array];
-    for (NSURL *u in urls) {
-        if (u.isFileURL && (!u.host.length || [u.host.lowercaseString isEqualToString:@"localhost"]) &&
-            u.path.isAbsolutePath) {
-            [paths addObject:u.path];
-        } else if (urls.count == 1 && CRHandle(self.window) == CRMainWindow && u.host.length &&
-                   [@[ @"https", @"http" ] containsObject:u.scheme.lowercaseString]) {
-            [paths addObject:u.absoluteString];
-        } else
-            return NO;
-    }
-    if (!inbox) inbox = [NSMutableDictionary dictionary];
-    if (inbox.count >= 64) return NO;
-    NSPoint pt = Position(self, info);
-    NSData *json = [NSJSONSerialization dataWithJSONObject:@[ @((int)pt.x), @((int)pt.y), paths ] options:0 error:NULL];
-    if (!json) return NO;
-    inbox[@(++serial)] = json;
-    CRQueue((CREvent){(uintptr_t)CRHandle(self.window), CRFiles, serial, 0, (int)pt.x, (int)pt.y});
+    if (!Deliver(self, info.draggingPasteboard, Position(self, info))) return NO;
     [self draggingExited:info];
     return YES;
 }
