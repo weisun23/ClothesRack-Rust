@@ -1884,6 +1884,8 @@ pub fn en(s: &str) -> &str {
         "已有同文便签，请修改正文后另存" => "An identical note exists. Edit this copy first.",
         "写便签" => "New note",
         "Esc 收起" => "Esc to hide",
+        "双击居中" => "2× to center",
+        "便签位置未保存，正文未受影响" => "Position not saved. Note text is safe.",
         "Enter 换行" => "Enter ↵",
         "挂到" => "Rod",
         "挂上去" => "Hang",

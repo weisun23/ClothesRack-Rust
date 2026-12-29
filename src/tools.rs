@@ -517,7 +517,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: usize, lp: isize) -> 
             if msg == WM_SIZE && matches!(wp as u32, SIZE_RESTORED | SIZE_MAXIMIZED) {
                 SetWindowLongPtrW(h, GWLP_USERDATA, (wp as u32 == SIZE_MAXIMIZED) as isize);
             }
-            PostMessageW(h, REDRAW, 0, 0);
+            PostMessageW(h, REDRAW, msg as usize, 0);
             0
         }
         WM_GETMINMAXINFO if GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0 => {
@@ -528,6 +528,11 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: usize, lp: isize) -> 
                 let work = info.rcWork;
                 min.ptMinTrackSize = tool_minimum(work.right - work.left, work.bottom - work.top, dpi);
             }
+            0
+        }
+        // 轻量便签由自己的标题栏拖动，松手后再按落点重排，避免系统建议矩形拉走抓取点。
+        WM_DPICHANGED if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0 => {
+            PostMessageW(h, REDRAW, WM_DPICHANGED as usize, 0);
             0
         }
         WM_DPICHANGED => {

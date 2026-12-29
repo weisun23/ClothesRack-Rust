@@ -225,7 +225,8 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
         )?;
         if app.ui.page == Page::Rack {
             let a = app.frame.as_ref().unwrap();
-            let mut composite = Canvas::new(a.w, a.h.max(h.y + h.h - app.area.y + 20))?;
+            // 保留完整工作区比例，便于从实拍核对居中和拖动后的位置。
+            let mut composite = Canvas::new(a.w, a.h.max(work.y + work.h - app.area.y))?;
             composite.clear(if dark_mode(app.s.appearance) { 0xff202d43 } else { 0xfffcf4eb });
             composite.overlay(a, 0, 0);
             composite.overlay(&Canvas::load(&file.to_string_lossy(), 4096)?, h.x - app.area.x, h.y - app.area.y);
@@ -242,6 +243,9 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     let seq = unsafe { GetClipboardSequenceNumber() };
     app.s.theme = model::SPRING;
     app.s.reduce_motion = true;
+    // 先固定合成样本的主题和动画偏好，之后逐字段比较拖动造成的落盘差异。
+    app.s.positions.insert("panel".into(), [23, 38]);
+    app.save()?;
     app.ui.row = 1;
     app.open(Page::Rack)?;
     app.timer(PULSE, 0);
@@ -257,6 +261,9 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     let q = app.composer.as_ref().ok_or_else(|| io::Error::other("点击铅笔未打开"))?;
     let edit = q.edit;
     let initial = pos(q.h).h;
+    let work = screen(app.area.x + app.area.w / 2, app.area.y + app.area.h / 2, true).0;
+    let centered = |b: Area| b.x == work.x + (work.w - b.w) / 2 && b.y == work.y + (work.h - b.h) / 2;
+    assert_ok(centered(pos(q.h)), &format!("铅笔打开未居中 {:?}，工作区 {work:?}", pos(q.h)))?;
     assert_ok(unsafe { GetFocus() == edit } && tools::get_text(edit).is_empty(), "随手记没有直接聚焦空编辑框")?;
     let context = unsafe { windows_sys::Win32::UI::Input::Ime::ImmGetContext(edit) };
     if !context.is_null() {
@@ -270,12 +277,105 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     assert_ok(tools::get_text(edit) == "周五下午三点\n" && app.s.texts.len() == old_len, "Enter 未换行或误提交")?;
     input(app, sample)?;
     save_view(app, "随手记")?;
+    // 使用窗口客户区与 MSG.pt 组合模拟真实捕获，不移动桌面上的系统指针。
+    let title_mouse = |app: &mut App, message: u32, sx: i32, sy: i32| -> io::Result<()> {
+        let q = app.composer.as_ref().ok_or_else(|| io::Error::other("定位期间随手记消失"))?;
+        let frame = pos(q.h);
+        let lp = ((sx - frame.x) as u16 as u32) | (((sy - frame.y) as u16 as u32) << 16);
+        let msg = MSG { hwnd: q.h, message, lParam: lp as isize, pt: POINT { x: sx, y: sy }, ..unsafe { zeroed() } };
+        assert_ok(app.event(&msg)?, "标题栏未接收鼠标消息")
+    };
+    let q = app.composer.as_ref().unwrap();
+    let qh = q.h;
+    let origin = pos(q.h);
+    let (dx, dy) = ((100. * q.k) as i32, (24. * q.k) as i32);
+    let start = (origin.x + dx, origin.y + dy);
+    let x = work.x + (work.w - origin.w) * 9 / 10;
+    let y = work.y + (work.h - origin.h) * 4 / 5;
+    let previous = records::load(&app.root)?;
+    unsafe {
+        SendMessageW(edit, 0xb1, 2, 5);
+    }
+    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    title_mouse(app, WM_MOUSEMOVE, start.0 + 1, start.1 + 1)?;
+    title_mouse(app, WM_LBUTTONUP, start.0 + 1, start.1 + 1)?;
+    assert_ok(pos(qh) == origin && !app.s.positions.contains_key("quick_note"), "点击标题栏意外记住轻微手抖")?;
+    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    title_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
+    assert_ok(pos(qh).x == x && pos(qh).y == y && previous == records::load(&app.root)?, "未跟随指针或松手前写盘")?;
+    key(app, 27, false)?;
+    assert_ok(
+        pos(qh) == origin && unsafe { GetCapture().is_null() } && app.composer.is_some(),
+        "Esc 未取消移动或误关闭了草稿",
+    )?;
+    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    title_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
+    unsafe {
+        ReleaseCapture();
+    }
+    pump(app, 35)?;
+    assert_ok(pos(qh) == origin && !app.s.positions.contains_key("quick_note"), "捕获中断后保留了错误坐标")?;
+    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    title_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
+    title_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
+    pump(app, 35)?;
+    let moved = pos(qh);
+    let mut disk = records::load(&app.root)?;
+    let recorded = disk.positions.remove("quick_note");
+    assert_ok(
+        recorded == Some([x, y]) && moved == rect(x, y, origin.w, origin.h) && disk == previous,
+        "拖动位置未保存或误改其他配置",
+    )?;
+    assert_ok(
+        unsafe { GetFocus() == edit && SendMessageW(edit, 0xb0, 0, 0) == (5 << 16) + 2 }
+            && tools::get_text(edit) == sample,
+        "拖动丢失聚焦、选区或正文",
+    )?;
+    title_mouse(app, WM_MOUSEMOVE, moved.x + dx, moved.y + dy)?;
+    save_view(app, "移动随手记")?;
+    // 跨屏时只更新控件字号，不替换正文或改变选区。用相同工作区模拟四档缩放。
+    let q = app.composer.as_mut().unwrap();
+    let original_k = q.k;
+    for k in [1., 1.25, 1.5, 2., original_k] {
+        let factor = k.min(work.w as f32 / 424.).min(work.h as f32 / 292.);
+        q.place(&app.s, work, k, Some([x, y]))?;
+        let b = pos(q.h);
+        assert_ok(
+            b.w == (412. * factor).round() as i32
+                && work.hit(b.x + b.w - 1, b.y + b.h - 1)
+                && unsafe { GetFocus() == edit && SendMessageW(edit, 0xb0, 0, 0) == (5 << 16) + 2 }
+                && tools::get_text(edit) == sample,
+            "切换缩放时定位、选区或正文变化",
+        )?;
+    }
+    assert_ok(pos(qh) == moved, "恢复缩放后位置不一致")?;
+    key(app, 27, false)?;
+    app.s = records::load(&app.root)?;
+    hotkey(app)?;
+    let resumed = app.composer.as_ref().unwrap();
+    let qh = resumed.h;
+    let edit = resumed.edit;
+    assert_ok(pos(qh) == moved && tools::get_text(edit) == sample, "热键重开未还原拖动位置及正文")?;
+    title_mouse(app, WM_LBUTTONDOWN, x + dx, y + dy)?;
+    title_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
+    title_mouse(app, WM_LBUTTONDBLCLK, x + dx, y + dy)?;
+    title_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
+    pump(app, 35)?;
+    assert_ok(
+        centered(pos(qh))
+            && records::load(&app.root)? == previous
+            && unsafe { GetFocus() == edit && SendMessageW(edit, 0xb0, 0, 0) == (5 << 16) + 2 },
+        "双击未恢复居中、失焦或改动了数据",
+    )?;
+    writeln!(report, "通过 标题栏轻点、拖动、松手才保存、Esc 和捕获中断取消、重读位置、双击恢复居中、正文与选区保留")?;
+
     input(app, &"换行和滚动验收\n".repeat(120))?;
     assert_ok(
         pos(app.composer.as_ref().unwrap().h).h > initial && tools::get_text(edit).lines().count() == 120,
         "便签未增高或长文被截断",
     )?;
     save_view(app, "长便签")?;
+    assert_ok(pos(qh).y == origin.y.min(work.y + work.h - pos(qh).h), "长文标题栏随输入跳动")?;
     input(app, sample)?;
     assert_ok(pos(app.composer.as_ref().unwrap().h).h == initial, "便签缩短后没有恢复高度")?;
     unsafe {
@@ -329,6 +429,7 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
         rack_click(app, Act::Card(1, 3))?;
         assert_ok(app.pending_copy.is_none() && app.composer.is_some(), "挂架便签单击进入复制队列或未打开编辑")?;
         let edit = app.composer.as_ref().unwrap().edit;
+        assert_ok(centered(pos(app.composer.as_ref().unwrap().h)), "点击已挂便签没有在工作区居中")?;
         assert_ok(tools::get_text(edit) == sample && unsafe { GetFocus() == edit }, "编辑框回填了名称或未聚焦")?;
         let b = bounds(app, Act::Card(1, 3))?;
         mouse(app, WM_LBUTTONDBLCLK, false, b.x + b.w / 2, b.y + b.h / 2)?;
@@ -339,6 +440,28 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
             assert_ok(item.name(&app.s) == sample && !app.unsaved_notes(), "放弃编辑修改了原文")?;
         }
     }
+    // 已有挂件编辑窗也应记住位置，关闭按钮不能当作标题栏拖动。
+    let edge_x = work.x + work.w - 2;
+    let edge_y = work.y + work.h - 2;
+    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    title_mouse(app, WM_MOUSEMOVE, edge_x, edge_y)?;
+    title_mouse(app, WM_LBUTTONUP, edge_x, edge_y)?;
+    pump(app, 35)?;
+    let corner = pos(app.composer.as_ref().unwrap().h);
+    assert_ok(
+        corner.x + corner.w == work.x + work.w && corner.y + corner.h == work.y + work.h,
+        "松手时窗口未收回工作区",
+    )?;
+    button(app, Act::Close)?;
+    assert_ok(app.composer.is_none() && !app.unsaved_notes(), "点关闭按钮意外进入拖动")?;
+    app.s = records::load(&app.root)?;
+    rack_click(app, Act::Card(1, 3))?;
+    assert_ok(pos(app.composer.as_ref().unwrap().h) == corner, "单击编辑未恢复上次位置")?;
+    title_mouse(app, WM_LBUTTONDBLCLK, corner.x + dx, corner.y + dy)?;
+    title_mouse(app, WM_LBUTTONUP, corner.x + dx, corner.y + dy)?;
+    pump(app, 35)?;
+    assert_ok(centered(pos(app.composer.as_ref().unwrap().h)) && app.s.rack() == &cards, "编辑复位影响挂件或工作区")?;
+    writeln!(report, "通过 模拟四档缩放保留选区、实际右下角约束、关闭按钮避让、重读单击编辑位置与双击复位")?;
     let updated = "周五下午四点\n确认印刷稿并归档";
     input(app, updated)?;
     save_view(app, "单击编辑")?;
@@ -381,8 +504,17 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     writeln!(report, "通过 点击其他窗口收起、不同草稿互不覆盖、共享原文更新保护和另存新便签")?;
     app.s.instant_copy = false;
     app.s.rack_mut().default = 2; // 用非首杆区分上次活动杆和默认接收杆。
+    app.s.positions.insert("quick_note".into(), [700_000, -700_000]);
     app.close();
     hotkey(app)?;
+    let loc = pos(app.composer.as_ref().unwrap().h);
+    let kwork = monitor(true).0;
+    assert_ok(
+        loc.x == kwork.x + (kwork.w - loc.w) / 2 && loc.y == kwork.y + (kwork.h - loc.h) / 2,
+        "隐藏挂架热键未居中",
+    )?;
+    app.s.positions.remove("quick_note");
+    writeln!(report, "通过 原屏幕坐标不可达时热键在当前工作区居中")?;
     input(app, "热键默认杆")?;
     key(app, 13, true)?;
     app.timer(PULSE, 0);
