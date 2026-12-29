@@ -365,14 +365,12 @@ bool cr_start(bool verify) {
     clocks = [NSMutableArray array];
     handles = [NSMutableDictionary dictionary];
     visibleWindows = [NSMutableSet set];
-    if (!verify) {
-        if (lockName)
-            [NSDistributedNotificationCenter.defaultCenter addObserver:receiver
-                                                              selector:@selector(reopen:)
-                                                                  name:lockName
-                                                                object:nil];
-        InstallKeys();
-    }
+    if (lockName)
+        [NSDistributedNotificationCenter.defaultCenter addObserver:receiver
+                                                          selector:@selector(reopen:)
+                                                              name:lockName
+                                                            object:nil];
+    if (!verify) InstallKeys();
     InstallMenu();
     [NSApp finishLaunching];
     return true;

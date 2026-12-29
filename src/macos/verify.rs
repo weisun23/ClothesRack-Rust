@@ -96,13 +96,26 @@ fn mark_screenshot(path: &Path) -> io::Result<()> {
 pub fn run() -> io::Result<()> {
     let _rt = paint::Runtime::start()?;
     let ico = icon();
-    init(ico)?;
     let root = std::env::current_dir()?.join(format!("check-{}", std::process::id()));
     fs::create_dir(&root)?;
+    if std::env::args_os().nth(2).is_some_and(|s| s == "--shell-test") {
+        // 只锁本轮的临时资料目录，让第二个进程沿正式启动路径发送命令。
+        let data = root.join("Library/Application Support/ClothesRack-Rust");
+        fs::create_dir_all(data.join("Captures"))?;
+        assert_ok(native::start_instance(&data, 0)?, "临时工作区单实例锁失败")?;
+    }
+    init(ico)?;
     let mut report = fs::File::create(root.join("results.txt"))?;
     let mut app = App::new(root.clone(), ico)?;
     assert_ok(
-        !app.s.preview_files && !app.s.share_guard && !app.s.collect_image && !app.s.collect_text,
+        !app.s.preview_files
+            && !app.s.share_guard
+            && !app.s.collect_image
+            && !app.s.collect_text
+            && !app.s.watch
+            && !app.s.daily_backup
+            && !app.s.draft_enabled
+            && !app.s.tool_recovery,
         "初始隐私开关异常",
     )?;
     app.s.watch = false;
@@ -136,7 +149,38 @@ pub fn run() -> io::Result<()> {
             let h = app.h;
             native::verify_menu(h, || app.tray_menu())?;
             assert_ok(app.ui.page == Page::Hidden, "菜单收起挂架未生效")?;
-            app.command(12)?;
+            // 现有实例收到命令前不允许第二次启动注册菜单或热键。子进程只使用上面锁定的临时 HOME。
+            let exe = std::env::current_exe()?;
+            assert_ok(!records::portable(&exe, false), "禁止从便携工作区启动第二个验收进程")?;
+            let mut second = std::process::Command::new(exe)
+                .arg("open-preferences")
+                .env("HOME", &root)
+                .current_dir(&root)
+                .spawn()?;
+            let until = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = second.try_wait()? {
+                    break status;
+                }
+                if Instant::now() >= until {
+                    second.kill()?;
+                    second.wait()?;
+                    return Err(io::Error::other("第二次启动未交回运行中的进程"));
+                }
+                pump(&mut app, 40)?;
+            };
+            while app.ui.page != Page::Settings && Instant::now() < until {
+                pump(&mut app, 40)?;
+            }
+            let other = root.join("Library/Application Support/ClothesRack-Rust");
+            assert_ok(
+                status.success()
+                    && app.ui.page == Page::Settings
+                    && !other.join("state.json").exists()
+                    && !other.join("runtime.log").exists(),
+                "第二个进程没有把设置命令交给原窗口",
+            )?;
+            writeln!(report, "通过 临时资料目录互斥、第二实例唤起设置、原实例接收和重复写入防护")?;
             pump(&mut app, 500)?;
             assert_ok(
                 unsafe { cr_verify_status(false, true) } && native::panel_status(app.h, true),
