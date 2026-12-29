@@ -237,7 +237,10 @@ fn run() -> io::Result<()> {
         {
             app.recover_draft()?
         }
-        if app.ed.is_none() && !args.iter().any(|x| x == "--background") {
+        let background = args.iter().any(|x| x == "--background");
+        #[cfg(target_os = "macos")]
+        let background = background || startup::background();
+        if app.ed.is_none() && !background {
             app.command(command_id(&args[1..]).unwrap_or(0))?
         }
         loop {
@@ -6562,8 +6565,17 @@ let (gdi,user) = native::resource_counts();
                         let (title, doc) = if cmd == 1 {
                             ("版本更新日志", include_str!("../CHANGELOG.md"))
                         } else {
-                            ("快捷键与常见问题", include_str!("../docs/常见问题.md"))
+                            #[cfg(windows)]
+                            let doc = include_str!("../docs/常见问题.md");
+                            #[cfg(target_os = "macos")]
+                            let doc = include_str!("../macos/测试说明.md");
+                            ("快捷键与常见问题", doc)
                         };
+                        #[cfg(target_os = "macos")]
+                        let doc = if cmd == 3 {
+                            doc.lines().filter(|line| !line.starts_with("| ---"))
+                                .map(|line| line.trim_matches('|').replace(" | ", "    ")).collect::<Vec<_>>().join("\n")
+                        } else { doc.to_owned() };
                         let text = doc
                             .lines()
                             .filter(|line| !line.starts_with(['[', '!', '|']))

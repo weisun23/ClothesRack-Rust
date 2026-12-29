@@ -48,6 +48,8 @@ fn resources() -> io::Result<[u32; 3]> {
     Ok([objects, timers, fds])
 }
 include!("../verify_workspace.rs");
+include!("../verify_capture.rs");
+include!("../verify_navigation.rs");
 pub fn run() -> io::Result<()> {
     let _rt = paint::Runtime::start()?;
     let ico = icon();
@@ -66,6 +68,28 @@ pub fn run() -> io::Result<()> {
     app.s.shortcuts = false;
     writeln!(report, "macOS · {} · 合成数据原生窗口验收", std::env::consts::ARCH)?;
     match std::env::args().nth(2).as_deref() {
+        Some("--clipboard-test") => {
+            app.save()?;
+            tools::verify_clip(&mut app, || plain_text().unwrap_or_default())?;
+            return writeln!(report, "通过 剪贴板编辑页私有粘贴板、仅保存、保存并复制、二维码、组合试运行和后台切换");
+        }
+        Some("--ocr-test") => {
+            app.save()?;
+            return verify_ocr(&mut app, &root, &mut report);
+        }
+        Some("--capture-test") => {
+            app.save()?;
+            verify_snip(&mut app, &root, &mut report)?;
+            verify_long_editor(&mut app, &root, &mut report)?;
+            return Ok(());
+        }
+        Some("--history-test") => {
+            app.save()?;
+            verify_history(&mut app, &root, &mut report)?;
+            app.s = State::default();
+            app.save()?;
+            return verify_retention(&mut app, &root, &mut report);
+        }
         Some("--record-test") => {
             sticky::verify(&mut app, &root)?;
             writeln!(report, "通过 桌面便签提醒、合并、撤销与隐私保护")?;
@@ -131,6 +155,11 @@ pub fn run() -> io::Result<()> {
     )?;
     writeln!(report, "通过 独立粘贴板文字、图片像素和多文件回读")?;
     match std::env::args().nth(2).as_deref() {
+        Some("--panel-test") => {
+            verify_navigation(&mut app, &mut report)?;
+            app.open(Page::Themes)?;
+            return verify_gallery(&mut app, &root, &mut report);
+        }
         Some("--note-test") => return plus::quick_notes(&mut app, &mut report),
         Some("--plus-test") => return plus::run(&mut app, &mut report),
         _ => {}

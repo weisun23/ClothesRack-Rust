@@ -146,7 +146,8 @@ void *CRFront(void) {
         pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
         if (pid == getpid()) return NSThread.isMainThread ? (__bridge void *)NSApp.keyWindow : NULL;
         for (NSDictionary *row in WindowInfo()) {
-            if ([row[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid && Candidate(row)) return CRWindowHandle(row);
+            if ([row[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid && Candidate(row))
+                return CRWindowHandle(row);
         }
         return NULL;
     }
@@ -172,7 +173,9 @@ CRBytes cr_candidates(CRRect screen) {
             CGRect box = CGRectIntersection(CRBox(screen), CRBox(Bounds(window)));
             if (CGRectIsNull(box) || box.size.width < 32 || box.size.height < 20) continue;
             CRRect b = CRBounds(box);
-            [result addObject:@[ @((uintptr_t)CRWindowHandle(window)), @(b.x - screen.x), @(b.y - screen.y), @(b.w), @(b.h) ]];
+            [result addObject:@[
+                @((uintptr_t)CRWindowHandle(window)), @(b.x - screen.x), @(b.y - screen.y), @(b.w), @(b.h)
+            ]];
             if (result.count >= 512) break;
         }
         return CRJSON(result);

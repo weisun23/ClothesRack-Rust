@@ -6252,8 +6252,7 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     writeln!(report,"通过 {} 个入口显示和命中、单实例、收藏、搜索、双栏转换、自动处理、失败清空旧结果、切换草稿、恢复、查找、二维码回读、计时器和资源释放",visited.len())
 }
 
-/// 仅由隔离窗口站验收调用，使用真实系统编辑框粘贴本次生成的合成内容。
-#[cfg(windows)]
+/// 仅在隔离窗口站或私有粘贴板中调用，使用本次生成的合成内容。
 pub(super) fn verify_clip(app: &mut App, paste: impl Fn() -> String) -> io::Result<()> {
     use crate::verify::{assert_ok, pump};
     fn wait(app: &mut App) -> io::Result<()> {
@@ -6298,12 +6297,15 @@ pub(super) fn verify_clip(app: &mut App, paste: impl Fn() -> String) -> io::Resu
     app.tools_action(Action::Sample)?;
     wait(app)?;
     app.tools_action(Action::Copy)?;
+    #[cfg(windows)]
     assert_ok(
         unsafe {
             IsClipboardFormatAvailable(8) != 0 || IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("PNG"))) != 0
         },
         "二维码未交给图片剪贴板",
     )?;
+    #[cfg(target_os = "macos")]
+    assert_ok(matches!(read_clip(false, true, false), Some(Clip::Image(_))), "二维码未交给独立图片粘贴板")?;
     assert_ok(copy_text(app.h, "两行文字\r\n剪贴板编辑"), "未能恢复测试站剪贴板所有者")?;
     app.direct_tool(119)?;
     let flow = app.toolbox.as_mut().unwrap();
@@ -6433,8 +6435,7 @@ pub(super) fn stress_tools(app: &mut App, report: &mut fs::File) -> io::Result<(
     )
 }
 
-/// Windows OCR 可用时由专项验收调用，不给未安装语言包的电脑增加启动依赖。
-#[cfg(windows)]
+/// 系统 OCR 的独立回读验收，仅使用本轮生成的示例。
 pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
     app.direct_tool(3)?;
     app.toolbox.as_mut().unwrap().open_path(path)?;
@@ -6563,7 +6564,6 @@ pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
 }
 
 /// 真实读取多图工作网格，确认相同首行在用户决定前不会删除。
-#[cfg(windows)]
 pub(super) fn check_ocr_table(app: &mut App) -> io::Result<()> {
     // 消息泵尚未交还时切换两次，保证覆盖“线程已返回但尚未接收”以及“仍在运行”两条路径。
     let token = app.toolbox.as_ref().unwrap().job.as_ref().unwrap().stop.clone();

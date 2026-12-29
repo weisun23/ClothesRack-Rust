@@ -45,7 +45,10 @@ pub struct Gif {
 }
 impl Gif {
     pub fn read(path: &str) -> Option<Self> {
-        if !Path::new(path).is_absolute() || !path.to_ascii_lowercase().ends_with(".gif") || fs::metadata(path).ok()?.len() > 64 * 1024 * 1024 {
+        if !Path::new(path).is_absolute()
+            || !path.to_ascii_lowercase().ends_with(".gif")
+            || fs::metadata(path).ok()?.len() > 64 * 1024 * 1024
+        {
             return None;
         }
         let bytes = fs::read(path).ok()?;

@@ -1726,10 +1726,22 @@ impl State {
                         !source.is_empty() && source.eq_ignore_ascii_case(v[4..].trim().trim_end_matches(".exe"))
                     }
                     _ if v.starts_with("folder:") => {
-                        (file || image)
-                            && path.parent().is_some_and(|folder| {
-                                folder.ancestors().any(|p| p.to_string_lossy().eq_ignore_ascii_case(v[7..].trim()))
-                            })
+                        if !file && !image { return false; }
+                        let rule = v[7..].trim();
+                        // Windows 导入的记录按路径组件比较，不能把 demo2 归入 demo，也不访问外部路径。
+                        #[cfg(target_os = "macos")]
+                        if !path.is_absolute() && saved_path(item.path()) {
+                            let raw = item.path().replace('\\', "/");
+                            let expected = rule.replace('\\', "/");
+                            return raw.rsplit_once('/').is_some_and(|(parent, _)| {
+                                Path::new(parent).ancestors().any(|p| {
+                                    p.to_string_lossy().eq_ignore_ascii_case(expected.trim_end_matches('/'))
+                                })
+                            });
+                        }
+                        path.parent().is_some_and(|folder| {
+                            folder.ancestors().any(|p| p.to_string_lossy().eq_ignore_ascii_case(rule))
+                        })
                     }
                     _ => false,
                 }

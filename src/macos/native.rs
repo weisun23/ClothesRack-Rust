@@ -587,6 +587,12 @@ pub fn verify_menu(h: HWND, open: impl FnOnce() -> io::Result<()>) -> io::Result
     }
     result
 }
+pub fn verify_hotkey() -> bool {
+    extern "C" {
+        fn cr_verify_hotkey() -> bool;
+    }
+    unsafe { cr_verify_hotkey() }
+}
 pub fn verify_cancel() -> bool {
     extern "C" {
         fn cr_verify_cancel() -> bool;
@@ -622,6 +628,10 @@ pub unsafe fn GetFocus() -> HWND {
 }
 pub unsafe fn SetFocus(h: HWND) {
     cr_set(h, 3, 1)
+}
+/// 激活本进程面板，使用 AppKit 的实际第一响应者核对切页焦点。
+pub unsafe fn SetActiveWindow(h: HWND) {
+    cr_set(h, 4, 1);
 }
 pub unsafe fn SetForegroundWindow(h: HWND) {
     cr_set(h, 4, 1)

@@ -7,8 +7,8 @@
 <p align="center">把截图、便签和文件挂在屏幕上沿，随手录屏、提取表格或整理资料。</p>
 
 <p align="center">
-  <a href="https://github.com/weisun23/ClothesRack-Rust/releases/latest/download/ClothesRackSetup.exe">下载安装器</a> ·
-  <a href="https://github.com/weisun23/ClothesRack-Rust/releases/latest/download/ClothesRack.exe">下载免安装版</a> ·
+  <a href="https://github.com/weisun23/ClothesRack-Rust/releases/latest/download/ClothesRackSetup.exe">Windows 安装器</a> ·
+  <a href="https://github.com/weisun23/ClothesRack-Rust/releases/latest/download/ClothesRack.exe">Windows 免安装版</a> ·
   <a href="https://github.com/weisun23/ClothesRack-Rust/releases">所有版本</a> ·
   <a href="docs/使用手册.md">使用手册</a> ·
   <a href="CONTRIBUTING.md">参与开发</a> ·
@@ -19,7 +19,15 @@
 
 适用于 **Windows 10 / 11 x64**。使用 Rust、Win32 和 GDI+ 实现。平时常驻托盘，无需浏览器运行时。当前正式版为 [5.0.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v5.0.0)。
 
-## 第一次使用
+## macOS 测试版
+
+这个分支基于 Windows 5.0.0，使用 Rust 和 AppKit。Mac 版以包含 Apple Silicon 和 Intel 的 DMG 交付测试，最低系统为 macOS 14。顶部链接仍指向 Windows 正式版，下面的桌面示例和 Ctrl 快捷键来自 Windows。
+
+- [安装、权限与实机测试](macos/测试说明.md) · [平台差异与开发者构建](macos/README.md)
+- 在 Mac 上按 **⌘ ⌥ S** 截图、**⌘ ⌥ T** 展开挂架、**⌘ ⌥ N** 记便签。在菜单栏右键衣架图标可打开设置，按键冲突可以单独修改。
+- 默认不收集剪贴板和系统截图。Mac 版录屏使用 ScreenCaptureKit，离线提字使用 Vision。请先用合成资料核对截图区域、权限、中文输入法和多显示器行为。
+
+## Windows 第一次使用
 
 1. 运行 `ClothesRackSetup.exe` 安装，或直接运行 `ClothesRack.exe`。首次安装可勾选登录启动，升级会保留原有设置。
 2. 按 **Ctrl+Alt+S**，拖动框选后按 **Enter** 复制，或按 **F3** 把截图固定到桌面。
@@ -204,4 +212,4 @@ rustup override set stable-x86_64-pc-windows-gnu
 
 ## 许可与致谢
 
-源代码使用 [MIT 许可](LICENSE)。项目源于 Windows 版 ClothesRack，设计参考 [Alejandro Buján 的 Tendedero](https://github.com/alejandrobujan/tendedero)。本项目有独立的名称、图标和 Windows 实现，未获上游作者背书。上游名称与图标的使用限制和第三方声明见 [NOTICE](NOTICE)。
+源代码使用 [MIT 许可](LICENSE)。项目源于 Windows 版 ClothesRack，设计参考 [Alejandro Buján 的 Tendedero](https://github.com/alejandrobujan/tendedero)。本项目有独立的名称、图标和桌面实现，未获上游作者背书。上游名称与图标的使用限制和第三方声明见 [NOTICE](NOTICE)。

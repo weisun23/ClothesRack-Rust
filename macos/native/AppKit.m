@@ -7,6 +7,7 @@
 #import <unistd.h>
 
 bool CRTesting;
+static BOOL loginLaunch;
 void *CRMainWindow;
 static void *capture;
 static NSMutableDictionary<NSValue *, id> *handles;
@@ -18,13 +19,33 @@ static int instanceLock = -1;
 static NSUInteger lastFlags;
 static BOOL polling;
 static BOOL verifyCommand;
+// AppKit 的激活是异步的。在系统完成切换前保留目标窗口的真实第一响应者，离开应用时立即失效。
+static __weak NSWindow *focusRequest;
+static double requestedAt;
+static NSWindow *CRKeyboardWindow(void) {
+    NSWindow *p = NSApp.keyWindow;
+    if (p) return p;
+    p = focusRequest;
+    if (p.visible && !p.miniaturized && CACurrentMediaTime() - requestedAt < 0.75) return p;
+    return nil;
+}
+static void CRActivate(NSWindow *p) {
+    if (!p.canBecomeKeyWindow) return;
+    focusRequest = p;
+    requestedAt = CACurrentMediaTime();
+    if (!NSApp.active) [NSApp activate];
+    [p makeMainWindow];
+    [p makeKeyAndOrderFront:nil];
+    if (!p.keyWindow && NSApp.active) [p makeKeyWindow];
+}
 // 录制线程只读取控制条的可见性，不跨线程访问 NSWindow 或等待主线程结束录制。
 static NSMutableSet<NSValue *> *visibleWindows;
 static void RememberVisible(NSWindow *window) {
     NSValue *key = [NSValue valueWithPointer:(__bridge void *)window];
     @synchronized(visibleWindows) {
         if (window.visible && !window.miniaturized) [visibleWindows addObject:key];
-        else [visibleWindows removeObject:key];
+        else
+            [visibleWindows removeObject:key];
     }
 }
 
@@ -114,7 +135,9 @@ bool cr_pop(void *h, uint32_t kind, CREvent *out) {
 void CRForget(void *h) {
     if (!h) return;
     [handles removeObjectForKey:Tag(h)];
-    @synchronized(visibleWindows) { [visibleWindows removeObject:Tag(h)]; }
+    @synchronized(visibleWindows) {
+        [visibleWindows removeObject:Tag(h)];
+    }
     if (capture == h) capture = NULL;
     for (NSInteger i = (NSInteger)pending.count - 1; i >= 0; --i)
         if (Data(pending[i]).h == (uintptr_t)h) [pending removeObjectAtIndex:i];
@@ -244,6 +267,12 @@ int32_t cr_singleton(const char *root, size_t action) {
 @interface CRDelegate : NSObject <NSApplicationDelegate>
 @end
 @implementation CRDelegate
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    // 登录项由系统打开应用，命令行不会带 --background。读取本次启动事件，不能单凭注册状态推断。
+    NSAppleEventDescriptor *launch = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    loginLaunch = launch.eventID == kAEOpenApplication &&
+                  [launch paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+}
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
     cr_send(CRMainWindow, CRQuit, 0, 0);
     return NSTerminateCancel;
@@ -265,7 +294,14 @@ int32_t cr_singleton(const char *root, size_t action) {
         cr_send(CRHandle(obj), panel.kind ? CRRedraw : CRDisplay, panel.kind ? 0x1a : 0x7e, 0);
     }
 }
+- (void)applicationDidBecomeActive:(NSNotification *)n {
+    NSWindow *p = focusRequest;
+    if (p.visible && !p.miniaturized && CACurrentMediaTime() - requestedAt < 0.75) [p makeKeyWindow];
+}
 - (void)applicationDidResignActive:(NSNotification *)note {
+    NSWindow *lost = focusRequest;
+    focusRequest = nil;
+    if (lost && !lost.keyWindow) cr_send(CRHandle(lost), CRInactive, 0, 0);
     if (capture) {
         cr_send(capture, CRCancel, 0, 0);
         capture = NULL;
@@ -305,12 +341,15 @@ static void InstallMenu(void) {
     NSApp.mainMenu = bar;
 }
 static void InstallKeys(void);
+bool cr_login_launch(void) {
+    return loginLaunch;
+}
 bool cr_start(bool verify) {
     if (!NSThread.isMainThread) return false;
     CRDrainMenuPool();
     CRTesting = verify;
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp setActivationPolicy:verify ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory];
     receiver = [CRDelegate new];
     NSApp.delegate = receiver;
     pending = [NSMutableArray array];
@@ -635,6 +674,7 @@ static intptr_t Pack(int x, int y) {
     cr_send(CRHandle(self), CRInactive, 0, (intptr_t)CRHandle(NSApp.keyWindow));
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
+    focusRequest = nil;
     cr_send(CRHandle(self), CRActive, 0, 0);
 }
 - (void)windowDidResize:(NSNotification *)n {
@@ -662,8 +702,7 @@ static intptr_t Pack(int x, int y) {
 }
 @end
 static void UpdateDock(void) {
-    if (CRTesting) return;
-    BOOL active = NO;
+    BOOL active = CRTesting;
     for (id item in handles.objectEnumerator) {
         if (![item isKindOfClass:CRPanel.class]) continue;
         CRPanel *p = item;
@@ -785,8 +824,7 @@ void cr_show(void *h, int32_t mode) {
     else {
         [p orderFront:nil];
         UpdateDock();
-        [NSApp activate];
-        [p makeKeyAndOrderFront:nil];
+        CRActivate(p);
     }
     RememberVisible(p);
 }
@@ -830,10 +868,7 @@ void cr_set(void *h, int32_t op, intptr_t v) {
             [p makeFirstResponder:field ? CRObject(h) : p.contentView];
             break;
         case 4:
-            if (p.canBecomeKeyWindow) {
-                [NSApp activate];
-                [p makeKeyAndOrderFront:nil];
-            }
+            CRActivate(p);
             break;
         case 5: {
             void *before = capture;
@@ -1008,16 +1043,17 @@ void *cr_current(int32_t what) {
         case 1:
             return CRFront();
         case 2: {
-            id first = NSApp.keyWindow.firstResponder;
+            NSWindow *p = CRKeyboardWindow();
+            id first = p.firstResponder;
             if (CRObject(CRHandle(first))) return CRHandle(first);
-            return CRHandle(NSApp.keyWindow);
+            return CRHandle(p);
         }
         case 3:
             return cr_clip_flags() & 4 ? CRClipboardOwner : NULL;
         case 5:
             return capture;
         default:
-            return CRHandle(NSApp.keyWindow);
+            return CRHandle(CRKeyboardWindow());
     }
 }
 bool cr_combo(void *h, int32_t op) {

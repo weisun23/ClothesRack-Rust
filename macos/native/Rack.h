@@ -136,6 +136,7 @@ extern NSScrollView *CRScroller(void *h);
 extern void CRListenDrag(NSView *v, NSEvent *event);
 extern bool CRCallOnMainAndWait(dispatch_semaphore_t signal, double seconds);
 
+bool cr_login_launch(void);
 bool cr_start(bool verify);
 int32_t cr_singleton(const char *root, size_t action);
 bool cr_event(CREvent *out, double wait);
@@ -191,6 +192,7 @@ void cr_counts(uint32_t *a, uint32_t *b);
 bool cr_verify_key(void *h, size_t key, bool command);
 void cr_select_first(void *h);
 bool cr_verify_cancel(void);
+bool cr_verify_hotkey(void);
 bool cr_verify_drop(void *h, const char *file);
 bool cr_verify_window(void *h, const char *path);
 void *cr_context(uint32_t *src, int32_t w, int32_t h);

@@ -105,6 +105,16 @@ bool CRReceiveKey(uint32_t hotkey) {
     [shortcut selectText:nil];
     return true;
 }
+bool cr_verify_hotkey(void) {
+    if (!CRTesting) return false;
+    NSTextField *field = [NSTextField new];
+    shortcut = field;
+    bool ok = CRReceiveKey(112u << 16) && [field.stringValue isEqualToString:@"F1"] && CRReceiveKey((83u << 16) | 3u) &&
+              [field.stringValue isEqualToString:@"Cmd+Option+S"] && CRReceiveKey(8u << 16) &&
+              !field.stringValue.length;
+    shortcut = nil;
+    return ok;
+}
 CRBytes cr_dialog(const char *title, const char *body, uint32_t flags, bool *copy) {
     @autoreleasepool {
         if (CRTesting) return (CRBytes){0};

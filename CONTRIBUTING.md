@@ -1,8 +1,12 @@
 # 参与晾衣架开发
 
-可以从[已有问题](https://github.com/weisun23/ClothesRack-Rust/issues)开始。提交缺陷时写清应用版本、Windows 版本、屏幕缩放、复现步骤、预期和实际结果。截图请用虚构内容复现。可能影响数据安全的问题请先阅读[安全说明](SECURITY.md)。
+可以从[已有问题](https://github.com/weisun23/ClothesRack-Rust/issues)开始。提交缺陷时写清应用版本、操作系统及芯片、屏幕缩放、复现步骤、预期和实际结果。截图请用虚构内容复现。可能影响数据安全的问题请先阅读[安全说明](SECURITY.md)。
 
-## 本地构建
+## macOS 构建
+
+Mac 版使用同仓库中的共享控制器和独立的系统接口。请先查看 [macOS 构建与验收](macos/README.md)。涉及跨平台的变更需要同时检查两端，尤其是路径、剪贴板、UTF-16 选区和窗口坐标。没有 Mac 时可以跨目标检查 Rust，原生编译、签名和运行仍需在 Mac 上完成。
+
+## Windows 本地构建
 
 使用 Windows 10 或 11 x64、[PowerShell 7](https://github.com/PowerShell/PowerShell/releases) 和 [Rustup](https://rustup.rs/)。下面的命令使用 Windows GNU 工具链，项目已在 Rust 1.100.1 上验证。首次获取工具链和依赖需要网络，依赖版本由 `Cargo.lock` 固定。
 
@@ -27,7 +31,8 @@ Windows API 的原生导入需要可用的 `dlltool`。已有完整 MinGW-w64 �
 
 | 文件 | 负责的功能 |
 | --- | --- |
-| [src/main.rs](src/main.rs) | Windows 消息循环、托盘、快捷键、截图与后台任务调度 |
+| [src/main.rs](src/main.rs) | 共享控制器、快捷键、截图与后台任务调度 |
+| [src/macos](src/macos)、[macos/native](macos/native) | Mac 原生事件、文件、绘图、录屏和系统服务 |
 | [src/record.rs](src/record.rs) · [媒体](src/record/media.rs) · [裁剪](src/record/trim.rs) | 范围选择、控制条、音画采集、按需加载系统编码器和时间滑块 |
 | [src/shot.rs](src/shot.rs) · [src/sticky.rs](src/sticky.rs) · [src/demo.rs](src/demo.rs) | 截图操作卡、后台保存、桌面便签和演示图层 |
 | [工具组合](src/tools/flow.rs) · [表格](src/tools/sheet.rs) · [翻译](src/tools/translate.rs) | 本机步骤、OCR 校对、离线词库、逐次联网确认与凭据 |
@@ -104,7 +109,7 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 
 ## 打包说明
 
-本项目使用本地构建，无需 GitHub Actions。常规构建生成未签名文件。可选签名使用当前用户证书存储区，执行 `./build.ps1 -Verify -SigningThumbprint <证书指纹> -TimestampServer <时间戳地址>`。主程序先签名、再封装，安装器签名后检查证书及时间戳，最后计算摘要。
+Windows 使用本地构建，无需 GitHub Actions。常规构建生成未签名文件。可选签名使用当前用户证书存储区，执行 `./build.ps1 -Verify -SigningThumbprint <证书指纹> -TimestampServer <时间戳地址>`。主程序先签名、再封装，安装器签名后检查证书及时间戳，最后计算摘要。
 
 未传签名参数时，打包脚本要求两个 EXE 的 Authenticode 状态均为 `NotSigned`。若检测到其他状态会停止打包。已签名版本必须通过签名、时间戳及指纹检查。安装器封装的是同一份已处理的主程序，验收时还会比对解出的主程序摘要。可在 PowerShell 运行 `Get-AuthenticodeSignature -LiteralPath ./releases/ClothesRackSetup.exe` 复核安装器，或在「关于与更新 → 版本与签名」查看运行中的主程序。
 

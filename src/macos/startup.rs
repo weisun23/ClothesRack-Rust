@@ -1,6 +1,11 @@
 //! 仅通过系统登录项管理本应用，等待用户在系统设置中批准。
 use std::io;
+/// 在登录项启动时保持菜单栏常驻，手动启动则照常显示首页。
+pub fn background() -> bool {
+    unsafe { cr_login_launch() }
+}
 extern "C" {
+    fn cr_login_launch() -> bool;
     fn cr_login(change: i32) -> i32;
 }
 pub fn disabled() -> bool {
