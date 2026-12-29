@@ -5459,6 +5459,21 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
         }
         Ok(())
     }
+    // 每页的卡片数量随工作区变化。先用真正的翻页按钮定位到工具，再用鼠标命中区打开。
+    fn click_card(app: &mut App, id: usize) -> io::Result<()> {
+        loop {
+            let t = app.toolbox.as_ref().unwrap();
+            let index =
+                t.list.iter().position(|&i| i == id).ok_or_else(|| io::Error::other(format!("目录缺少工具 {id}")))?;
+            let old = t.offset;
+            if index >= old && index < old + t.per_page {
+                return click(app, Action::Tool(id));
+            }
+            click(app, Action::More(index > old))?;
+            let new = app.toolbox.as_ref().unwrap().offset;
+            assert_ok(new != old && (new > old) == (index > old), "目录翻页未到达相邻页")?;
+        }
+    }
     fn settle(app: &mut App) -> io::Result<()> {
         let start = Instant::now();
         pump(app, 36)?;
@@ -5650,10 +5665,18 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     assert_ok(get_text(fields[SOURCE]).contains("错误"), "清空后恢复失败")?;
     click(app, Action::Back)?;
     click(app, Action::Star(18))?;
+    // 大屏也走每页九项的小屏路径，不能因为宿主机器不同而遗漏第二页的工具。
+    let original = pos(h);
+    let k = unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.;
+    let (width, height) = (((921. * k) as i32).min(original.w), ((609. * k) as i32).min(original.h));
+    move_window(h, rect(original.x, original.y, width, height));
+    pump(app, 160)?;
     click(app, Action::Group(0))?;
+    let t = app.toolbox.as_ref().unwrap();
+    assert_ok(t.per_page < t.list.len() && t.offset == 0, "小屏常用工具没有分页")?;
     for (id, file) in [(40, "正则"), (41, "对比"), (53, "二维码"), (26, "换算"), (19, "表格"), (25, "颜色")]
     {
-        click(app, Action::Tool(id))?;
+        click_card(app, id)?;
         if id == 40 {
             click(app, Action::Mode(2))?;
         }
@@ -5672,7 +5695,10 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
         }
         click(app, Action::Back)?;
     }
-    click(app, Action::Tool(18))?;
+    move_window(h, original);
+    pump(app, 140)?;
+    writeln!(report, "通过 常用工具小屏翻页、跨页打开并执行示例、返回输入和恢复窗口")?;
+    click_card(app, 18)?;
     assert_ok(get_text(fields[SOURCE]).contains("错误"), "切换工具后输入丢失")?;
     click(app, Action::Mode(0))?;
     click(app, Action::Sample)?;
@@ -6172,10 +6198,7 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     // 搜索框有内容时显示清除按钮，空白时才显示占位提示和快捷键。
     app.toolbox.as_ref().unwrap().snapshot(&root.join("工具-窄目录.png"))?;
     click(app, Action::Group(5))?;
-    if !app.toolbox.as_ref().unwrap().hits.iter().any(|(_, a)| *a == Action::Tool(55)) {
-        click(app, Action::More(true))?;
-    }
-    click(app, Action::Tool(55))?;
+    click_card(app, 55)?;
     click(app, Action::Run)?;
     pump(app, 150)?;
     click(app, Action::Lap)?;
