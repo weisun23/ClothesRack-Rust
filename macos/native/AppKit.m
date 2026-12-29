@@ -802,7 +802,7 @@ void *cr_window(const char *label, CRRect r, uint32_t style, int32_t kind) {
     p.restore = p.frame;
     if (kind == 1) {
         NSSize limit = p.screen.visibleFrame.size;
-        p.contentMinSize = NSMakeSize(MIN(836, limit.width), MIN(558, MAX(200, limit.height - 32)));
+        p.contentMinSize = NSMakeSize(MIN(836, floor(limit.width * .9)), MIN(558, floor(limit.height * .9)));
     }
     CRSurface *view = [[CRSurface alloc] initWithFrame:(NSRect){NSZeroPoint, [p contentRectForFrameRect:p.frame].size}];
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -1033,9 +1033,16 @@ bool cr_move(void *h, CRRect r, uint32_t flags) {
         if (!NSEqualRects(next, before)) {
             field.frame = next;
             NSTextView *edit = (NSTextView *)field.documentView;
-            edit.minSize = field.contentSize;
-            [edit setFrameSize:NSMakeSize(field.contentSize.width,
-                                          MAX(field.contentSize.height, edit.frame.size.height))];
+            // 单行编辑器横向滚动，按当前视口设置最小宽度，不把已输入的长文本截成多行。
+            NSSize viewport = field.contentSize;
+            BOOL single = edit.horizontallyResizable;
+            edit.minSize = viewport;
+            [edit setFrameSize:single ? NSMakeSize(MAX(viewport.width, edit.frame.size.width), viewport.height)
+                                      : NSMakeSize(viewport.width, MAX(viewport.height, edit.frame.size.height))];
+            if (single) {
+                edit.textContainer.widthTracksTextView = NO;
+                edit.textContainer.containerSize = edit.maxSize;
+            }
         }
     } else {
         CRRect old = cr_pos(h, false);
@@ -1049,7 +1056,16 @@ bool cr_move(void *h, CRRect r, uint32_t flags) {
         }
         if (r.w <= 0 || r.h <= 0) return false;
         if (memcmp(&old, &r, sizeof(old))) {
-            NSRect next = [p frameRectForContentRect:CRWindowRect(r)];
+            NSRect content = CRWindowRect(r);
+            // setFrame: 不会自动套用手拖窗口的最小尺寸。程序定位、手拖与重开必须遵守同一限制。
+            if (p.kind == 1) {
+                NSSize min = p.contentMinSize;
+                CGFloat top = NSMaxY(content);
+                content.size.width = MAX(content.size.width, min.width);
+                content.size.height = MAX(content.size.height, min.height);
+                content.origin.y = top - content.size.height;
+            }
+            NSRect next = [p frameRectForContentRect:content];
             if (p.kind == 1) next = [p constrainFrameRect:next toScreen:p.screen];
             [p setFrame:next display:NO];
         }

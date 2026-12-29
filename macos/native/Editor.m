@@ -161,12 +161,20 @@ void *cr_edit(void *h, CRRect r, bool multi, bool visible, bool readonly, size_t
     edit.smartInsertDeleteEnabled = NO;
     edit.font = [NSFont systemFontOfSize:15];
     edit.minSize = scroll.contentSize;
-    edit.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    // 工具页先以 1×1 创建控件。先解除单行文本容器的宽度跟踪，再给出有限的排版宽度，
+    // 否则 AppKit 会沿用初始窄宽，搜索词、数字和日期每个字符占一行。
+    edit.maxSize = NSMakeSize(10000000, 10000000);
     edit.verticallyResizable = multi;
     edit.horizontallyResizable = !multi;
     edit.autoresizingMask = multi ? NSViewWidthSizable : NSViewHeightSizable;
-    edit.textContainer.containerSize = NSMakeSize(multi ? scroll.contentSize.width : CGFLOAT_MAX, CGFLOAT_MAX);
     edit.textContainer.widthTracksTextView = multi;
+    edit.textContainer.heightTracksTextView = NO;
+    edit.textContainer.containerSize =
+        NSMakeSize(multi ? scroll.contentSize.width : edit.maxSize.width, edit.maxSize.height);
+    if (!multi) {
+        edit.textContainer.maximumNumberOfLines = 1;
+        edit.textContainer.lineBreakMode = NSLineBreakByClipping;
+    }
     edit.textContainer.lineFragmentPadding = 2;
     edit.textContainerInset = NSMakeSize(0, 1);
     scroll.documentView = edit;
@@ -242,6 +250,19 @@ static intptr_t LineQuery(CRTextView *v, uint32_t cmd, size_t p, intptr_t arg) {
     }
     return line + blank;
 }
+// 用真实排版后的字形检查内容是否全部在同一行内，避免只回读字符串而漏掉裁剪。
+bool cr_verify_line(void *h) {
+    CRTextView *v = Field(h);
+    if (!CRTesting || !v || v.multiline || v.enclosingScrollView.hidden || !v.string.length) return false;
+    NSLayoutManager *layout = v.layoutManager;
+    [layout ensureLayoutForTextContainer:v.textContainer];
+    NSRange glyphs = [layout glyphRangeForTextContainer:v.textContainer];
+    NSRange text = [layout characterRangeForGlyphRange:glyphs actualGlyphRange:NULL];
+    NSRect box = [layout boundingRectForGlyphRange:glyphs inTextContainer:v.textContainer];
+    return glyphs.length && text.location == 0 && text.length == v.string.length && LineQuery(v, 0xba, 0, 0) == 1 &&
+           NSWidth(box) > 0 && NSWidth(box) <= NSWidth(v.visibleRect) + 1 &&
+           NSHeight(box) <= NSHeight(v.visibleRect) + 1;
+}
 intptr_t cr_edit_command(void *h, uint32_t cmd, size_t p, intptr_t arg) {
     CRTextView *v = Field(h);
     if (!v) {
@@ -283,7 +304,15 @@ intptr_t cr_edit_command(void *h, uint32_t cmd, size_t p, intptr_t arg) {
             if (!v.editable || n - sel.length + newValue.length > v.limit) return 0;
             if (p) [v insertText:newValue replacementRange:sel];
             else {
-                [v.textStorage replaceCharactersInRange:sel withString:newValue];
+                // 直接替换空的富文本存储会退回系统默认字号。新结果应继承编辑器当前字体，再由共享逻辑着色。
+                NSFont *font = v.font ?: [NSFont systemFontOfSize:15];
+                NSAttributedString *replacement = [[NSAttributedString alloc]
+                    initWithString:newValue
+                        attributes:@{
+                            NSFontAttributeName : font,
+                            NSForegroundColorAttributeName : v.textColor ?: NSColor.textColor
+                        }];
+                [v.textStorage replaceCharactersInRange:sel withAttributedString:replacement];
                 [v setSelectedRange:NSMakeRange(sel.location + newValue.length, 0)];
             }
             return 1;

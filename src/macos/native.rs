@@ -582,6 +582,12 @@ pub fn verify_menu(h: HWND, open: impl FnOnce() -> io::Result<()>) -> io::Result
 pub fn panel_status(h: HWND, panel: bool) -> bool {
     unsafe { cr_combo(h, if panel { 5 } else { 6 }) }
 }
+pub fn verify_line(h: HWND) -> bool {
+    extern "C" {
+        fn cr_verify_line(h: HWND) -> bool;
+    }
+    unsafe { cr_verify_line(h) }
+}
 pub fn verify_color_key(h: HWND, shift: bool) -> bool {
     extern "C" {
         fn cr_verify_color_key(h: HWND, shift: bool) -> bool;

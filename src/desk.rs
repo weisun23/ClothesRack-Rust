@@ -6659,17 +6659,15 @@ impl Ui {
                     }
                 } else {
                     let mut j = 0;
-                    let pitch = if s.compact_panel {
-                        39
-                    } else {
-                        match tab {
-                            0 => 55,
-                            3 => 61,
-                            8 => 40,
-                            5 => 40,
-                            7 => 36,
-                            _ => 48,
-                        }
+                    // 最后一行下方要给说明保留空间。存储有七行，关于页另有更新进度条。
+                    let pitch = match tab {
+                        5 => 35,
+                        _ if s.compact_panel => 39,
+                        0 => 55,
+                        3 => 61,
+                        6 | 8 => 40,
+                        7 => 36,
+                        _ => 48,
                     };
                     for &(section, a, label, info) in OPTIONS {
                         if section != tab {
@@ -7435,6 +7433,25 @@ mod tests {
                     let sample = canvas.crop(rect(r.x + 6, r.y + 6, r.w - 12, r.h - 39)).unwrap();
                     assert!(samples.insert(crate::records::fingerprint(&sample)), "主题样卡没有区分度 {label}");
                     assert_ne!(crate::lang::en(label), *label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_options_leave_room_for_help_and_update_progress() {
+        let _runtime = Runtime::start().unwrap();
+        let mut ui = Ui { page: Page::Settings, scale: 1., ..Default::default() };
+        for compact_panel in [false, true] {
+            let state = State { compact_panel, font_scale: 115, ..Default::default() };
+            let mut page = Canvas::new(830, 568).unwrap();
+            for tab in [0, 2, 3, 5, 6, 7, 8, 9] {
+                ui.preferences = tab;
+                ui.update_percent = Some(50);
+                ui.panel(&mut page, &state, false, None).unwrap();
+                for &(_, action, name, _) in OPTIONS.iter().filter(|o| o.0 == tab) {
+                    let r = ui.hits.iter().find(|(r, a)| *a == action && r.x >= 204 && r.y >= 141).unwrap().0;
+                    assert!(r.y + r.h <= if tab == 6 { 430 } else { 441 }, "设置说明遮挡 {name}");
                 }
             }
         }

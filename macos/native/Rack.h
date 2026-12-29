@@ -189,6 +189,7 @@ void cr_shot(void *h, bool on);
 void *cr_focus_target(void *window);
 bool cr_paste(void *window, void *target);
 void cr_counts(uint32_t *a, uint32_t *b);
+bool cr_verify_line(void *h);
 bool cr_verify_color_key(void *h, bool shift);
 bool cr_verify_key(void *h, size_t key, bool command);
 void cr_select_first(void *h);

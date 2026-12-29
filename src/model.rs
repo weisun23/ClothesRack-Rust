@@ -1728,7 +1728,10 @@ impl State {
                     "软件" => file && app,
                     _ if v.starts_with("*.") => (file || image) && ext.eq_ignore_ascii_case(&v[2..]),
                     _ if v.starts_with("app:") => {
-                        !source.is_empty() && source.eq_ignore_ascii_case(v[4..].trim().trim_end_matches(".exe"))
+                        let app_name = v[4..].trim().trim_end_matches(".exe");
+                        #[cfg(target_os = "macos")]
+                        let app_name = app_name.strip_suffix(".app").unwrap_or(app_name);
+                        !source.is_empty() && source.eq_ignore_ascii_case(app_name)
                     }
                     _ if v.starts_with("folder:") => {
                         if !file && !image {
@@ -3475,6 +3478,19 @@ mod tests {
         invalid.kit.png = "file:///local.png".into();
         assert!(invalid.check().is_err());
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_bundle_names_match_foreground_and_software_rules() {
+        let mut state = State::default();
+        state.rack_mut().rods[0].rule = "app:TextEdit.app".into();
+        let sample = Item::Image("/tmp/sample.png".into());
+        assert_eq!(state.route(&sample, "textedit"), Some(0));
+        assert_eq!(state.route(&sample, "other"), None);
+        state.rack_mut().rods[0].rule = "软件".into();
+        assert_eq!(state.route(&Item::File("/Applications/Calculator.app".into()), ""), Some(0));
+        assert_eq!(state.route(&sample, ""), None);
+    }
+
     #[test]
     fn calendar_rules_and_pack_validation() {
         let mut s = State { theme: 99, ..Default::default() };

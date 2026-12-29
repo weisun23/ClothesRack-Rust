@@ -923,8 +923,10 @@ fn saved_bounds([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
     let min = tool_minimum(work.w, work.h, dpi);
     let width = w.clamp(min.x, work.w);
     let height = h.clamp(min.y, work.h);
-    let left = left.clamp(display.x, display.x + work.w - width);
-    let top = top.clamp(display.y, display.y + work.h - height);
+    // Windows 的还原矩形按工作区相对坐标保存，AppKit 使用扣除菜单栏和 Dock 后的屏幕绝对坐标。
+    let origin = if cfg!(target_os = "macos") { work } else { display };
+    let left = left.clamp(origin.x, origin.x + work.w - width);
+    let top = top.clamp(origin.y, origin.y + work.h - height);
     Some(RECT { left, top, right: left + width, bottom: top + height })
 }
 
@@ -5506,13 +5508,22 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     move_window(h, rect(display.x + 18, display.y + 12, display.w * 4 / 5, display.h * 4 / 5));
     pump(app, 80)?;
     let resized = pos(h);
+    #[cfg(target_os = "macos")]
+    {
+        let min = tool_minimum(display.w, display.h, unsafe { GetDpiForWindow(h) } as f32 / 96.);
+        assert_ok(resized.w >= min.x && resized.h >= min.y, "工具箱调整后小于可恢复的最小尺寸")?;
+    }
     assert_ok(resized != normal && records::load(root)?.tool_window.is_none(), "调整无效或拖动时写入了窗口配置")?;
     writeln!(report, "工作区 {display:?}，工具箱初始 {normal:?}，移动缩放后 {resized:?}")?;
     close(app)?;
     assert_ok(!app.s.tool_recovery && !root.join("tool-session.json").exists(), "窗口记忆错误开启工作恢复")?;
     app.open_tools()?;
     let h = active(app);
-    assert_ok(pos(h) == resized && unsafe { IsZoomed(h) == 0 }, "重开普通工具箱位置或尺寸错误")?;
+    let reopened = pos(h);
+    assert_ok(
+        reopened == resized && unsafe { IsZoomed(h) == 0 },
+        &format!("重开普通工具箱位置或尺寸错误 保存前={resized:?} 重开={reopened:?} 配置={:?}", app.s.tool_window),
+    )?;
     unsafe { ShowWindow(h, SW_MAXIMIZE) };
     pump(app, 90)?;
     close(app)?;
@@ -6144,6 +6155,16 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
             && app.toolbox.as_ref().unwrap().hits.iter().any(|p| p.1 == Action::CopyPart(0)),
         "窄窗口分行结果被隐藏编辑框遮挡",
     )?;
+    #[cfg(target_os = "macos")]
+    {
+        for (i, value) in [(SEARCH_BOX, "日期计算"), (ARG, "2026-12-31"), (NUMBER, "2026-01-01")] {
+            assert_ok(
+                get_text(fields[i]) == value && native::verify_line(fields[i]),
+                &format!("工具箱单行文字排版错误 位置={i}"),
+            )?;
+        }
+        writeln!(report, "通过 窄窗口下搜索词与起止日期的实际字形和单行可见范围")?;
+    }
     app.toolbox.as_ref().unwrap().snapshot(&root.join("工具-窄窗口.png"))?;
     click(app, Action::Back)?;
     set_text(fields[SEARCH_BOX], "");

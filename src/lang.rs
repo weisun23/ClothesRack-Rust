@@ -22,6 +22,18 @@ pub fn label(s: &str) -> Cow<'_, str> {
             "Run in the tray when you sign in." => "Start in the menu bar at login.",
             "浅色、深色或跟随 Windows。" => "浅色、深色或跟随 macOS。",
             "离线检查 Windows 签名和本机文件的 SHA-256。" => "检查应用签名和本机可执行文件的 SHA-256。",
+            "先备份资料，再下载并校验 4.7.2 安装器。" => "先备份资料，再检查可用的 Mac 旧版安装包。",
+            "Back up data and verify the 4.7.2 installer." => "Back up data and check for an earlier Mac version.",
+            "检测系统演示状态、远程协助或自选会议应用，自动隐藏内容。" => {
+                "屏幕镜像或指定应用在前台时自动隐藏内容。"
+            }
+            "Hide the rack on presentation, remote control or meeting detection." => {
+                "Hide when mirroring or using the selected apps."
+            }
+            "手动下载安装器" => "查看发布页中的 Mac 安装包",
+            "Download installer manually" => "Find the Mac disk image in Releases",
+            "正在下载安装器…" => "正在下载磁盘映像…",
+            "Downloading installer…" => "Downloading disk image…",
             "Windows 已禁用晾衣架登录启动。要打开系统启动应用设置吗？" => {
                 "登录项需要批准。要在系统设置中查看吗？"
             }
@@ -58,6 +70,8 @@ pub fn label(s: &str) -> Cow<'_, str> {
         for (from, to) in [
             ("Windows 回收站", "废纸篓"),
             ("Windows Recycle Bin", "Trash"),
+            ("从回收站还原", "从废纸篓还原"),
+            ("the Recycle Bin", "the Trash"),
             ("Windows OCR", "Vision"),
             ("托盘", "菜单栏"),
             ("Ctrl+", "Cmd+"),
