@@ -181,7 +181,7 @@ CRBytes cr_candidates(CRRect screen) {
         return CRJSON(result);
     }
 }
-CRBytes cr_regions(size_t window, CRRect screen, int32_t x, int32_t y) {
+CRBytes cr_regions(size_t window, CRRect screen, int32_t x, int32_t y, bool scroll) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return (CRBytes){0};
         pid_t pid = CRWindowPID((void *)window);
@@ -193,11 +193,23 @@ CRBytes cr_regions(size_t window, CRRect screen, int32_t x, int32_t y) {
         AXUIElementCopyElementAtPosition(app, p.x, p.y, &el);
         CFRelease(app);
         NSMutableArray *list = [NSMutableArray array];
-        for (int i = 0; el && i < 12; i++) {
+        double until = CACurrentMediaTime() + .40;
+        for (int i = 0; el && i < 12 && CACurrentMediaTime() < until; i++) {
             AXUIElementSetMessagingTimeout(el, .07f);
             CFTypeRef position = NULL, size = NULL, parent = NULL;
-            AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &position);
-            AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &size);
+            BOOL useful = YES;
+            if (scroll) {
+                // 长截图只考虑可滚动的容器，排除行内文字、按钮和整个窗口的标题栏。
+                CFTypeRef role = NULL;
+                AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role);
+                useful = role && [@[ @"AXScrollArea", @"AXWebArea", @"AXTable", @"AXOutline", @"AXList", @"AXTextArea" ]
+                                     containsObject:(__bridge id)role];
+                if (role) CFRelease(role);
+            }
+            if (useful) {
+                AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &position);
+                AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &size);
+            }
             CGPoint at;
             CGSize dim;
             if (position && size && CFGetTypeID(position) == AXValueGetTypeID() &&

@@ -956,15 +956,16 @@ impl App {
         {
             return Ok(());
         }
-#[cfg(target_os="macos")]
-let system = native::in_presentation();
-#[cfg(windows)]
-let system = {        let mut state = 0;
-        let system = unsafe {
-            (SHQueryUserNotificationState(&mut state) >= 0 && state == QUNS_PRESENTATION_MODE)
-                || GetSystemMetrics(SM_REMOTECONTROL) != 0
+        #[cfg(target_os = "macos")]
+        let system = native::in_presentation();
+        #[cfg(windows)]
+        let system = {
+            let mut state = 0;
+            unsafe {
+                (SHQueryUserNotificationState(&mut state) >= 0 && state == QUNS_PRESENTATION_MODE)
+                    || GetSystemMetrics(SM_REMOTECONTROL) != 0
+            }
         };
-system };
         let matched = system
             || !self.s.meeting_apps.is_empty() && {
                 let name = window_app(foreground);
@@ -982,7 +983,15 @@ system };
 
     pub(super) fn share_settings(&mut self) -> io::Result<()> {
         let mut rows = vec![
-            (1, "系统演示或远程协助时自动保护", self.s.share_guard),
+            (
+                1,
+                if cfg!(windows) {
+                    "系统演示或远程协助时自动保护"
+                } else {
+                    "镜像显示器或指定应用在前台时保护"
+                },
+                self.s.share_guard,
+            ),
             (2, "添加前台会议应用…", false),
             (3, "清空应用名单", false),
         ];

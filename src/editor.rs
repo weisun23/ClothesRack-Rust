@@ -389,6 +389,8 @@ pub struct Editor {
     // 繁忙的辅助功能提供程序可能延迟返回。只允许一个任务，像素识别独立工作。
     probe: Option<std::thread::JoinHandle<Vec<Area>>>,
     probe_at: (i32, i32),
+    #[cfg(target_os = "macos")]
+    probe_scrolling: bool,
     probe_ticks: u8,
     pub screen: Area,
     pub parents: Vec<HWND>,
@@ -463,6 +465,8 @@ impl Editor {
             cell: None,
             probe: None,
             probe_at: (0, 0),
+            #[cfg(target_os = "macos")]
+            probe_scrolling: false,
             probe_ticks: 0,
             screen: Area::default(),
             parents: vec![],
@@ -548,13 +552,29 @@ impl Editor {
     pub fn bounds(&self) -> Area {
         self.original.as_ref().map_or_else(|| self.source.area(), |(_, v)| *v)
     }
+    /// macOS 的辅助功能调用可能等待目标应用，只在停留后从后台获取滚动容器。
+    pub fn needs_probe(&self) -> bool {
+        if self.scroll_pick {
+            cfg!(target_os = "macos") && !self.elements
+        } else {
+            self.elements
+        }
+    }
     /// 原生窗口先给出候选，停留后补入表格线和辅助功能边界。旧位置的结果绝不参与新点击。
     /// 返回是否重绘、是否继续等待。每 40 毫秒检查一次，最多等待 800 毫秒。
     pub fn refine(&mut self) -> io::Result<(bool, bool)> {
-        if self.editing || self.pick_only || !self.elements || self.scroll_pick || self.busy() || self.area.w != 0 {
+        if self.editing || self.pick_only || !self.needs_probe() || self.busy() || self.area.w != 0 {
             return Ok((false, false));
         }
         let point = self.pointer;
+        #[cfg(target_os = "macos")]
+        if self.probe_scrolling != self.scroll_pick {
+            // 同一点切换为长图后，不能沿用普通截图的行内控件结果。
+            self.region_at = None;
+            self.regions.clear();
+            self.probe_at = (i32::MIN, i32::MIN);
+            self.probe_scrolling = self.scroll_pick;
+        }
         if self.probe.as_ref().is_some_and(|job| job.is_finished()) {
             let regions = self.probe.take().unwrap().join().map_err(|_| io::Error::other("窗口识别线程异常"))?;
             if self.probe_at == point && self.region_at == Some(point) {
@@ -576,7 +596,7 @@ impl Editor {
             self.probe_ticks = self.probe_ticks.saturating_add(1);
             return Ok((false, self.probe_ticks < 20));
         }
-        if self.region_at == Some(point) && self.probe_at == point {
+        if self.region_at == Some(point) && self.probe_at == point && !self.regions.is_empty() {
             return Ok((false, false));
         }
         self.regions.clear();
@@ -586,35 +606,45 @@ impl Editor {
         let Some((i, &parent)) = self.candidates.iter().enumerate().find(|(_, r)| r.hit(point.0, point.1)) else {
             return Ok((false, false));
         };
-        self.cell = bordered_region(&self.source, parent, point);
-        // 对有分隔线但无竖框的网页表格，补充行与整表候选，保留控件和整窗。
-        for region in table_ranges(&self.source, parent, point, self.cell) {
-            if !self.regions.contains(&region) {
-                self.regions.push(region)
+        self.cell = None;
+        if !self.scroll_pick {
+            self.cell = bordered_region(&self.source, parent, point);
+            // 对有分隔线但无竖框的网页表格，补充行与整表候选，保留控件和整窗。
+            for region in table_ranges(&self.source, parent, point, self.cell) {
+                if !self.regions.contains(&region) {
+                    self.regions.push(region)
+                }
             }
-        }
-        if self.cell.is_none() && self.regions.is_empty() {
-            self.regions.extend(spaced_text(&self.source, parent, point));
-        }
-        if let Some(r) = self.cell {
-            if !self.regions.contains(&r) {
-                self.regions.push(r);
+            if self.cell.is_none() && self.regions.is_empty() {
+                self.regions.extend(spaced_text(&self.source, parent, point));
+            }
+            if let Some(r) = self.cell {
+                if !self.regions.contains(&r) {
+                    self.regions.push(r);
+                }
             }
         }
         if let Some(&h) = self.parents.get(i) {
-            let child = native::child_bounds(h, self.screen, point, parent, false);
-            if child != parent && !self.regions.contains(&child) {
-                self.regions.push(child);
+            #[cfg(windows)]
+            {
+                let child = native::child_bounds(h, self.screen, point, parent, false);
+                if child != parent && !self.regions.contains(&child) {
+                    self.regions.push(child);
+                }
             }
             if !h.is_null() && self.probe.is_none() {
                 self.probe_at = point;
                 let hwnd = h as usize;
                 let screen = self.screen;
-                self.probe = Some(
-                    std::thread::Builder::new()
-                        .name("snap-bounds".into())
-                        .spawn(move || native::accessible_regions(hwnd, screen, point, parent))?,
-                );
+                #[cfg(target_os = "macos")]
+                let scroll = self.scroll_pick;
+                self.probe = Some(std::thread::Builder::new().name("snap-bounds".into()).spawn(move || {
+                    #[cfg(windows)]
+                    let regions = native::accessible_regions(hwnd, screen, point, parent);
+                    #[cfg(target_os = "macos")]
+                    let regions = native::accessible_regions(hwnd, screen, point, parent, scroll);
+                    regions
+                })?);
             }
         }
         if !self.regions.contains(&parent) {
@@ -624,16 +654,17 @@ impl Editor {
         Ok((true, self.probe.is_some()))
     }
     pub fn suggested(&self, p: (i32, i32)) -> Area {
-        let Some((i, &parent)) = self.candidates.iter().enumerate().find(|(_, a)| a.hit(p.0, p.1)) else {
+        let Some((_i, &parent)) = self.candidates.iter().enumerate().find(|(_, a)| a.hit(p.0, p.1)) else {
             return Area::default();
         };
-        if self.elements && self.region_at == Some(p) {
+        if self.needs_probe() && self.region_at == Some(p) {
             if let Some(&r) = self.regions.get(self.region_index).filter(|r| r.hit(p.0, p.1)) {
                 return r;
             }
         }
+        #[cfg(windows)]
         if self.elements || self.scroll_pick {
-            if let Some(&h) = self.parents.get(i) {
+            if let Some(&h) = self.parents.get(_i) {
                 return native::child_bounds(h, self.screen, p, parent, self.scroll_pick && !self.elements);
             }
         }
@@ -2951,6 +2982,32 @@ mod tests {
         let ranges = table_ranges(&source, source.area(), (170, 166), None);
         assert_eq!(ranges, [rect(50, 140, 500, 41), rect(50, 100, 500, 121)]);
         assert!(table_ranges(&source, source.area(), (100, 470), None).is_empty());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scroll_probe_discards_control_results_from_regular_capture() {
+        let mut ed = Editor::new(Canvas::new(560, 440).unwrap(), false);
+        let area = ed.bounds();
+        ed.candidates = vec![area];
+        ed.pointer = (92, 88);
+        ed.region_at = Some(ed.pointer);
+        ed.regions = vec![rect(85, 71, 82, 28)];
+        ed.probe_at = ed.pointer;
+        ed.probe = Some(std::thread::spawn(|| vec![rect(77, 52, 115, 63)]));
+        ed.scroll_pick = true;
+        ed.elements = false;
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ed.probe.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        assert_eq!(ed.refine().unwrap(), (true, false));
+        assert_eq!(ed.suggested(ed.pointer), area);
+        ed.regions.insert(0, rect(40, 50, 335, 290));
+        assert_eq!(ed.suggested(ed.pointer), rect(40, 50, 335, 290));
+        ed.elements = true;
+        ed.region_at = None;
+        assert_eq!(ed.suggested(ed.pointer), area);
     }
     #[test]
     fn snap_grid_respects_drag_and_toolbar_capacity() {

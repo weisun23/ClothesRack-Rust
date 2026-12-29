@@ -404,7 +404,9 @@ fn uuid() -> io::Result<String> {
     ))
 }
 #[cfg(target_os = "macos")]
-fn uuid() -> io::Result<String> { crate::macos::uuid() }
+fn uuid() -> io::Result<String> {
+    crate::macos::uuid()
+}
 
 #[cfg(windows)]
 pub(crate) fn encode_bytes(bytes: &[u8]) -> io::Result<String> {
@@ -446,8 +448,8 @@ pub(crate) fn decode_bytes(s: &str) -> io::Result<Vec<u8>> {
     }
     Err(io::Error::other("请检查 Base64 格式"))
 }
-#[cfg(target_os="macos")]
-pub(crate) use crate::macos::{decode_bytes,encode_bytes};
+#[cfg(target_os = "macos")]
+pub(crate) use crate::macos::{decode_bytes, encode_bytes};
 fn base64(s: &str, inverse: bool) -> io::Result<String> {
     if inverse {
         String::from_utf8(decode_bytes(s)?).map_err(|_| io::Error::other("解码结果不是 UTF-8 文本"))
@@ -482,12 +484,12 @@ fn random_index(n: usize) -> io::Result<usize> {
     let cap = u32::MAX - (u32::MAX % n as u32);
     loop {
         let mut buf = [0u8; 4];
-#[cfg(windows)]
+        #[cfg(windows)]
         if unsafe { BCryptGenRandom(null_mut(), buf.as_mut_ptr(), 4, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } != 0 {
             return Err(invalid("系统随机源不可用"));
         }
-#[cfg(target_os="macos")]
-getrandom::fill(&mut buf).map_err(|_| invalid("系统随机源不可用"))?;
+        #[cfg(target_os = "macos")]
+        getrandom::fill(&mut buf).map_err(|_| invalid("系统随机源不可用"))?;
         let value = u32::from_le_bytes(buf);
         if value < cap {
             return Ok(value as usize % n);
@@ -1678,59 +1680,68 @@ pub(crate) fn date_ms(s: &str, local: bool) -> io::Result<i64> {
     let cap = re.captures(s).ok_or_else(|| invalid("请输入 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss.SSS"))?;
     let part = |i: usize| cap.get(i).map_or(0, |s| s.as_str().parse::<u16>().unwrap_or_default());
     let milli = cap.get(7).map_or(0, |s| part(7) * 10u16.pow((3 - s.len()) as u32));
-#[cfg(target_os="macos")]
-{crate::macos::date_ms([part(1),part(2),part(3),part(4),part(5),part(6),milli],local && cap.get(8).is_none())}
-#[cfg(windows)]
-{    let mut dt = SYSTEMTIME {
-        wYear: part(1),
-        wMonth: part(2),
-        wDay: part(3),
-        wHour: part(4),
-        wMinute: part(5),
-        wSecond: part(6),
-        wMilliseconds: milli,
-        wDayOfWeek: 0,
-    };
-    let mut file: FILETIME = unsafe { zeroed() };
-    if unsafe { SystemTimeToFileTime(&dt, &mut file) } == 0 {
-        return Err(invalid("无效的日期或时间"));
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::date_ms(
+            [part(1), part(2), part(3), part(4), part(5), part(6), milli],
+            local && cap.get(8).is_none(),
+        )
     }
-    if local && cap.get(8).is_none() {
-        let src = dt;
-        if unsafe { TzSpecificLocalTimeToSystemTime(null(), &src, &mut dt) } == 0
-            || unsafe { SystemTimeToFileTime(&dt, &mut file) } == 0
-        {
-            return Err(invalid("本地日期时间无法转换"));
+    #[cfg(windows)]
+    {
+        let mut dt = SYSTEMTIME {
+            wYear: part(1),
+            wMonth: part(2),
+            wDay: part(3),
+            wHour: part(4),
+            wMinute: part(5),
+            wSecond: part(6),
+            wMilliseconds: milli,
+            wDayOfWeek: 0,
+        };
+        let mut file: FILETIME = unsafe { zeroed() };
+        if unsafe { SystemTimeToFileTime(&dt, &mut file) } == 0 {
+            return Err(invalid("无效的日期或时间"));
         }
+        if local && cap.get(8).is_none() {
+            let src = dt;
+            if unsafe { TzSpecificLocalTimeToSystemTime(null(), &src, &mut dt) } == 0
+                || unsafe { SystemTimeToFileTime(&dt, &mut file) } == 0
+            {
+                return Err(invalid("本地日期时间无法转换"));
+            }
+        }
+        Ok((((file.dwHighDateTime as u64) << 32 | file.dwLowDateTime as u64) / 10000) as i64 - EPOCH)
     }
-    Ok((((file.dwHighDateTime as u64) << 32 | file.dwLowDateTime as u64) / 10000) as i64 - EPOCH)
-}
 }
 
 fn date_from_ms(ms: i64, local: bool) -> io::Result<String> {
     if !(-EPOCH..=253402300799999).contains(&ms) {
         return Err(invalid("日期超出 1601 到 9999 年的范围"));
     }
-#[cfg(target_os="macos")]
-{crate::macos::timestamp(ms,local)}
-#[cfg(windows)]
-{    let ticks = (ms + EPOCH) as u64 * 10000;
-    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
-    let mut dt: SYSTEMTIME = unsafe { zeroed() };
-    if unsafe { FileTimeToSystemTime(&file, &mut dt) } == 0 {
-        return Err(invalid("时间戳超出范围"));
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::timestamp(ms, local)
     }
-    if local {
-        let utc = dt;
-        if unsafe { SystemTimeToTzSpecificLocalTime(null(), &utc, &mut dt) } == 0 {
-            return Err(invalid("本地时区转换失败"));
+    #[cfg(windows)]
+    {
+        let ticks = (ms + EPOCH) as u64 * 10000;
+        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut dt: SYSTEMTIME = unsafe { zeroed() };
+        if unsafe { FileTimeToSystemTime(&file, &mut dt) } == 0 {
+            return Err(invalid("时间戳超出范围"));
         }
+        if local {
+            let utc = dt;
+            if unsafe { SystemTimeToTzSpecificLocalTime(null(), &utc, &mut dt) } == 0 {
+                return Err(invalid("本地时区转换失败"));
+            }
+        }
+        Ok(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            dt.wYear, dt.wMonth, dt.wDay, dt.wHour, dt.wMinute, dt.wSecond, dt.wMilliseconds
+        ))
     }
-    Ok(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
-        dt.wYear, dt.wMonth, dt.wDay, dt.wHour, dt.wMinute, dt.wSecond, dt.wMilliseconds
-    ))
-}
 }
 
 fn timestamp(s: &str, m: usize) -> io::Result<String> {

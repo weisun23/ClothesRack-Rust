@@ -419,7 +419,7 @@ impl App {
             122 | 127 => return self.open_recorder(i == 127),
             123..=125 => return self.demo(i as u32),
             126 => return self.desktop_note(None),
-            #[cfg(target_os="macos")]
+            #[cfg(target_os = "macos")]
             32..=35 => return native::system_tool(i),
             #[cfg(windows)]
             32..=35 => {
@@ -950,7 +950,9 @@ pub(super) fn register_editor(icon: HICON) -> io::Result<HINSTANCE> {
     }
 }
 #[cfg(target_os = "macos")]
-pub(super) fn register_editor(_icon:HICON) -> io::Result<HINSTANCE>{ Ok(std::ptr::null_mut()) }
+pub(super) fn register_editor(_icon: HICON) -> io::Result<HINSTANCE> {
+    Ok(std::ptr::null_mut())
+}
 
 impl Toolbox {
     fn new(icon: HICON, s: &State, separate: bool) -> io::Result<Self> {
@@ -978,10 +980,10 @@ impl Toolbox {
             let mut this = Self {
                 h,
                 initial_bounds: [0; 4],
-#[cfg(windows)]
+                #[cfg(windows)]
                 rich: LoadLibraryExW(w!("Msftedit.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32),
-#[cfg(target_os="macos")]
-rich: native::rich_text(),
+                #[cfg(target_os = "macos")]
+                rich: native::rich_text(),
                 edit: [null_mut(); COUNT],
                 fonts: [null_mut(); 2],
                 font_size: (0, 0),
@@ -3187,9 +3189,11 @@ rich: native::rich_text(),
                     return Ok(());
                 };
                 let mut lines = text.split('\n');
-                let offset =
-                    lines.by_ref().take(line_no.saturating_sub(1))
-                        .map(|s| s.encode_utf16().count() + if cfg!(windows) { 2 } else { 1 }).sum::<usize>();
+                let offset = lines
+                    .by_ref()
+                    .take(line_no.saturating_sub(1))
+                    .map(|s| s.encode_utf16().count() + if cfg!(windows) { 2 } else { 1 })
+                    .sum::<usize>();
                 let line = lines.next().unwrap_or("");
                 let mut chars = line.chars();
                 let offset = offset + chars.by_ref().take(col.saturating_sub(1)).map(char::len_utf16).sum::<usize>();
@@ -3539,23 +3543,23 @@ pub(crate) fn save_bytes(path: &Path, text: &[u8]) -> io::Result<()> {
         file.write_all(text)?;
         file.sync_all()?;
         drop(file);
-#[cfg(windows)]
-{
-        if unsafe {
-            MoveFileExW(
-                wide(&temp.to_string_lossy()).as_ptr(),
-                wide(&path.to_string_lossy()).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
+        #[cfg(windows)]
         {
-            return Err(io::Error::last_os_error());
+            if unsafe {
+                MoveFileExW(
+                    wide(&temp.to_string_lossy()).as_ptr(),
+                    wide(&path.to_string_lossy()).as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
-}
-#[cfg(target_os = "macos")]
-{
-fs::rename(&temp,path)?;
-}
+        #[cfg(target_os = "macos")]
+        {
+            fs::rename(&temp, path)?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -5351,7 +5355,9 @@ pub(super) fn snapshot_edits(h: HWND, frame: &Canvas, fields: &[HWND], path: &Pa
     shot.save(path)
 }
 #[cfg(target_os = "macos")]
-pub(super) fn snapshot_edits(h:HWND,_frame:&Canvas,_fields:&[HWND],path:&Path)->io::Result<()> { native::snapshot(h,path) }
+pub(super) fn snapshot_edits(h: HWND, _frame: &Canvas, _fields: &[HWND], path: &Path) -> io::Result<()> {
+    native::snapshot(h, path)
+}
 
 impl Toolbox {
     pub(super) fn snapshot(&self, path: &Path) -> io::Result<()> {
@@ -5712,8 +5718,8 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
         GlobalUnlock(drop);
         SendMessageW(h, WM_DROPFILES, drop as usize, 0);
     }
-    #[cfg(target_os="macos")]
-    native::verify_file_drop(h,&input)?;
+    #[cfg(target_os = "macos")]
+    native::verify_file_drop(h, &input)?;
     settle(app)?;
     set_text(fields[ARG], "640");
     settle(app)?;

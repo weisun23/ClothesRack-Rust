@@ -2,7 +2,7 @@ name: macOS · 本机构建验证
 on:
   push:
     branches: [feature/macos]
-    paths: ['macos/**', 'src/**', 'assets/**']
+    paths: ['macos/**', 'src/**', 'assets/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/macos.yml']
 permissions:
   contents: read
 concurrency:
@@ -10,7 +10,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   macos:
-    if: contains(github.event.head_commit.message, '[mac-check]') || contains(github.event.head_commit.message, '[mac-package]')
+    if: >-
+      contains(github.event.head_commit.message, '[mac-check]') ||
+      contains(github.event.head_commit.message, '[mac-verify]') ||
+      contains(github.event.head_commit.message, '[mac-package]')
     runs-on: macos-26-intel
     timeout-minutes: 55
     steps:
@@ -18,7 +21,11 @@ jobs:
         with:
           persist-credentials: false
       - name: 检查原生代码及固定依赖
+        if: contains(github.event.head_commit.message, '[mac-check]')
         run: bash macos/build.sh check
+      - name: 运行单架构诊断及合成资料窗口验收
+        if: contains(github.event.head_commit.message, '[mac-verify]')
+        run: bash macos/build.sh verify
       - name: 构建双架构应用并在隔离资料目录中验证
         if: contains(github.event.head_commit.message, '[mac-package]')
         run: bash macos/build.sh package

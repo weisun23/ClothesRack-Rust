@@ -172,15 +172,16 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 /// Mac 读 Windows 迁移包时保留原始绝对路径作为未连接引用，绝不把外部文件登记为自有截图。
-fn saved_path(s:&str)->bool {
-    Path::new(s).is_absolute() || cfg!(target_os="macos") && matches!(s.as_bytes(),[c,b':',b'\\'|b'/',..] if c.is_ascii_alphabetic())
+fn saved_path(s: &str) -> bool {
+    Path::new(s).is_absolute()
+        || cfg!(target_os = "macos") && matches!(s.as_bytes(),[c,b':',b'\\'|b'/',..] if c.is_ascii_alphabetic())
 }
 /// 在另一端导入的路径仅用于展示、查找和重新关联，不能将带盘符的名称当作 Mac 相对路径打开。
-pub(crate) fn base_name(s:&str)->&str {
-    if cfg!(target_os="macos") && !Path::new(s).is_absolute() && saved_path(s) {
-        return s.rsplit(['/', '\\']).find(|p|!p.is_empty()).unwrap_or(s);
+pub(crate) fn base_name(s: &str) -> &str {
+    if cfg!(target_os = "macos") && !Path::new(s).is_absolute() && saved_path(s) {
+        return s.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or(s);
     }
-    Path::new(s).file_name().and_then(|v|v.to_str()).unwrap_or(s)
+    Path::new(s).file_name().and_then(|v| v.to_str()).unwrap_or(s)
 }
 pub fn is_image(s: &str) -> bool {
     matches!(
@@ -249,7 +250,10 @@ impl Item {
         }
         match self {
             Self::Link(url) => website(url),
-            Self::File(path) if path.to_ascii_lowercase().ends_with(".lnk") || cfg!(target_os="macos") && path.ends_with(".app") => {
+            Self::File(path)
+                if path.to_ascii_lowercase().ends_with(".lnk")
+                    || cfg!(target_os = "macos") && path.ends_with(".app") =>
+            {
                 Path::new(base_name(path)).file_stem().and_then(|v| v.to_str()).unwrap_or(self.name(state))
             }
             _ => self.name(state),
@@ -1705,7 +1709,8 @@ impl State {
         let text = if matches!(item, Item::Note(_)) { item.name(self) } else { "" };
         let image = matches!(item, Item::Image(_));
         let file = matches!(item, Item::File(_));
-        let app = matches!(ext.as_str(), "lnk" | "exe" | "url" | "appref-ms") || cfg!(target_os="macos") && ext=="app";
+        let app =
+            matches!(ext.as_str(), "lnk" | "exe" | "url" | "appref-ms") || cfg!(target_os = "macos") && ext == "app";
         self.rack().rods.iter().position(|rod| {
             if rod.rule.is_empty() || rod.items.len() >= CAPACITY {
                 return false;
@@ -1726,7 +1731,9 @@ impl State {
                         !source.is_empty() && source.eq_ignore_ascii_case(v[4..].trim().trim_end_matches(".exe"))
                     }
                     _ if v.starts_with("folder:") => {
-                        if !file && !image { return false; }
+                        if !file && !image {
+                            return false;
+                        }
                         let rule = v[7..].trim();
                         // Windows 导入的记录按路径组件比较，不能把 demo2 归入 demo，也不访问外部路径。
                         #[cfg(target_os = "macos")]
@@ -1734,9 +1741,9 @@ impl State {
                             let raw = item.path().replace('\\', "/");
                             let expected = rule.replace('\\', "/");
                             return raw.rsplit_once('/').is_some_and(|(parent, _)| {
-                                Path::new(parent).ancestors().any(|p| {
-                                    p.to_string_lossy().eq_ignore_ascii_case(expected.trim_end_matches('/'))
-                                })
+                                Path::new(parent)
+                                    .ancestors()
+                                    .any(|p| p.to_string_lossy().eq_ignore_ascii_case(expected.trim_end_matches('/')))
                             });
                         }
                         path.parent().is_some_and(|folder| {
@@ -2820,25 +2827,25 @@ impl State {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-#[cfg(windows)]
-{
-        let ok = unsafe {
-            MoveFileExW(
-                wide(&temp.to_string_lossy()).as_ptr(),
-                wide(&path.to_string_lossy()).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        #[cfg(windows)]
+        {
+            let ok = unsafe {
+                MoveFileExW(
+                    wide(&temp.to_string_lossy()).as_ptr(),
+                    wide(&path.to_string_lossy()).as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
-}
-#[cfg(target_os = "macos")]
-{
-fs::rename(&temp,path)
-}
+        #[cfg(target_os = "macos")]
+        {
+            fs::rename(&temp, path)
+        }
     }
 }
 

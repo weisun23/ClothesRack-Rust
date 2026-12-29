@@ -330,3 +330,7 @@ impl Canvas {
         unsafe { cr_text(self.ctx, cstr(text).as_ptr(), r, px, color, bold, center) }
     }
 }
+
+#[cfg(test)]
+#[path = "../paint_tests.rs"]
+mod gif_test;

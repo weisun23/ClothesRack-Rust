@@ -3,15 +3,15 @@
 use super::*;
 pub(crate) mod collection;
 use crate::files::{checksum, ordinary, verified_copy};
+#[cfg(target_os = "macos")]
+use crate::macos::MetadataExt;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::{
     collections::{BTreeMap, HashSet},
     io::{Read, Write},
 };
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
-#[cfg(target_os="macos")]
-use crate::macos::MetadataExt;
 
 fn checked(stop: &AtomicUsize) -> io::Result<()> {
     if stop.load(Ordering::Relaxed) == usize::MAX {
@@ -430,7 +430,9 @@ pub(super) fn move_new(source: &str, dest: &str) -> io::Result<()> {
     Ok(())
 }
 #[cfg(target_os = "macos")]
-pub(super) fn move_new(source:&str,dest:&str)->io::Result<()> {crate::macos::move_new(Path::new(source),Path::new(dest))}
+pub(super) fn move_new(source: &str, dest: &str) -> io::Result<()> {
+    crate::macos::move_new(Path::new(source), Path::new(dest))
+}
 fn rename(paths: &[&str], names: &[String], dir: Option<&Path>, stop: &AtomicUsize) -> io::Result<String> {
     let mut text = String::new();
     let mut changed: Vec<(String, String)> = vec![];

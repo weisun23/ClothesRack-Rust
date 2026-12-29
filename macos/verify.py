@@ -14,10 +14,24 @@ def run(app, folder, report):
             root = samples / group
             root.mkdir()
             print(f"正在验收 {group}", flush=True)
-            try:
-                code = subprocess.run([app, "--verify", f"--{group}-test"], cwd=root, timeout=290).returncode
-            except subprocess.TimeoutExpired:
-                code = -1
+            with subprocess.Popen([app, "--verify", f"--{group}-test"], cwd=root, stdin=subprocess.DEVNULL) as task:
+                try:
+                    code = task.wait(timeout=155 if group != "tools" else 275)
+                except subprocess.TimeoutExpired:
+                    # 只对刚刚创建的合成验收进程采样，不收集桌面内容和其他进程的信息。
+                    sample = root / "main-thread.txt"
+                    try:
+                        subprocess.run(["/usr/bin/sample", str(task.pid), "1", "10", "-file", sample],
+                                       timeout=12, capture_output=True, check=False)
+                        if sample.exists():
+                            stack = sample.read_text(encoding="utf8", errors="replace").split("Call graph:")[-1]
+                            for line in stack.splitlines()[:45]:
+                                print(line.split("  [0x")[0][:210], flush=True)
+                    except (OSError, subprocess.TimeoutExpired) as error:
+                        print("采样失败", type(error).__name__, flush=True)
+                    task.kill()
+                    task.wait()
+                    code = -1
             files = list(root.glob("check-*/results.txt"))
             content = files[0].read_text(encoding="utf8") if len(files) == 1 else ""
             print(content, flush=True)
@@ -35,7 +49,7 @@ def run(app, folder, report):
                 for name in ("首页", "设置", "图片篮子", "文字信封", "搜索", "工作场景", "附注与分组", "结果挂回",
                              "工具箱", "工具-JSON", "工具-截图转表格", "工具-局域网传输", "工具-窄窗口", "英文首页",
                              "演示聚光灯", "录屏设置", "多段编辑-mp4", "桌面便签", "随手记", "截图美化", "聚光灯与放大标注", "挂架预览",
-                             "长图取景", "取色与字号", "存储保留规则", "工具-提字", "工具-翻译", "工具-双图校对"):
+                             "搜索侧边预览", "新春设置", "主题总览", "长图取景", "取色与字号", "存储保留规则", "工具-提字", "工具-翻译", "工具-双图校对"):
                     path = files[0].parent / (name + ".png")
                     if path.is_file():
                         shutil.copyfile(path, folder / path.name)

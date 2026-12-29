@@ -94,8 +94,8 @@ pub(super) fn local_entry(path: &Path) -> io::Result<fs::Metadata> {
     meta.ok_or_else(|| io::Error::other("请使用普通本机路径"))
 }
 
-#[cfg(target_os="macos")]
-pub(crate) use crate::macos::{pdf_preview,local_entry};
+#[cfg(target_os = "macos")]
+pub(crate) use crate::macos::{local_entry, pdf_preview};
 /// 不解包、不执行、不请求网页。大文件、远程共享和联接只提示手动打开。
 pub(super) fn file_preview(item: &Item, mut page: FilePage, dark: bool) -> io::Result<(Thumb, FilePage)> {
     let name = item.path();
@@ -419,14 +419,23 @@ pub(super) fn checksum(path: &str, done: &AtomicUsize) -> io::Result<String> {
     result
 }
 #[cfg(target_os = "macos")]
-pub(super) fn checksum(path:&str,done:&AtomicUsize)->io::Result<String> {
-    use sha2::{Digest,Sha256};
-    let mut file=fs::File::open(path)?;
-    if !file.metadata()?.is_file() {return Err(io::Error::other("请指定普通文件"));}
-    let mut hash=Sha256::new();
-    let mut buf=vec![0;262144];
-    loop {check(done)?;let n=file.read(&mut buf)?; if n==0 {break;} hash.update(&buf[..n]);}
-    Ok(hash.finalize().iter().map(|v|format!("{v:02x}")).collect())
+pub(super) fn checksum(path: &str, done: &AtomicUsize) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("请指定普通文件"));
+    }
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 262144];
+    loop {
+        check(done)?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().iter().map(|v| format!("{v:02x}")).collect())
 }
 
 /// GIF 和多帧图按完整文件识别，避免只比较第一帧造成误选。其余格式核对解码后的尺寸和完整像素。
@@ -1578,10 +1587,10 @@ struct Manifest {
 }
 
 pub(crate) fn ordinary(path: &Path) -> io::Result<fs::Metadata> {
-#[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    use crate::macos::MetadataExt;
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
-#[cfg(target_os = "macos")]
-use crate::macos::MetadataExt;
     let data = fs::symlink_metadata(path)?;
     if data.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("不能通过链接或联接复制资料"));
@@ -1896,10 +1905,10 @@ fn clean_stage(dir: &Path, files: Vec<PathBuf>, keep: bool) {
 
 /// 按失效路径的文件名寻找候选。跳过有多个同名目标、重解析点、已有关联和类型不一致的项目。
 fn relinks(dir: &Path, paths: Vec<String>, done: &AtomicUsize) -> io::Result<Output> {
-#[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    use crate::macos::MetadataExt;
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
-#[cfg(target_os = "macos")]
-use crate::macos::MetadataExt;
     let mut wanted: HashMap<String, Option<String>> = HashMap::new();
     let mut missing = 0;
     for (i, p) in paths.into_iter().enumerate() {

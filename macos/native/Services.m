@@ -237,7 +237,12 @@ CRBytes cr_pick(int32_t mode, const char *ext) {
         panel.allowsMultipleSelection = mode == 2 || mode == 3;
         panel.resolvesAliases = NO;
         panel.treatsFilePackagesAsDirectories = NO;
-        if (mode == 4) panel.message = suffix;
+        if ([suffix isEqualToString:@"exe"]) {
+            // 会议保护、分场景和自动收纳在 Mac 上按 .app 包名匹配前台应用。
+            panel.allowedContentTypes = @[ UTTypeApplicationBundle ];
+            panel.directoryURL = [NSURL fileURLWithPath:@"/Applications" isDirectory:YES];
+        } else if (mode == 4)
+            panel.message = suffix;
         else if (mode == 3 || suffix.length)
             panel.allowedContentTypes = Types(mode == 3 ? @"png" : suffix, NO);
         if ([panel runModal] != NSModalResponseOK) return (CRBytes){0};

@@ -12,42 +12,63 @@ pub fn english() -> bool {
 }
 /// 系统用语只用于界面标签。正文、快捷方式路径、OCR 和导出内容仍由 literal 原样绘制。
 pub fn label(s: &str) -> Cow<'_, str> {
-    let translated=translated_label(s);
-    #[cfg(target_os="macos")]
+    let translated = translated_label(s);
+    #[cfg(target_os = "macos")]
     {
-        let mac=match translated.as_ref(){
-            "从 Windows 截图目录收集新增图片。"=>"仅从系统截图目录收集带截图标记的图片。",
-            "Collect new Windows screenshots."=>"Collect only marked macOS screenshots.",
-            "登录 Windows 后自动在托盘运行。"=>"登录 Mac 时在菜单栏运行。",
-            "Run in the tray when you sign in."=>"Start in the menu bar at login.",
-            "浅色、深色或跟随 Windows。"=>"浅色、深色或跟随 macOS。",
-            "离线检查 Windows 签名和本机文件的 SHA-256。"=>"检查应用签名和本机可执行文件的 SHA-256。",
-            "Windows 已禁用晾衣架登录启动。要打开系统启动应用设置吗？"=>"登录项需要批准。要在系统设置中查看吗？",
-            "请先在资源管理器中复制文件"=>"请先在访达中复制文件",
-            "使用 Windows 本地字表转换简体和繁体"=>"使用 macOS 字表离线转换简体和繁体",
-            "打开系统放大镜"=>"打开系统辅助功能的缩放设置",
-            "记事本"=>"文本编辑",
-            "打开系统记事本"=>"打开文本编辑",
-            "字符映射"=>"字符检视器",
-            "Windows Calculator"=>"Calculator",
-            "Windows Magnifier"=>"Accessibility Zoom",
-            "Windows Notepad"=>"TextEdit",
-            "Character Map"=>"Character Viewer",
-            "未识别出文字，请检查图片或 Windows OCR 语言包"=>"未识别出文字，请检查图片清晰度和系统语言支持",
-            "请检查 Windows OCR 语言包"|"识别失败，请检查 Windows OCR 语言包"=>"请检查图片清晰度和系统文字识别支持",
-            "Check your Windows OCR languages"|"Check Windows OCR languages"=>"Check image quality and Vision language support.",
-            "设置或移除密钥 · Windows 凭据"=>"设置或移除密钥 · 登录钥匙串",
-            "已更新 Windows 翻译凭据"=>"已更新钥匙串中的翻译凭据",
-            "Use the tray or hotkey when disabled."=>"Use the menu bar or a shortcut when disabled.",
-            "Hide pins and rack. Exit via tray."=>"Hide pins and rack. Exit from the menu bar.",
-            "Presenting · right-click tray to exit"=>"Presenting · right-click the menu bar icon to exit",
-            _=>""
+        let mac = match translated.as_ref() {
+            "从 Windows 截图目录收集新增图片。" => "仅从系统截图目录收集带截图标记的图片。",
+            "Collect new Windows screenshots." => "Collect only marked macOS screenshots.",
+            "登录 Windows 后自动在托盘运行。" => "登录 Mac 时在菜单栏运行。",
+            "Run in the tray when you sign in." => "Start in the menu bar at login.",
+            "浅色、深色或跟随 Windows。" => "浅色、深色或跟随 macOS。",
+            "离线检查 Windows 签名和本机文件的 SHA-256。" => "检查应用签名和本机可执行文件的 SHA-256。",
+            "Windows 已禁用晾衣架登录启动。要打开系统启动应用设置吗？" => {
+                "登录项需要批准。要在系统设置中查看吗？"
+            }
+            "请先在资源管理器中复制文件" => "请先在访达中复制文件",
+            "使用 Windows 本地字表转换简体和繁体" => "使用 macOS 字表离线转换简体和繁体",
+            "打开系统放大镜" => "打开系统辅助功能的缩放设置",
+            "记事本" => "文本编辑",
+            "打开系统记事本" => "打开文本编辑",
+            "字符映射" => "字符检视器",
+            "Windows Calculator" => "Calculator",
+            "Windows Magnifier" => "Accessibility Zoom",
+            "Windows Notepad" => "TextEdit",
+            "Character Map" => "Character Viewer",
+            "未识别出文字，请检查图片或 Windows OCR 语言包" => {
+                "未识别出文字，请检查图片清晰度和系统语言支持"
+            }
+            "请检查 Windows OCR 语言包" | "识别失败，请检查 Windows OCR 语言包" => {
+                "请检查图片清晰度和系统文字识别支持"
+            }
+            "Check your Windows OCR languages" | "Check Windows OCR languages" => {
+                "Check image quality and Vision language support."
+            }
+            "设置或移除密钥 · Windows 凭据" => "设置或移除密钥 · 登录钥匙串",
+            "已更新 Windows 翻译凭据" => "已更新钥匙串中的翻译凭据",
+            "Use the tray or hotkey when disabled." => "Use the menu bar or a shortcut when disabled.",
+            "Hide pins and rack. Exit via tray." => "Hide pins and rack. Exit from the menu bar.",
+            "Presenting · right-click tray to exit" => "Presenting · right-click the menu bar icon to exit",
+            _ => "",
         };
-        if !mac.is_empty(){return Cow::Borrowed(mac)}
-        let mut display=translated;
-        for (from,to) in [("Windows 回收站","废纸篓"),("Windows Recycle Bin","Trash"),("Windows OCR","Vision"),
-                          ("托盘","菜单栏"),("Ctrl+","Cmd+"),("Ctrl ","Cmd "),("Ctrl-","Cmd-"),("Alt ","Option "),("Alt+","Option+")]{
-            if display.contains(from){display=Cow::Owned(display.replace(from,to))}
+        if !mac.is_empty() {
+            return Cow::Borrowed(mac);
+        }
+        let mut display = translated;
+        for (from, to) in [
+            ("Windows 回收站", "废纸篓"),
+            ("Windows Recycle Bin", "Trash"),
+            ("Windows OCR", "Vision"),
+            ("托盘", "菜单栏"),
+            ("Ctrl+", "Cmd+"),
+            ("Ctrl ", "Cmd "),
+            ("Ctrl-", "Cmd-"),
+            ("Alt ", "Option "),
+            ("Alt+", "Option+"),
+        ] {
+            if display.contains(from) {
+                display = Cow::Owned(display.replace(from, to))
+            }
         }
         display
     }

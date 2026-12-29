@@ -1,13 +1,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! 系统事件由各平台原生窗口投递，挂架、截图、贴图和工具共用同一消息控制器。
-#[cfg(target_os = "macos")]
-mod macos;
 mod demo;
 mod desk;
 mod editor;
 mod files;
 mod lang;
 mod launcher;
+#[cfg(target_os = "macos")]
+mod macos;
 mod model;
 #[cfg_attr(target_os = "macos", path = "macos/native.rs")]
 mod native;
@@ -44,6 +44,8 @@ use std::{
     time::{Duration, Instant},
 };
 use stitch::Stitch;
+#[cfg(target_os = "macos")]
+use windows_sys::core::w;
 #[cfg(windows)]
 use windows_sys::{
     core::w,
@@ -53,8 +55,6 @@ use windows_sys::{
         Threading::*,
     },
 };
-#[cfg(target_os = "macos")]
-use windows_sys::core::w;
 const PULSE: usize = 1;
 const INFO: usize = 3;
 const FILES: usize = 4;
@@ -140,28 +140,30 @@ fn run() -> io::Result<()> {
         let root = records::root(portable)?;
         #[cfg(windows)]
         let (_guard, title) = {
-        let mut mutex = String::from("Local\\ClothesRack.Rust.Preview.2");
-        let mut title = String::from("晾衣架 · Rust");
-        if portable {
-            let id = update::digest(root.canonicalize()?.to_string_lossy().to_lowercase().as_bytes())?;
-            mutex.push_str(&id);
-            title.push_str(&id[..12]);
-        }
-        let _guard = CreateMutexW(null(), 0, wide(&mutex).as_ptr());
-        if _guard.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let other = FindWindowW(PANEL_CLASS, wide(&title).as_ptr());
-            if !other.is_null() {
-                PostMessageW(other, TOOL_MSG, command_id(&args[1..]).unwrap_or(0), 0);
+            let mut mutex = String::from("Local\\ClothesRack.Rust.Preview.2");
+            let mut title = String::from("晾衣架 · Rust");
+            if portable {
+                let id = update::digest(root.canonicalize()?.to_string_lossy().to_lowercase().as_bytes())?;
+                mutex.push_str(&id);
+                title.push_str(&id[..12]);
             }
+            let _guard = CreateMutexW(null(), 0, wide(&mutex).as_ptr());
+            if _guard.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let other = FindWindowW(PANEL_CLASS, wide(&title).as_ptr());
+                if !other.is_null() {
+                    PostMessageW(other, TOOL_MSG, command_id(&args[1..]).unwrap_or(0), 0);
+                }
+                return Ok(());
+            }
+            (_guard, title)
+        };
+        #[cfg(target_os = "macos")]
+        if !native::start_instance(&root, command_id(&args[1..]).unwrap_or(0))? {
             return Ok(());
         }
-(_guard,title)
-};
-        #[cfg(target_os = "macos")]
-        if !native::start_instance(&root, command_id(&args[1..]).unwrap_or(0))? { return Ok(()); }
         records::install_crash_log(&root);
         let _runtime = paint::Runtime::start()?;
         #[cfg(windows)]
@@ -282,13 +284,17 @@ fn run() -> io::Result<()> {
         if let Some((path, release)) = pending {
             if let Err(e) = update::validate(&path, &release).and_then(|_| {
                 #[cfg(windows)]
-                {                 std::process::Command::new(&path)
-                    .args(["--silent", "--wait-for-exit", &std::process::id().to_string()])
-                    .current_dir(&root)
-                    .spawn()
-                    .map(|_| ()) }
+                {
+                    std::process::Command::new(&path)
+                        .args(["--silent", "--wait-for-exit", &std::process::id().to_string()])
+                        .current_dir(&root)
+                        .spawn()
+                        .map(|_| ())
+                }
                 #[cfg(target_os = "macos")]
-                { update::install(&path) }
+                {
+                    update::install(&path)
+                }
             }) {
                 records::log(&root, &format!("退出安装失败 {e}"));
                 error("更新未能启动，请重新检查更新");
@@ -329,7 +335,9 @@ fn animations() -> bool {
     enabled != 0
 }
 #[cfg(target_os = "macos")]
-fn animations() -> bool { native::animations_enabled() }
+fn animations() -> bool {
+    native::animations_enabled()
+}
 /// 预览优先停在选区右侧，横向取景改用上下紧凑条。采集时面板和阴影都在框外。
 fn scroll_bar(screen: Area, selection: Area, dpi: f32) -> (Area, bool, f32) {
     let right = selection.x + selection.w;
@@ -399,7 +407,9 @@ fn scroll_window(r: Area) -> HWND {
     root
 }
 #[cfg(target_os = "macos")]
-fn scroll_window(r: Area) -> HWND { native::scroll_target(r) }
+fn scroll_window(r: Area) -> HWND {
+    native::scroll_target(r)
+}
 fn scroll_frame(screen: Area, selection: Area) -> io::Result<Canvas> {
     let mut mask = Canvas::new(screen.w, screen.h)?;
     let r = selection.shifted(-screen.x, -screen.y);
@@ -468,7 +478,9 @@ fn track_leave(h: HWND) -> bool {
     unsafe { TrackMouseEvent(&mut track) != 0 }
 }
 #[cfg(target_os = "macos")]
-fn track_leave(h: HWND) -> bool { !h.is_null() }
+fn track_leave(h: HWND) -> bool {
+    !h.is_null()
+}
 fn ask_number(title: &str, n: i32, min: i32, max: i32) -> Option<i32> {
     let text = input(&format!("{title}（{min}～{max}）"), &n.to_string(), false)?;
     let v = text.trim().parse::<i32>().ok().filter(|&v| v >= min && v <= max);
@@ -1502,18 +1514,17 @@ impl App {
                 self.s.displays.get(&id).map_or(0, |v| (v.top as f32 * self.dpi).round() as i32).min(screen.h / 5);
             #[cfg(windows)]
             let hz = {
-            let mut mode: DEVMODEW = unsafe { zeroed() };
-            mode.dmSize = std::mem::size_of_val(&mode) as u16;
-            let display = wide(&id);
-            let hz = if unsafe { EnumDisplaySettingsW(display.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0
-                && mode.dmDisplayFrequency > 1
-            {
-                mode.dmDisplayFrequency.clamp(30, 165)
-            } else {
-                60
+                let mut mode: DEVMODEW = unsafe { zeroed() };
+                mode.dmSize = std::mem::size_of_val(&mode) as u16;
+                let display = wide(&id);
+                if unsafe { EnumDisplaySettingsW(display.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0
+                    && mode.dmDisplayFrequency > 1
+                {
+                    mode.dmDisplayFrequency.clamp(30, 165)
+                } else {
+                    60
+                }
             };
-hz
-};
             #[cfg(target_os = "macos")]
             let hz = native::refresh_rate(screen);
             self.frame_period = Duration::from_secs_f64(1. / f64::from(hz));
@@ -1622,21 +1633,23 @@ hz
             && animations()
         {
             // 省电模式和电池供电时不触发环境帧。只在挂架展开初期使用已有消息泵。
-#[cfg(windows)]
-{
-            use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-            let mut power: SYSTEM_POWER_STATUS = unsafe { zeroed() };
-            if unsafe { GetSystemPowerStatus(&mut power) } != 0
-                && power.ACLineStatus == 1
-                && power.SystemStatusFlag == 0
+            #[cfg(windows)]
             {
-                self.ambient_start = Some(Instant::now());
+                use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+                let mut power: SYSTEM_POWER_STATUS = unsafe { zeroed() };
+                if unsafe { GetSystemPowerStatus(&mut power) } != 0
+                    && power.ACLineStatus == 1
+                    && power.SystemStatusFlag == 0
+                {
+                    self.ambient_start = Some(Instant::now());
+                }
             }
-}
-#[cfg(target_os = "macos")]
-{
-if native::external_power() { self.ambient_start = Some(Instant::now()); }
-}
+            #[cfg(target_os = "macos")]
+            {
+                if native::external_power() {
+                    self.ambient_start = Some(Instant::now());
+                }
+            }
         }
         self.timer(CACHE, 0);
         self.paint()?;
@@ -3834,8 +3847,8 @@ if native::external_power() { self.ambient_start = Some(Instant::now()); }
                     OleUninitialize();
                     done
                 });
-                #[cfg(target_os="macos")]
-                let task=std::thread::Builder::new().name("recycle".into()).spawn(move||recycle(&path));
+                #[cfg(target_os = "macos")]
+                let task = std::thread::Builder::new().name("recycle".into()).spawn(move || recycle(&path));
                 let job = match task {
                     Ok(t) => t,
                     Err(e) => {
@@ -5260,12 +5273,12 @@ if native::external_power() { self.ambient_start = Some(Instant::now()); }
         let overlay = self.pins.iter().filter(|p| !p.preview).count();
         let conflicts = self.ui.conflicts.count_ones();
         let (working, private) = verify::memory();
-#[cfg(windows)]
+        #[cfg(windows)]
         let (gdi, user) = unsafe {
             (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS))
         };
-#[cfg(target_os = "macos")]
-let (gdi,user) = native::resource_counts();
+        #[cfg(target_os = "macos")]
+        let (gdi, user) = native::resource_counts();
         let mut timing = self.ui.frame_times.iter().copied().collect::<Vec<_>>();
         timing.sort_unstable();
         let speed = if timing.is_empty() {
@@ -5303,8 +5316,10 @@ let (gdi,user) = native::resource_counts();
             self.ui.thumbs as f64 / 1048576.,
             working as f32 / 1024.,
             private as f32 / 1024.,
-            if cfg!(windows) { "GDI" } else { "窗口" },gdi,
-            if cfg!(windows) { "USER" } else { "计时器" },user,
+            if cfg!(windows) { "GDI" } else { "窗口" },
+            gdi,
+            if cfg!(windows) { "USER" } else { "计时器" },
+            user,
             speed
         ) + &records::crash_summary(&self.root)
     }
@@ -6356,25 +6371,27 @@ let (gdi,user) = native::resource_counts();
                 }
             }
             Act::Migrate => {
-                #[cfg(target_os="macos")]
+                #[cfg(target_os = "macos")]
                 let source = {
-                    let Some(path)=select_directory("选择 Windows 1.x 的 data 资料目录") else{return Ok(())};
+                    let Some(path) = select_directory("选择 Windows 1.x 的 data 资料目录") else {
+                        return Ok(());
+                    };
                     PathBuf::from(path)
                 };
                 #[cfg(windows)]
                 let source = {
-                let base = std::env::var_os("LOCALAPPDATA")
-                    .map(PathBuf::from)
-                    .ok_or_else(|| io::Error::other("找不到本机应用数据目录"))?;
-                let mut source = base.join("ClothesRack/data");
-                if !source.join("state.json").is_file() {
-                    source = base.join("PicRope/data")
-                }
-                if !source.join("state.json").is_file() {
-                    let Some(path) = directory() else { return Ok(()) };
-                    source = PathBuf::from(path)
-                }
-                source
+                    let base = std::env::var_os("LOCALAPPDATA")
+                        .map(PathBuf::from)
+                        .ok_or_else(|| io::Error::other("找不到本机应用数据目录"))?;
+                    let mut source = base.join("ClothesRack/data");
+                    if !source.join("state.json").is_file() {
+                        source = base.join("PicRope/data")
+                    }
+                    if !source.join("state.json").is_file() {
+                        let Some(path) = directory() else { return Ok(()) };
+                        source = PathBuf::from(path)
+                    }
+                    source
                 };
                 let path = records::legacy_file(&source, "state.json")?;
                 let old = State::read(&path, true)?;
@@ -6490,7 +6507,11 @@ let (gdi,user) = native::resource_counts();
             }
             Act::Exclude => {
                 if let Some(value) = input(
-                    "排除应用 · 输入进程名，用逗号分隔，如 notepad.exe",
+                    if cfg!(windows) {
+                        "排除应用 · 输入进程名，用逗号分隔，如 notepad.exe"
+                    } else {
+                        "排除应用 · 输入应用包名，用逗号分隔，如 TextEdit.app"
+                    },
                     &self.s.clip_exclusions.join(", "),
                     false,
                 ) {
@@ -6498,6 +6519,8 @@ let (gdi,user) = native::resource_counts();
                     for v in value.split([',', '，', ';', '；', '\n']).map(str::trim).filter(|v| !v.is_empty()) {
                         let name = v.to_ascii_lowercase();
                         let name = name.strip_suffix(".exe").unwrap_or(&name);
+                        #[cfg(target_os = "macos")]
+                        let name = name.strip_suffix(".app").unwrap_or(name);
                         if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', ':', '*', '?']) {
                             return Err(io::Error::other("请填写进程名，无需路径或通配符"));
                         }
@@ -6531,22 +6554,29 @@ let (gdi,user) = native::resource_counts();
                 let signed = update::signing(&file)?;
                 #[cfg(windows)]
                 let summary = {
-                let status = if signed {
-                    "Windows 本机信任检查通过"
-                } else {
-                    "未签名 · 不能据此验证发布者身份"
+                    let status = if signed {
+                        "Windows 本机信任检查通过"
+                    } else {
+                        "未签名 · 不能据此验证发布者身份"
+                    };
+                    format!(
+                        "晾衣架 {}\r\n{status}\r\n\r\nSHA-256\r\n{}\r\n\r\n请与公开发布页同名 .sha256 附件核对。",
+                        env!("CARGO_PKG_VERSION"),
+                        update::digest(&fs::read(file)?)?
+                    )
                 };
-                format!(
-                    "晾衣架 {}\r\n{status}\r\n\r\nSHA-256\r\n{}\r\n\r\n请与公开发布页同名 .sha256 附件核对。",
-                    env!("CARGO_PKG_VERSION"),
-                    update::digest(&fs::read(file)?)?
-                )
-                };
-                #[cfg(target_os="macos")]
+                #[cfg(target_os = "macos")]
                 let summary = {
-                    let status=if signed {"证书签名完整，发布者身份请在系统中核对"} else {"本机临时签名或未签名，无法据此核实发布者"};
-                    format!("晾衣架 {} · macOS\n{status}\n\n可执行文件 SHA-256\n{}\n\n磁盘映像请另按同名校验文件核对。",
-                        env!("CARGO_PKG_VERSION"),update::digest(&fs::read(file)?)?)
+                    let status = if signed {
+                        "证书签名完整，发布者身份请在系统中核对"
+                    } else {
+                        "本机临时签名或未签名，无法据此核实发布者"
+                    };
+                    format!(
+                        "晾衣架 {} · macOS\n{status}\n\n可执行文件 SHA-256\n{}\n\n磁盘映像请另按同名校验文件核对。",
+                        env!("CARGO_PKG_VERSION"),
+                        update::digest(&fs::read(file)?)?
+                    )
                 };
                 edit_dialog("本机版本与签名", &summary, true, false, false, true);
             }
@@ -6573,9 +6603,14 @@ let (gdi,user) = native::resource_counts();
                         };
                         #[cfg(target_os = "macos")]
                         let doc = if cmd == 3 {
-                            doc.lines().filter(|line| !line.starts_with("| ---"))
-                                .map(|line| line.trim_matches('|').replace(" | ", "    ")).collect::<Vec<_>>().join("\n")
-                        } else { doc.to_owned() };
+                            doc.lines()
+                                .filter(|line| !line.starts_with("| ---"))
+                                .map(|line| line.trim_matches('|').replace(" | ", "    "))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        } else {
+                            doc.to_owned()
+                        };
                         let text = doc
                             .lines()
                             .filter(|line| !line.starts_with(['[', '!', '|']))
@@ -6598,7 +6633,11 @@ let (gdi,user) = native::resource_counts();
                 }
             }
             Act::License => {
-                let file = std::env::current_exe()?.with_file_name(if cfg!(target_os="macos") {"../Resources/LICENSE.txt"} else {"LICENSE.txt"});
+                let file = std::env::current_exe()?.with_file_name(if cfg!(target_os = "macos") {
+                    "../Resources/LICENSE.txt"
+                } else {
+                    "LICENSE.txt"
+                });
                 if file.is_file() {
                     shell(&file.to_string_lossy(), None);
                 } else {
@@ -8198,8 +8237,8 @@ let (gdi,user) = native::resource_counts();
                 }
             }
             #[cfg(target_os = "macos")]
-            Ok(Downloaded(path,release)) => {
-                self.offer_macos_update(path,release)?;
+            Ok(Downloaded(path, release)) => {
+                self.offer_macos_update(path, release)?;
             }
             #[cfg(windows)]
             Ok(Downloaded(path, release)) => {
@@ -9042,7 +9081,7 @@ let (gdi,user) = native::resource_counts();
         self.discard_qr = true;
         self.captured = true;
         self.timer(PULSE, 0);
-        if self.ed.as_ref().is_some_and(|e| e.elements && e.area.w == 0) {
+        if self.ed.as_ref().is_some_and(|e| e.needs_probe() && e.area.w == 0) {
             self.timer(SNAP, 55)
         }
         self.paint()?;
@@ -9628,6 +9667,12 @@ let (gdi,user) = native::resource_counts();
                 ed.elements = false;
                 ed.tool = 0;
                 ed.flash.clear();
+                #[cfg(target_os = "macos")]
+                {
+                    ed.region_at = None;
+                    ed.regions.clear();
+                    self.timer(SNAP, 55);
+                }
             }
             Act::Scroll if ed.drawn() || ed.editing => ed.flash = "长截图需要未标注的屏幕选区".into(),
             Act::Scroll => {
@@ -9825,28 +9870,27 @@ let (gdi,user) = native::resource_counts();
         let center = POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 };
         #[cfg(windows)]
         let ok = {
-        let hwnd = unsafe { WindowFromPoint(center) };
-        let point = ((center.y as u16 as u32) << 16 | center.x as u16 as u32) as isize;
-        let ok = unsafe {
-            let mut class = [0u16; 96];
-            let n = GetClassNameW(hwnd, class.as_mut_ptr(), 96).max(0) as usize;
-            let name = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
-            // 标准多行编辑框固定推进两行，避免系统滚轮设置为整页时失去拼接所需的重叠。
-            let (message, w, l) = if (name == "edit" || name.starts_with("richedit"))
-                && GetWindowLongPtrW(hwnd, GWL_STYLE) as i32 & ES_MULTILINE != 0
-            {
-                (windows_sys::Win32::UI::Controls::EM_LINESCROLL, 0, 2)
-            } else {
-                (WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, point)
-            };
-            !hwnd.is_null()
-                && GetAncestor(hwnd, GA_ROOT) == *target
-                && SendMessageTimeoutW(hwnd, message, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, null_mut()) != 0
+            let hwnd = unsafe { WindowFromPoint(center) };
+            let point = ((center.y as u16 as u32) << 16 | center.x as u16 as u32) as isize;
+            unsafe {
+                let mut class = [0u16; 96];
+                let n = GetClassNameW(hwnd, class.as_mut_ptr(), 96).max(0) as usize;
+                let name = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
+                // 标准多行编辑框固定推进两行，避免系统滚轮设置为整页时失去拼接所需的重叠。
+                let (message, w, l) = if (name == "edit" || name.starts_with("richedit"))
+                    && GetWindowLongPtrW(hwnd, GWL_STYLE) as i32 & ES_MULTILINE != 0
+                {
+                    (windows_sys::Win32::UI::Controls::EM_LINESCROLL, 0, 2)
+                } else {
+                    (WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, point)
+                };
+                !hwnd.is_null()
+                    && GetAncestor(hwnd, GA_ROOT) == *target
+                    && SendMessageTimeoutW(hwnd, message, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, null_mut()) != 0
+            }
         };
-ok
-};
         #[cfg(target_os = "macos")]
-        let ok = native::scroll_step(*target,center);
+        let ok = native::scroll_step(*target, center);
         if !ok {
             s.status = "自动滚动不可用，请手动滚动";
             self.scroll_auto = false;
@@ -10451,6 +10495,11 @@ ok
             if k == 9 && !ed.editing {
                 ed.elements = !ed.elements;
                 ed.region_index = 0;
+                #[cfg(target_os = "macos")]
+                if ed.scroll_pick {
+                    ed.region_at = None;
+                    ed.regions.clear();
+                }
                 self.timer(SNAP, 30);
                 return self.paint();
             }
@@ -11591,7 +11640,7 @@ ok
                         return Ok(());
                     }
                     if e.area.w == 0 || e.area.h == 0 || e.lens || e.eyedropper {
-                        if e.elements && e.area.w == 0 {
+                        if e.needs_probe() && e.area.w == 0 {
                             self.timer(SNAP, 65)
                         }
                         self.animate();
@@ -11879,7 +11928,11 @@ ok
                     self.action(if d == 1 { Act::Next } else { Act::Prev })?
                 } else if let Some(ed) = &mut self.ed {
                     if !ed.busy() {
-                        if ed.area.w == 0 && ed.elements && ed.region_at == Some(ed.pointer) && !ed.regions.is_empty() {
+                        if ed.area.w == 0
+                            && ed.needs_probe()
+                            && ed.region_at == Some(ed.pointer)
+                            && !ed.regions.is_empty()
+                        {
                             ed.region_index = (ed.region_index as i32 + d).rem_euclid(ed.regions.len() as i32) as usize;
                         } else {
                             ed.width(-d)
@@ -12670,8 +12723,8 @@ fn parse_hotkey(value: &str, state: &State, index: usize) -> io::Result<(u32, u3
             _ => return Err(io::Error::other("请使用修饰键和一个字母、数字或功能键")),
         }
     }
-    #[cfg(target_os="macos")]
-    if code == 44 || code>131 {
+    #[cfg(target_os = "macos")]
+    if code == 44 || code > 131 {
         return Err(io::Error::other("请使用字母、数字、空格或 F1 到 F20"));
     }
     if code == 0 || mask == 0 && code != 44 && !(112..=135).contains(&code) {
@@ -12822,15 +12875,15 @@ mod command_tests {
         }
         assert_eq!(parse_hotkey(" shift + ctrl + f10 ", &state, 0).unwrap(), (121, 6));
         assert_eq!(parse_hotkey("F1", &state, 0).unwrap(), (112, 0));
-        #[cfg(target_os="macos")]
+        #[cfg(target_os = "macos")]
         {
-            assert!(parse_hotkey("F24",&state,0).is_err());
-            assert_eq!(parse_hotkey("Cmd+Option+F20",&state,0).unwrap(),(131,3));
+            assert!(parse_hotkey("F24", &state, 0).is_err());
+            assert_eq!(parse_hotkey("Cmd+Option+F20", &state, 0).unwrap(), (131, 3));
         }
         assert_eq!(parse_hotkey("Ctrl+Alt+Space", &state, 2).unwrap(), (32, 3));
         state.set_hotkey(3, (0, 0));
         assert_eq!(parse_hotkey("Ctrl+Alt+V", &state, 4).unwrap(), (86, 3));
-        for binding in [(112, 0), (83, 3), (81, 6), (if cfg!(windows){135}else{131}, 9)] {
+        for binding in [(112, 0), (83, 3), (81, 6), (if cfg!(windows) { 135 } else { 131 }, 9)] {
             let label = desk::key_label(binding.0, binding.1);
             assert_eq!(parse_hotkey(&label, &state, 1).unwrap(), binding)
         }

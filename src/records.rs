@@ -30,13 +30,13 @@ pub fn root(portable: bool) -> io::Result<PathBuf> {
     fs::create_dir_all(path.join("Captures"))?;
     Ok(path)
 }
-#[cfg(target_os="macos")]
-pub(crate) use crate::macos::{portable,root,recognize};
-fn is_link(path: &Path) -> io::Result<bool> {
-#[cfg(windows)]
-    use std::os::windows::fs::MetadataExt;
 #[cfg(target_os = "macos")]
-use crate::macos::MetadataExt;
+pub(crate) use crate::macos::{portable, recognize, root};
+fn is_link(path: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    use crate::macos::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
     Ok(fs::symlink_metadata(path)?.file_attributes() & 0x400 != 0)
 }
 /// 崩溃时仅记版本、时刻、模块和源码行号，绝不保存输入、堆栈参数或错误正文。
@@ -110,10 +110,10 @@ pub fn crash_summary(root: &Path) -> String {
 }
 /// 1.x 迁移只拷贝指定数据目录中的普通文件，拒绝目录联接和越界引用。
 pub fn legacy_file(dir: &Path, name: &str) -> io::Result<PathBuf> {
-#[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    use crate::macos::MetadataExt;
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
-#[cfg(target_os = "macos")]
-use crate::macos::MetadataExt;
     if name.is_empty() || name.contains(['/', '\\', ':']) || matches!(name, "." | "..") {
         return Err(io::Error::other("旧版文件名无效"));
     }
@@ -136,9 +136,9 @@ pub fn copy_legacy_images(source: &Path, archive: &Path, state: &mut State) -> i
         let p = Path::new(path);
         // 将旧 Windows 盘符视作来源标识，只允许从用户选择的 Captures 目录按单个文件名复制。
         #[cfg(target_os = "macos")]
-        let windows_name = path.rsplit_once('\\').filter(|(dir,_)| dir.ends_with("\\Captures")).map(|(_,file)|file);
+        let windows_name = path.rsplit_once('\\').filter(|(dir, _)| dir.ends_with("\\Captures")).map(|(_, file)| file);
         #[cfg(windows)]
-        let windows_name:Option<&str>=None;
+        let windows_name: Option<&str> = None;
         if p.parent() != Some(captures.as_path()) && windows_name.is_none() || !is_image(path) {
             return Ok(());
         }
@@ -146,7 +146,9 @@ pub fn copy_legacy_images(source: &Path, archive: &Path, state: &mut State) -> i
             *path = replacement.clone();
             return Ok(());
         }
-        let name = windows_name.or_else(|| p.file_name().and_then(|v| v.to_str())).ok_or_else(|| io::Error::other("旧版图片路径无效"))?;
+        let name = windows_name
+            .or_else(|| p.file_name().and_then(|v| v.to_str()))
+            .ok_or_else(|| io::Error::other("旧版图片路径无效"))?;
         let from = legacy_file(&captures, name)?;
         let dest = copies.join(name);
         if !dest.exists() {
@@ -189,10 +191,10 @@ pub(crate) fn visit_data(
     root: &Path,
     mut visit: impl FnMut(usize, &Path, &fs::Metadata) -> io::Result<()>,
 ) -> io::Result<[u64; 6]> {
-#[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    use crate::macos::MetadataExt;
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
-#[cfg(target_os = "macos")]
-use crate::macos::MetadataExt;
     let mut total = [0; 6];
     let mut dirs = vec![(root.to_owned(), 5usize)];
     while let Some((dir, group)) = dirs.pop() {
@@ -297,35 +299,36 @@ pub fn recognize_selection(pixels: Vec<u32>, w: i32, h: i32, table: bool) -> io:
     if w <= 0 || h <= 0 || w > 4096 || h > 4096 || pixels.len() != (w * h) as usize {
         return Err(io::Error::other("识别选区无效"));
     }
-#[cfg(windows)]
-let lines = {
-    use std::{
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
+    #[cfg(windows)]
+    let lines = {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("找不到 Windows 目录"))?;
+        let mut child = Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../tools/ocr.ps1")])
+            .env("CLOTHESRACK_OCR_WIDTH", w.to_string())
+            .env("CLOTHESRACK_OCR_HEIGHT", h.to_string())
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Windows 为小端，画布内存原生就是 WinRT 需要的预乘 BGRA。
+        let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
+        let written = child.stdin.take().unwrap().write_all(bytes);
+        drop(pixels);
+        let output = child.wait_with_output()?;
+        if !output.status.success() || written.is_err() || output.stdout.len() > 16 * 1024 * 1024 {
+            return Err(io::Error::other("本机选区识别失败，请检查 Windows 文字识别语言包"));
+        }
+        let lines: Vec<Line> = serde_json::from_slice(&output.stdout).map_err(|_| io::Error::other("识别结果无效"))?;
+        lines
     };
-    let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("找不到 Windows 目录"))?;
-    let mut child = Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../tools/ocr.ps1")])
-        .env("CLOTHESRACK_OCR_WIDTH", w.to_string())
-        .env("CLOTHESRACK_OCR_HEIGHT", h.to_string())
-        .creation_flags(0x08000000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // Windows 为小端，画布内存原生就是 WinRT 需要的预乘 BGRA。
-    let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
-    let written = child.stdin.take().unwrap().write_all(bytes);
-    drop(pixels);
-    let output = child.wait_with_output()?;
-    if !output.status.success() || written.is_err() || output.stdout.len() > 16 * 1024 * 1024 {
-        return Err(io::Error::other("本机选区识别失败，请检查 Windows 文字识别语言包"));
-    }
-    let lines: Vec<Line> = serde_json::from_slice(&output.stdout).map_err(|_| io::Error::other("识别结果无效"))?;
-lines
-};
-#[cfg(target_os="macos")]
-let lines:Vec<Line> = serde_json::from_slice(&crate::macos::ocr(&pixels,w,h)?).map_err(|_| io::Error::other("本机 OCR 数据无效"))?;
+    #[cfg(target_os = "macos")]
+    let lines: Vec<Line> = serde_json::from_slice(&crate::macos::ocr(&pixels, w, h)?)
+        .map_err(|_| io::Error::other("本机 OCR 数据无效"))?;
     let raw = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\r\n");
     let mut words: Vec<_> = lines.into_iter().flat_map(|l| l.words).collect();
     words.retain(|v| v.w > 0 && v.h > 0 && v.x >= 0 && v.y >= 0 && v.x < w && v.y < h && v.w <= w && v.h <= h);
@@ -574,24 +577,24 @@ pub fn store_png_in(dir: &Path, png: &[u8]) -> io::Result<String> {
     drop(f);
     // Windows 用不覆盖的移动提交；外部目录中重名时不能替换用户原件。
     if let Err(e) = result.and_then(|_| {
-#[cfg(windows)]
-{
-        let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::MoveFileW(
-                crate::model::wide(&temp.to_string_lossy()).as_ptr(),
-                crate::model::wide(&p.to_string_lossy()).as_ptr(),
-            )
-        };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        #[cfg(windows)]
+        {
+            let ok = unsafe {
+                windows_sys::Win32::Storage::FileSystem::MoveFileW(
+                    crate::model::wide(&temp.to_string_lossy()).as_ptr(),
+                    crate::model::wide(&p.to_string_lossy()).as_ptr(),
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
-}
-#[cfg(target_os = "macos")]
-{
-crate::macos::move_new(&temp,&p)
-}
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::move_new(&temp, &p)
+        }
     }) {
         let _ = fs::remove_file(&temp);
         return Err(e);
@@ -632,10 +635,10 @@ pub fn load(root: &Path) -> io::Result<State> {
 }
 /// 仅识别本程序创建的日期文件，遇到目录联接或符号链接拒绝写入及清理。
 pub fn snapshots(root: &Path) -> io::Result<Vec<PathBuf>> {
-#[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    use crate::macos::MetadataExt;
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
-#[cfg(target_os = "macos")]
-use crate::macos::MetadataExt;
     let dir = root.join("Backups");
     if !dir.try_exists()? {
         return Ok(vec![]);

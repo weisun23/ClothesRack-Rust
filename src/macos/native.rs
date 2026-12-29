@@ -95,7 +95,7 @@ extern "C" {
     fn cr_screen(x: i32, y: i32, work: bool, scale: *mut f32, id: *mut u32, hz: *mut u32) -> Area;
     fn cr_display(n: usize, area: *mut Area, id: *mut u32) -> bool;
     fn cr_candidates(screen: Area) -> Bytes;
-    fn cr_regions(window: usize, screen: Area, x: i32, y: i32) -> Bytes;
+    fn cr_regions(window: usize, screen: Area, x: i32, y: i32, scroll: bool) -> Bytes;
     fn cr_target(area: Area) -> HWND;
     fn cr_scroll(h: HWND, x: i32, y: i32) -> bool;
     fn cr_menu() -> HMENU;
@@ -238,27 +238,18 @@ pub fn candidates(screen: Area) -> Vec<(HWND, Area)> {
         unsafe { cr_candidates(screen) }.take().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
     rows.into_iter().map(|(h, x, y, w, height)| (h as HWND, rect(x, y, w, height))).collect()
 }
-pub fn accessible_regions(id: usize, screen: Area, (x, y): (i32, i32), parent: Area) -> Vec<Area> {
-    let rows: Vec<[i32; 4]> = unsafe { cr_regions(id, screen, x, y) }
+pub fn accessible_regions(id: usize, screen: Area, (x, y): (i32, i32), parent: Area, scroll: bool) -> Vec<Area> {
+    let rows: Vec<[i32; 4]> = unsafe { cr_regions(id, screen, x, y, scroll) }
         .take()
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_default();
     rows.into_iter()
         .filter_map(|[a, b, w, h]| {
             let r = rect(a, b, w, h);
-            (w >= 6 && h >= 6 && parent.hit(a, b) && parent.hit(a + w - 1, b + h - 1) && r.hit(x, y)).then_some(r)
+            let fits = if scroll { w >= 128 && h >= 120 } else { w >= 6 && h >= 6 };
+            (fits && parent.hit(a, b) && parent.hit(a + w - 1, b + h - 1) && r.hit(x, y)).then_some(r)
         })
         .collect()
-}
-pub fn child_bounds(h: HWND, s: Area, point: (i32, i32), parent: Area, scroll: bool) -> Area {
-    if scroll && !h.is_null() {
-        return accessible_regions(h as usize, s, point, parent)
-            .into_iter()
-            .filter(|r| r.w > 100 && r.h > 100)
-            .max_by_key(|r| r.w * r.h)
-            .unwrap_or(parent);
-    }
-    parent
 }
 pub fn scroll_target(r: Area) -> HWND {
     unsafe { cr_target(r) }
@@ -586,6 +577,16 @@ pub fn verify_menu(h: HWND, open: impl FnOnce() -> io::Result<()>) -> io::Result
         cr_select_first(null_mut());
     }
     result
+}
+/// 检查 AppKit 面板的真实层级、最小化和窗口切换行为。
+pub fn panel_status(h: HWND, panel: bool) -> bool {
+    unsafe { cr_combo(h, if panel { 5 } else { 6 }) }
+}
+pub fn verify_color_key(h: HWND, shift: bool) -> bool {
+    extern "C" {
+        fn cr_verify_color_key(h: HWND, shift: bool) -> bool;
+    }
+    unsafe { cr_verify_color_key(h, shift) }
 }
 pub fn verify_hotkey() -> bool {
     extern "C" {

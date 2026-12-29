@@ -630,7 +630,9 @@ fn chinese(text: &str, traditional: bool) -> io::Result<String> {
     Ok(String::from_utf16_lossy(&buf))
 }
 #[cfg(target_os = "macos")]
-fn chinese(text:&str, traditional:bool)->io::Result<String> {crate::macos::chinese(text,traditional)}
+fn chinese(text: &str, traditional: bool) -> io::Result<String> {
+    crate::macos::chinese(text, traditional)
+}
 fn replace_rules(text: &str, rules: &str, m: usize) -> io::Result<String> {
     let mut v = text.to_string();
     let mut report = String::new();

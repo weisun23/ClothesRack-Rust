@@ -70,6 +70,27 @@ pub fn run() -> io::Result<()> {
     match std::env::args().nth(2).as_deref() {
         Some("--clipboard-test") => {
             app.save()?;
+            let mut source = Canvas::new(800, 600)?;
+            source.clear(0xff125abc);
+            let mut ed = Editor::new(source, false);
+            ed.pointer = (125, 202);
+            app.show_editor(ed, rect(0, 0, 800, 600), 1.)?;
+            for (shift, expected) in [(false, "#125ABC"), (true, "rgb(18, 90, 188)")] {
+                assert_ok(native::verify_color_key(app.h, shift), "画布未收到按键")?;
+                pump(&mut app, 90)?;
+                assert_ok(
+                    plain_text().as_deref() == Some(expected)
+                        && app
+                            .ed
+                            .as_ref()
+                            .and_then(|e| e.picked.as_ref())
+                            .is_some_and(|(_, s, ok)| *ok && s == expected),
+                    "按键取色、剪贴板和提示不一致",
+                )?;
+            }
+            app.close();
+            assert_ok(plain_text().as_deref() == Some("rgb(18, 90, 188)"), "退出后丢失色值")?;
+            writeln!(report, "通过 画布的 C 与 Shift+C、提示、独立粘贴板及退出后读取")?;
             tools::verify_clip(&mut app, || plain_text().unwrap_or_default())?;
             return writeln!(report, "通过 剪贴板编辑页私有粘贴板、仅保存、保存并复制、二维码、组合试运行和后台切换");
         }
@@ -156,6 +177,7 @@ pub fn run() -> io::Result<()> {
     writeln!(report, "通过 独立粘贴板文字、图片像素和多文件回读")?;
     match std::env::args().nth(2).as_deref() {
         Some("--panel-test") => {
+            verify_search_storage(&mut app, &root, &mut report)?;
             verify_navigation(&mut app, &mut report)?;
             app.open(Page::Themes)?;
             return verify_gallery(&mut app, &root, &mut report);
@@ -188,7 +210,9 @@ fn smoke(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
         (Page::Search, "搜索"),
         (Page::Scenes, "工作场景"),
     ] {
+        writeln!(report, "检查面板 {label}")?;
         app.open(page)?;
+        pump(app, 75)?;
         settle_thumbs(app)?;
         app.paint()?;
         plus::snap(app, label)?;
@@ -198,6 +222,10 @@ fn smoke(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
     app.timer(PULSE, 0);
     settle_thumbs(app)?;
     for i in 0..MATERIALS.len() {
+        if i % 12 == 0 {
+            writeln!(report, "检查挂架主题 {i}")?;
+            pump(app, 16)?;
+        }
         app.s.theme = i;
         app.paint()?;
         if i == model::SPRING {

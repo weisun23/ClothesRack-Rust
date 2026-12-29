@@ -2,6 +2,10 @@
 
 use super::*;
 use crate::files::ordinary;
+#[cfg(target_os = "macos")]
+use crate::macos::{check_attachment, interfaces};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::time::SystemTime;
 use std::{
     io::{Read, Write},
@@ -14,10 +18,6 @@ use std::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, FILE_SHARE_READ};
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
-#[cfg(target_os="macos")]
-use crate::macos::{interfaces,check_attachment};
 type Local = (Ipv4Addr, Ipv4Addr);
 type Manifest = Vec<(String, u64)>;
 const BLOCK: usize = 48 * 1024;
@@ -126,7 +126,9 @@ fn local_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 #[cfg(target_os = "macos")]
-fn local_path(path:&Path)->io::Result<()> {crate::files::local_entry(path).map(|_|())}
+fn local_path(path: &Path) -> io::Result<()> {
+    crate::files::local_entry(path).map(|_| ())
+}
 
 /// 清单与最后修改时间在同一次文件检查中取得，时间只在本机比对，绝不传给对方。
 fn manifest(paths: &[PathBuf]) -> io::Result<(Manifest, Vec<SystemTime>)> {
@@ -410,16 +412,19 @@ fn receive(pipe: &mut Pipe, base: &Path, list: &Manifest, control: &Control) -> 
     if !ordinary(base)?.is_dir() {
         return Err(problem("接收位置不是文件夹"));
     }
-#[cfg(windows)]
-let available={    let mut available = 0;
-    if unsafe { GetDiskFreeSpaceExW(wide(&base.to_string_lossy()).as_ptr(), &mut available, null_mut(), null_mut()) }
-        == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-available};
-#[cfg(target_os="macos")]
-let available=crate::macos::space(base)?;
+    #[cfg(windows)]
+    let available = {
+        let mut available = 0;
+        if unsafe {
+            GetDiskFreeSpaceExW(wide(&base.to_string_lossy()).as_ptr(), &mut available, null_mut(), null_mut())
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        available
+    };
+    #[cfg(target_os = "macos")]
+    let available = crate::macos::space(base)?;
     if available < total + 8 * 1024 * 1024 {
         return Err(problem("保存位置空间不足"));
     }
@@ -436,9 +441,9 @@ let available=crate::macos::space(base)?;
             control.check()?;
             local_path(&stage)?;
             let temp = stage.join(format!(".rack-{id}-{i}.part"));
-#[cfg(windows)]
+            #[cfg(windows)]
             let mut file = fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&temp)?;
-#[cfg(target_os = "macos")]
+            #[cfg(target_os = "macos")]
             let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
             created.push(temp);
             let mut left = *size;
@@ -533,9 +538,9 @@ fn exchange(
         for ((path, (_, size)), stamp) in paths.iter().zip(&list).zip(&times) {
             state.check()?;
             local_path(path)?;
-#[cfg(windows)]
+            #[cfg(windows)]
             let mut source = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
-#[cfg(target_os = "macos")]
+            #[cfg(target_os = "macos")]
             let mut source = fs::OpenOptions::new().read(true).open(path)?;
             let meta = source.metadata()?;
             if !meta.is_file() || meta.len() != *size || meta.modified()? != *stamp {

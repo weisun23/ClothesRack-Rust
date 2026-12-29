@@ -18,25 +18,27 @@ static NSString *lockName;
 static int instanceLock = -1;
 static NSUInteger lastFlags;
 static BOOL polling;
-static BOOL verifyCommand;
-// AppKit 的激活是异步的。在系统完成切换前保留目标窗口的真实第一响应者，离开应用时立即失效。
-static __weak NSWindow *focusRequest;
-static double requestedAt;
+// 按下时保存修饰键，避免主线程绘图期间用户已经松键，导致复制被误判为取色。
+static uint32_t keyModifiers;
+// 切换应用是异步的。通过主窗口和第一响应者维护当前编辑目标，在真正失焦时立即清除。
+// 有些面板只收到应用激活通知，没有重复的窗口通知。控制器只根据最新状态更新预览。
+static __weak NSWindow *requestedWindow;
 static NSWindow *CRKeyboardWindow(void) {
     NSWindow *p = NSApp.keyWindow;
-    if (p) return p;
-    p = focusRequest;
-    if (p.visible && !p.miniaturized && CACurrentMediaTime() - requestedAt < 0.75) return p;
-    return nil;
+    if (p && p.visible && !p.miniaturized) return p;
+    p = requestedWindow;
+    return p.visible && !p.miniaturized ? p : nil;
 }
 static void CRActivate(NSWindow *p) {
     if (!p.canBecomeKeyWindow) return;
-    focusRequest = p;
-    requestedAt = CACurrentMediaTime();
+    NSWindow *previous = CRKeyboardWindow();
+    requestedWindow = p;
     if (!NSApp.active) [NSApp activate];
     [p makeMainWindow];
     [p makeKeyAndOrderFront:nil];
-    if (!p.keyWindow && NSApp.active) [p makeKeyWindow];
+    if (!p.keyWindow) [p makeKeyWindow];
+    if (previous && previous != p) cr_send(CRHandle(previous), CRInactive, 0, (intptr_t)CRHandle(p));
+    cr_send(CRHandle(p), CRActive, 0, 0);
 }
 // 录制线程只读取控制条的可见性，不跨线程访问 NSWindow 或等待主线程结束录制。
 static NSMutableSet<NSValue *> *visibleWindows;
@@ -125,7 +127,7 @@ bool cr_pop(void *h, uint32_t kind, CREvent *out) {
         CREvent event = Data(pending[i]);
         if ((!h || event.h == (uintptr_t)h) && (!kind || event.kind == kind)) {
             *out = event;
-            if (CRTesting) verifyCommand = (event.flags & 1) != 0;
+            if (!kind) keyModifiers = event.flags;
             [pending removeObjectAtIndex:i];
             return true;
         }
@@ -214,7 +216,7 @@ bool cr_event(CREvent *out, double wait) {
     return false;
 }
 void cr_pump_done(void) {
-    verifyCommand = NO;
+    keyModifiers = 0;
     CRDrainMenuPool();
 }
 bool CRCallOnMainAndWait(dispatch_semaphore_t signal, double seconds) {
@@ -295,13 +297,16 @@ int32_t cr_singleton(const char *root, size_t action) {
     }
 }
 - (void)applicationDidBecomeActive:(NSNotification *)n {
-    NSWindow *p = focusRequest;
-    if (p.visible && !p.miniaturized && CACurrentMediaTime() - requestedAt < 0.75) [p makeKeyWindow];
+    NSWindow *p = requestedWindow;
+    if (p.visible && !p.miniaturized) {
+        [p makeKeyWindow];
+        cr_send(CRHandle(p), CRActive, 0, 0);
+    }
 }
 - (void)applicationDidResignActive:(NSNotification *)note {
-    NSWindow *lost = focusRequest;
-    focusRequest = nil;
-    if (lost && !lost.keyWindow) cr_send(CRHandle(lost), CRInactive, 0, 0);
+    NSWindow *lost = requestedWindow;
+    requestedWindow = nil;
+    if (lost) cr_send(CRHandle(lost), CRInactive, 0, 0);
     if (capture) {
         cr_send(capture, CRCancel, 0, 0);
         capture = NULL;
@@ -479,16 +484,39 @@ bool cr_key(void *h, int32_t ident, uint32_t flags, uint32_t key) {
     bindings[@(counter)] = b;
     return true;
 }
+// 通过窗口的真实 keyDown 路径验证 C 键，只允许验收进程在本应用画布上调用。
+bool cr_verify_color_key(void *h, bool shift) {
+    NSWindow *panel = CRWindowForHandle(h);
+    if (!CRTesting || !panel || !panel.visible || ![panel.contentView isKindOfClass:CRSurface.class]) return false;
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                      location:NSZeroPoint
+                                 modifierFlags:shift ? NSEventModifierFlagShift : 0
+                                     timestamp:NSProcessInfo.processInfo.systemUptime
+                                  windowNumber:panel.windowNumber
+                                       context:nil
+                                    characters:shift ? @"C" : @"c"
+                   charactersIgnoringModifiers:@"c"
+                                     isARepeat:NO
+                                       keyCode:8];
+    [panel.contentView keyDown:event];
+    return event != nil;
+}
 bool cr_verify_key(void *h, size_t key, bool command) {
     id obj = CRObject(h);
     if (!CRTesting || ![obj isKindOfClass:NSTextView.class]) return false;
     if (key == 13 && !command) [obj insertNewline:nil];
     else
-        CRQueue((CREvent){(uintptr_t)h, CRKeyDown, key, 1, 0, 0, command ? 1u : 0u});
+        CRQueue((CREvent){(uintptr_t)h, CRKeyDown, key, 1, 0, 0, command ? 17u : 16u});
     return true;
 }
 bool cr_state(int32_t key) {
-    if (CRTesting) return key == 17 && verifyCommand;
+    if (NSThread.isMainThread && (keyModifiers & 16)) {
+        if (key == 17) return keyModifiers & 1;
+        if (key == 16) return (keyModifiers & 2) != 0;
+        if (key == 18) return (keyModifiers & 4) != 0;
+        if (key == 91 || key == 92) return (keyModifiers & 8) != 0;
+    }
+    if (CRTesting) return false;
     CGEventSourceStateID state = kCGEventSourceStateCombinedSessionState;
     switch (key) {
         case 1:
@@ -515,7 +543,11 @@ bool cr_state(int32_t key) {
 void CRKeyEvent(id target, NSEvent *event, uint32_t kind) {
     uint32_t key = CRVirtualKey(event.keyCode);
     if (!key) return;
-    cr_send(CRHandle(target), kind, key, event.isARepeat ? (1u << 30) : 0);
+    NSEventModifierFlags mods = event.modifierFlags;
+    uint32_t flags = 16u | ((mods & NSEventModifierFlagCommand) ? 1u : 0) |
+                     ((mods & NSEventModifierFlagShift) ? 2u : 0) | ((mods & NSEventModifierFlagOption) ? 4u : 0) |
+                     ((mods & NSEventModifierFlagControl) ? 8u : 0);
+    CRQueue((CREvent){(uintptr_t)CRHandle(target), kind, key, event.isARepeat ? (1u << 30) : 0, 0, 0, flags});
 }
 static intptr_t Pack(int x, int y) {
     return (uint16_t)x | ((uint32_t)(uint16_t)y << 16);
@@ -578,14 +610,10 @@ static intptr_t Pack(int x, int y) {
             y = pos.y;
         }
     }
-    if (kind == CRDown || kind == CRDouble || kind == CRRightDown) {
-        if (p.canBecomeKeyWindow) {
-            if (!p.keyWindow) {
-                [NSApp activate];
-                [p makeKeyAndOrderFront:nil];
-            }
-            [p makeFirstResponder:self];
-        }
+    if ((kind == CRDown || kind == CRDouble || kind == CRRightDown) && p.canBecomeKeyWindow) {
+        if (!p.keyWindow) CRActivate(p);
+        // 随手记的标题栏和缩放边缘不应接管编辑器焦点，更不能破坏已选的正文。
+        if (p.kind != 2) [p makeFirstResponder:self];
     }
     if (e.type == NSEventTypeLeftMouseDragged || e.type == NSEventTypeRightMouseDragged) CRListenDrag(self, e);
     CRQueue((CREvent){(uintptr_t)CRHandle(p), kind, flags, Pack(x, y), pos.x, pos.y});
@@ -671,10 +699,11 @@ static intptr_t Pack(int x, int y) {
     [self windowShouldClose:self];
 }
 - (void)windowDidResignKey:(NSNotification *)n {
+    if (requestedWindow == self) requestedWindow = nil;
     cr_send(CRHandle(self), CRInactive, 0, (intptr_t)CRHandle(NSApp.keyWindow));
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
-    focusRequest = nil;
+    requestedWindow = self;
     cr_send(CRHandle(self), CRActive, 0, 0);
 }
 - (void)windowDidResize:(NSNotification *)n {
@@ -731,6 +760,7 @@ void *cr_window(const char *label, CRRect r, uint32_t style, int32_t kind) {
     NSUInteger mask = kind == 1 ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                       NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                 : NSWindowStyleMaskBorderless;
+    if (!CRMainWindow && !kind) mask |= NSWindowStyleMaskMiniaturizable;
     if (style & 0x08000000) mask |= NSWindowStyleMaskNonactivatingPanel;
     CRPanel *p = [[CRPanel alloc] initWithContentRect:CRWindowRect(r)
                                             styleMask:mask
@@ -794,6 +824,7 @@ void cr_dispose(void *h) {
     p.delegate = nil;
     [p orderOut:nil];
     [p close];
+    if (requestedWindow == p) requestedWindow = nil;
     CRForget(h);
     UpdateDock();
 }
@@ -806,6 +837,7 @@ void cr_show(void *h, int32_t mode) {
     CRPanel *p = CRObject(h);
     if (!p) return;
     if (!mode) {
+        if (requestedWindow == p) requestedWindow = nil;
         [p orderOut:nil];
         RememberVisible(p);
         UpdateDock();
@@ -865,7 +897,8 @@ void cr_set(void *h, int32_t op, intptr_t v) {
             UpdateDock();
             break;
         case 3:
-            [p makeFirstResponder:field ? CRObject(h) : p.contentView];
+            if (p.firstResponder != (field ? CRObject(h) : p.contentView))
+                [p makeFirstResponder:field ? CRObject(h) : p.contentView];
             break;
         case 4:
             CRActivate(p);
@@ -1075,6 +1108,16 @@ bool cr_combo(void *h, int32_t op) {
                 NSAppearanceName matched = [NSApp.effectiveAppearance
                     bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
                 return [matched isEqualToString:NSAppearanceNameDarkAqua];
+            }
+            case 5:
+            case 6: {
+                CRPanel *p = (CRPanel *)CRWindowForHandle(h);
+                if (!p || !p.visible) return false;
+                BOOL skip = (p.collectionBehavior & NSWindowCollectionBehaviorIgnoresCycle) != 0;
+                if (op == 6) return !p.taskbar && skip;
+                return p.taskbar && !skip && p.level == NSNormalWindowLevel &&
+                       (p.styleMask & NSWindowStyleMaskMiniaturizable) &&
+                       NSApp.activationPolicy == NSApplicationActivationPolicyRegular;
             }
             case 4: {
                 id obj = CRObject(h);

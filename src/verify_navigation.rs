@@ -1,3 +1,251 @@
+/// 用隔离桌面实际窗口的坐标与各自渲染的画布生成对照图，不采集用户桌面和输入。
+fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    let initial = app.s.clone();
+    let (work, dpi) = monitor(true);
+    let side_shot = |app: &mut App, name: &str| -> io::Result<()> {
+        let a = pos(app.h);
+        let pin = app.pins.iter_mut().find(|p| p.side.is_some()).ok_or_else(|| io::Error::other("未显示列表侧预览"))?;
+        let path = root.join("侧栏预览画布.png");
+        pin.render(false, Some(&path))?;
+        let b = pos(pin.hwnd);
+        assert_ok(
+            a == app.area && (b.x + b.w <= a.x || a.x + a.w <= b.x || b.y + b.h <= a.y || a.y + a.h <= b.y),
+            "图片预览遮挡主窗口或移动了列表",
+        )?;
+        assert_ok(
+            work.hit(b.x, b.y)
+                && work.hit(b.x + b.w - 1, b.y + b.h - 1)
+                && b.w <= work.w * 35 / 100
+                && b.h <= work.h * 44 / 100,
+            "预览超出工作区或尺寸上限",
+        )?;
+        let shot = Canvas::load(&path.to_string_lossy(), 8192)?;
+        let mut c = Canvas::new(work.w, work.h)?;
+        c.clear(if pin.dark { 0xff0d1422 } else { 0xffe7eef6 });
+        c.overlay(app.frame.as_ref().unwrap(), a.x - work.x, a.y - work.y);
+        c.overlay(&shot, b.x - work.x, b.y - work.y);
+        c.save(&root.join(format!("{name}.png")))
+    };
+    let hover = |app: &mut App, i| -> io::Result<()> {
+        let row =
+            app.ui.hits.iter().find(|(_, a)| *a == Act::Entry(i)).ok_or_else(|| io::Error::other("缺少搜索行"))?.0;
+        app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, row.x + 70, row.y + 18)?;
+        assert_ok(app.ui.hot == Act::Entry(i), "搜索行鼠标悬停未命中")?;
+        // 不移动实际鼠标。以命中区域内部的合成坐标调用同一悬停判断。
+        let r = app.search_row().ok_or_else(|| io::Error::other("缺少可见搜索目标"))?;
+        app.timer(HOVER, 0);
+        app.list_hover(r.x + r.w / 2, r.y + r.h / 2)
+    };
+    let settle = |app: &mut App| -> io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(6);
+        while app.preview_task.is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(4));
+            app.poll_preview()?;
+        }
+        assert_ok(app.preview_task.is_none(), "搜索悬停解码超时")
+    };
+    app.s.positions.clear();
+    app.s.hover = true;
+    app.s.auto_hang = false;
+    app.open(Page::Search)?;
+    app.timer(PULSE, 0);
+    settle_thumbs(app)?;
+    unsafe {
+        SetActiveWindow(app.h);
+    }
+    hover(app, 2)?;
+    settle(app)?;
+    if app.search_slot().is_some() {
+        side_shot(app, "搜索默认预览")?;
+    }
+    app.stop_hover();
+    app.close();
+    app.s.panel_zoom = 85;
+    app.s.positions.insert("panel".into(), [work.x + 30, work.y + 36]);
+    app.open(Page::Search)?;
+    app.timer(PULSE, 0);
+    settle_thumbs(app)?;
+    unsafe {
+        SetActiveWindow(app.h);
+    }
+    #[cfg(windows)]
+    let style = |h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 };
+    #[cfg(windows)]
+    assert_ok(
+        style(app.h) & (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) == WS_EX_APPWINDOW
+            && unsafe { GetWindow(app.h, GW_OWNER).is_null() },
+        "搜索窗口没有普通任务栏样式",
+    )?;
+    #[cfg(target_os = "macos")]
+    assert_ok(native::panel_status(app.h, true), "搜索面板未加入窗口切换或意外置顶")?;
+    let fixed = app.area;
+    hover(app, 1)?;
+    settle(app)?;
+    side_shot(app, "搜索侧边预览")?;
+    let card = pos(app.pins[0].hwnd);
+    let row = app.search_row().unwrap();
+    assert_ok(
+        app.over_search_preview(card.x + card.w / 2, card.y + card.h / 2)
+            && !app.over_search_preview(row.x + 60, row.y + row.h + 4),
+        "预览区域边界错误",
+    )?;
+    if card.x > app.area.x + app.area.w {
+        app.hovered_since = Instant::now();
+        assert_ok(app.over_search_preview(card.x - 2, row.y + row.h / 2), "预览与列表间不能平移鼠标")?;
+        app.hovered_since -= Duration::from_millis(200);
+        assert_ok(!app.over_search_preview(card.x - 2, row.y + row.h / 2), "停留在列表外仍显示预览")?;
+    }
+    hover(app, 2)?;
+    assert_ok(app.pins.is_empty() && app.area == fixed, "切换结果时旧预览没有立即关闭")?;
+    hover(app, 3)?;
+    settle(app)?;
+    assert_ok(app.pins.len() == 1 && app.pins[0].item.as_ref() == app.ui.list.get(3), "过期解码覆盖最新搜索结果")?;
+    app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, 228, 138)?;
+    assert_ok(app.pins.is_empty() && app.preview_wanted.is_none(), "移出搜索结果后未立即隐藏")?;
+    hover(app, 4)?;
+    app.event(&MSG { hwnd: app.h, message: PANEL_DEACTIVATED, ..unsafe { zeroed() } })?;
+    settle(app)?;
+    assert_ok(app.pins.is_empty() && app.ui.hot == Act::None, "失焦后迟到的预览又显示")?;
+    hover(app, 1)?;
+    settle(app)?;
+    app.s.images.swap(0, 1);
+    app.change()?;
+    assert_ok(app.ui.hot == Act::None && app.pins.is_empty(), "后台调整搜索顺序后仍显示原位置的预览")?;
+    app.s.images.swap(0, 1);
+    app.change()?;
+    app.s.appearance = 1;
+    app.layout(Some([work.x + work.w - fixed.w - 18, fixed.y]), false);
+    app.paint()?;
+    hover(app, 2)?;
+    settle(app)?;
+    side_shot(app, "搜索靠右左侧预览")?;
+    assert_ok(pos(app.pins[0].hwnd).x < app.area.x, "主窗靠右时没有优先使用左侧")?;
+    let row = app.search_row().unwrap();
+    let mid = ((row.y + row.h / 2 - app.area.y) as f32 / app.dpi).round() as i32;
+    for x in [221, 193, 115, 23, 11] {
+        app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, x, mid)?;
+        assert_ok(app.pins.iter().any(|p| p.side.is_some()), "移向左侧预览时侧栏提前关闭了预览")?;
+    }
+    let original = Canvas::load(app.pins[0].item.as_ref().unwrap().path(), 32768)?;
+    app.pin_action(0, Act::Lock)?;
+    plus::files_ready(app)?;
+    app.stop_hover();
+    assert_ok(
+        app.pins[0].side.is_none() && !app.pins[0].preview && app.pins[0].img.pixels() == original.pixels(),
+        "侧预览固定后原图丢失",
+    )?;
+    app.pins.clear();
+    app.save_pins();
+    app.s.appearance = 0;
+    app.action(Act::Find)?;
+    app.timer(PULSE, 0);
+    unsafe {
+        SetActiveWindow(app.search_field.unwrap().0);
+    }
+    #[cfg(windows)]
+    assert_ok(style(app.h) & (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW) == WS_EX_TOOLWINDOW, "快速搜索产生任务栏项")?;
+    #[cfg(target_os = "macos")]
+    assert_ok(native::panel_status(app.h, false), "快速搜索应为轻量浮窗")?;
+    hover(app, 1)?;
+    settle(app)?;
+    side_shot(app, "快速搜索侧边预览")?;
+    app.close();
+    writeln!(
+        report,
+        "通过 搜索与快速搜索侧栏、右侧避让、切行关闭、跳过过期任务、失焦关闭、固定原图 工作区 {} × {} 缩放 {:.0}%",
+        work.w,
+        work.h,
+        dpi * 100.
+    )?;
+    app.s = initial.clone();
+    app.s.positions.clear();
+    app.ui.preferences = 1;
+    app.open(Page::Settings)?;
+    let panel = pos(app.h);
+    #[cfg(windows)]
+    {
+        let main = unsafe { GetWindowLongPtrW(app.h, GWL_STYLE) as u32 };
+        assert_ok(
+            style(app.h) & (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) == WS_EX_APPWINDOW
+                && main & WS_MINIMIZEBOX != 0
+                && unsafe { GetClassLongPtrW(app.h, GCLP_HICON) != 0 },
+            "任务栏图标或最小化样式缺失",
+        )?;
+    }
+    #[cfg(target_os = "macos")]
+    assert_ok(native::panel_status(app.h, true), "设置面板的层级、切换或最小化样式缺失")?;
+    unsafe {
+        #[cfg(windows)]
+        SendMessageW(app.h, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+        #[cfg(target_os = "macos")]
+        ShowWindow(app.h, SW_MINIMIZE);
+    }
+    pump(app, 80)?;
+    assert_ok(
+        unsafe { IsIconic(app.h) != 0 && IsWindowVisible(app.theme_rack.unwrap()) == 0 },
+        "最小化后仍展示挂架预览",
+    )?;
+    unsafe {
+        #[cfg(windows)]
+        SendMessageW(app.h, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+        #[cfg(target_os = "macos")]
+        ShowWindow(app.h, SW_RESTORE);
+    }
+    pump(app, 100)?;
+    assert_ok(
+        pos(app.h) == panel && unsafe { IsWindowVisible(app.theme_rack.unwrap()) != 0 },
+        "还原位置或材质预览错误",
+    )?;
+    app.open(Page::Images)?;
+    settle_thumbs(app)?;
+    unsafe {
+        #[cfg(windows)]
+        SendMessageW(app.h, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+        #[cfg(target_os = "macos")]
+        ShowWindow(app.h, SW_MINIMIZE);
+    }
+    pump(app, 60)?;
+    let sample = Canvas::new(90, 60)?;
+    let added = records::save_picture(root, &sample)?;
+    app.s.collect(added.clone(), true, false);
+    app.change()?;
+    unsafe {
+        #[cfg(windows)]
+        SendMessageW(app.h, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+        #[cfg(target_os = "macos")]
+        ShowWindow(app.h, SW_RESTORE);
+    }
+    pump(app, 100)?;
+    settle_thumbs(app)?;
+    assert_ok(pos(app.h) == panel && app.ui.visible_images.contains(&added), "最小化期间的新截图未在还原后显示")?;
+    unsafe {
+        #[cfg(windows)]
+        SendMessageW(app.h, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+        #[cfg(target_os = "macos")]
+        ShowWindow(app.h, SW_MINIMIZE);
+    }
+    pump(app, 60)?;
+    app.open(Page::Rack)?;
+    assert_ok(unsafe { IsIconic(app.h) == 0 && IsWindowVisible(app.h) != 0 }, "从最小化窗口切换到挂架后仍最小化")?;
+    #[cfg(windows)]
+    assert_ok(
+        style(app.h) & (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) == WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        "挂架产生任务栏项",
+    )?;
+    #[cfg(target_os = "macos")]
+    assert_ok(native::panel_status(app.h, false), "挂架意外产生了普通窗口")?;
+    app.close();
+    writeln!(report, "通过 设置主窗非置顶、应用图标、系统最小化和还原、后台加入新图、挂架预览联动与工具窗切换")?;
+    app.s = initial.clone();
+    verify_retention(app, root, report)?;
+    app.close();
+    app.s = initial;
+    app.ui.preferences = 0;
+    app.ui.clear_thumbs();
+    app.invalidate_undo();
+    app.save()
+}
+
 /// 真实桌面与持久化验证使用同一批合成资料，覆盖鼠标、键盘、筛选、旧编号和配色回退。
 fn verify_gallery(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
     let h = app.theme_rack.ok_or_else(|| io::Error::other("材质预览窗未建立"))?;
@@ -254,7 +502,14 @@ fn verify_navigation(app: &mut App, report: &mut fs::File) -> io::Result<()> {
                 assert_ok(!visible(), "后台重绘重新显示了挂架预览")?;
                 unsafe { SetActiveWindow(app.h) };
                 pump(app, 80)?;
-                assert_ok(visible(), "切回外观页未恢复挂架预览")?;
+                assert_ok(
+                    visible(),
+                    &format!(
+                        "切回外观页未恢复挂架预览，面板活动={}，工具箱活动={}",
+                        app.panel_active(),
+                        unsafe { GetActiveWindow() == tool }
+                    ),
+                )?;
                 unsafe { SetActiveWindow(tool) };
                 pump(app, 80)?;
                 assert_ok(!visible(), "再次切至工具箱未自动隐藏预览")?;

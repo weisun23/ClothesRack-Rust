@@ -92,7 +92,7 @@ impl Target {
         }
         Ok(r)
     }
-#[cfg(windows)]
+    #[cfg(windows)]
     fn capture(&self, area: Area) -> io::Result<Canvas> {
         let Some((key, _)) = self.window else { return Canvas::capture(area) };
         let mut canvas = Canvas::new(area.w, area.h)?;
@@ -108,10 +108,10 @@ impl Target {
         }
         Ok(canvas)
     }
-#[cfg(target_os = "macos")]
-fn capture(&self,area:Area)->io::Result<Canvas> {
-crate::macos::record_frame(self.window.map(|v|v.0).unwrap_or(0),area)
-}
+    #[cfg(target_os = "macos")]
+    fn capture(&self, area: Area) -> io::Result<Canvas> {
+        crate::macos::record_frame(self.window.map(|v| v.0).unwrap_or(0), area)
+    }
 }
 /// 输出使用同目录新建的工作文件，只有所有媒体流关闭后才原子交付。
 struct OutputFile {
@@ -148,26 +148,33 @@ impl OutputFile {
             crate::files::ordinary(&self.path)
                 .is_ok_and(|v| v.is_file() && v.len() == size && v.modified().ok() == Some(time))
         });
-if !unchanged && self.path.try_exists()? {
+        if !unchanged && self.path.try_exists()? {
             // 目标在导出期间被占用时，封面副本也必须保留正确的 PNG 扩展名。
             destination.set_file_name(format!("录制副本-{}", now()));
             destination.set_extension(self.path.extension().unwrap_or_default());
         }
-#[cfg(windows)]
-{if unchanged { flags |= MOVEFILE_REPLACE_EXISTING; }
-        if unsafe {
-            MoveFileExW(
-                wide(&self.temp.to_string_lossy()).as_ptr(),
-                wide(&destination.to_string_lossy()).as_ptr(),
-                flags,
-            )
-        } == 0
+        #[cfg(windows)]
         {
-            return Err(io::Error::last_os_error());
+            if unchanged {
+                flags |= MOVEFILE_REPLACE_EXISTING;
+            }
+            if unsafe {
+                MoveFileExW(
+                    wide(&self.temp.to_string_lossy()).as_ptr(),
+                    wide(&destination.to_string_lossy()).as_ptr(),
+                    flags,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
-}
-#[cfg(target_os="macos")]
-if unchanged { fs::rename(&self.temp,&destination)?; } else {crate::macos::move_new(&self.temp,&destination)?;}
+        #[cfg(target_os = "macos")]
+        if unchanged {
+            fs::rename(&self.temp, &destination)?;
+        } else {
+            crate::macos::move_new(&self.temp, &destination)?;
+        }
         Ok(destination)
     }
 }
@@ -288,8 +295,8 @@ impl Marks {
         // 仅在鼠标处于录制范围、绑定窗口仍在前台时显示快捷键。
         if opts.keys && r.w > 100 && r.h > 85 && r.hit(x, y) {
             let hint = shortcut_hint(pressed);
-            #[cfg(target_os="macos")]
-            let hint = hint.replace("Ctrl+","Cmd+").replace("Alt+","Option+");
+            #[cfg(target_os = "macos")]
+            let hint = hint.replace("Ctrl+", "Cmd+").replace("Alt+", "Option+");
             if !hint.is_empty() {
                 self.key = Some((hint, Instant::now()))
             }
@@ -341,7 +348,9 @@ fn disk_free(file: &Path) -> Option<u64> {
         .then_some(available)
 }
 #[cfg(target_os = "macos")]
-fn disk_free(file:&Path)->Option<u64>{crate::macos::space(file.parent()?).ok()}
+fn disk_free(file: &Path) -> Option<u64> {
+    crate::macos::space(file.parent()?).ok()
+}
 
 fn record_file(
     file: OutputFile,
@@ -399,9 +408,9 @@ fn record_file(
             #[cfg(target_os = "macos")]
             {
                 let key = target.window.map(|v| v.0).unwrap_or(0);
-                let open = target.current().and_then(|area| {
-                    crate::macos::Recording::begin(area, key, fps, opts.system, opts.mic)
-                });
+                let open = target
+                    .current()
+                    .and_then(|area| crate::macos::Recording::begin(area, key, fps, opts.system, opts.mic));
                 match open {
                     Ok(stream) => capture = Some(stream),
                     Err(e) if last.is_none() => return Err(e),
@@ -952,8 +961,8 @@ impl Panel {
         }
         let Some(path) = choose(true, ext) else { return Ok(()) };
         target.current()?;
-        #[cfg(target_os="macos")]
-        media::access(self.opts.mic,self.opts.keys)?;
+        #[cfg(target_os = "macos")]
+        media::access(self.opts.mic, self.opts.keys)?;
         let file = OutputFile::new(Path::new(&path), ext)?;
         let opts = self.opts;
         let state = Arc::new(Progress::default());
@@ -1428,110 +1437,110 @@ pub(super) fn verify_panel(app: &mut App, root: &Path) -> io::Result<()> {
         p.action(key)?;
     }
     assert_ok(!p.opts.mic && !p.opts.system && p.opts.gif, "GIF 未关闭音频")?;
-    #[cfg(target_os="macos")]
+    #[cfg(target_os = "macos")]
     {
         // 在无人桌面上不请求录制权限。剪辑与控制条使用相同合成画面，真实权限由设备验收。
         assert_ok(unsafe { IsWindowVisible(p.hwnd) } != 0, "录制面板不可见")?;
-        app.recorder=Some(p);
-        let h=app.recorder.as_ref().unwrap().hwnd;
-        app.recorder_event(&MSG{hwnd:h,message:SHUT,..unsafe{zeroed()}})?;
-        assert_ok(app.recorder.is_none(),"录制面板未释放")?;
-        let path=root.join("合成画面.mp4");
-        let before=fs::metadata(&path)?.len();
-        let temp=OutputFile::new(&path,"mp4")?;
-        let pending=temp.temp.clone();
+        app.recorder = Some(p);
+        let h = app.recorder.as_ref().unwrap().hwnd;
+        app.recorder_event(&MSG { hwnd: h, message: SHUT, ..unsafe { zeroed() } })?;
+        assert_ok(app.recorder.is_none(), "录制面板未释放")?;
+        let path = root.join("合成画面.mp4");
+        let before = fs::metadata(&path)?.len();
+        let temp = OutputFile::new(&path, "mp4")?;
+        let pending = temp.temp.clone();
         drop(temp);
-        assert_ok(!pending.exists()&&fs::metadata(&path)?.len()==before,"取消后临时文件未清理")?;
+        assert_ok(!pending.exists() && fs::metadata(&path)?.len() == before, "取消后临时文件未清理")?;
     }
     #[cfg(windows)]
     {
-    p.opts = Options::default();
-    let screen = p.screen;
-    let host = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            w!("STATIC"),
-            w!("Sample  ·  ClothesRack  2026"),
-            WS_POPUP | WS_VISIBLE | 1u32,
-            screen.x + 90,
-            screen.y + 140,
-            320,
-            192,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null(),
-        )
-    };
-    assert_ok(!host.is_null(), "合成测试窗口创建失败")?;
-    let scope = Target { bounds: pos(host), display: screen, window: Some((host as usize, std::process::id())) };
-    let path = root.join("独立窗口录制.mp4");
-    let state = Arc::new(Progress::default());
-    let progress = state.clone();
-    p.target = Some(scope);
-    p.opts.hang = true;
-    let opts = p.opts;
-    let indicator = h as usize;
-    let desk =
-        unsafe { windows_sys::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId()) } as usize;
-    let file = OutputFile::new(&path, "mp4")?;
-    let job = std::thread::spawn(move || {
-        if unsafe { windows_sys::Win32::System::StationsAndDesktops::SetThreadDesktop(desk as _) } == 0 {
-            return Err(io::Error::last_os_error());
+        p.opts = Options::default();
+        let screen = p.screen;
+        let host = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Sample  ·  ClothesRack  2026"),
+                WS_POPUP | WS_VISIBLE | 1u32,
+                screen.x + 90,
+                screen.y + 140,
+                320,
+                192,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert_ok(!host.is_null(), "合成测试窗口创建失败")?;
+        let scope = Target { bounds: pos(host), display: screen, window: Some((host as usize, std::process::id())) };
+        let path = root.join("独立窗口录制.mp4");
+        let state = Arc::new(Progress::default());
+        let progress = state.clone();
+        p.target = Some(scope);
+        p.opts.hang = true;
+        let opts = p.opts;
+        let indicator = h as usize;
+        let desk =
+            unsafe { windows_sys::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId()) } as usize;
+        let file = OutputFile::new(&path, "mp4")?;
+        let job = std::thread::spawn(move || {
+            if unsafe { windows_sys::Win32::System::StationsAndDesktops::SetThreadDesktop(desk as _) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            record_file(file, opts, scope, progress, indicator)
+        });
+        p.task = Some(Task { state: state.clone(), worker: Some(job), cutting: false });
+        p.draw(Some(&root.join("录制中.png")))?;
+        app.recorder = Some(p);
+        let until = Instant::now() + Duration::from_secs(12);
+        while state.frames.load(Ordering::Relaxed) < 4 && Instant::now() < until {
+            pump(app, 24)?
         }
-        record_file(file, opts, scope, progress, indicator)
-    });
-    p.task = Some(Task { state: state.clone(), worker: Some(job), cutting: false });
-    p.draw(Some(&root.join("录制中.png")))?;
-    app.recorder = Some(p);
-    let until = Instant::now() + Duration::from_secs(12);
-    while state.frames.load(Ordering::Relaxed) < 4 && Instant::now() < until {
-        pump(app, 24)?
-    }
-    assert_ok(state.frames.load(Ordering::Relaxed) >= 4, "录制窗口未产生画面")?;
-    let click = |app: &mut App, key: u8| -> io::Result<()> {
-        let panel = app.recorder.as_ref().unwrap();
-        let r = panel.buttons.iter().find(|(_, v)| *v == key).ok_or_else(|| fail("控制条缺少按钮"))?.0;
-        let win = pos(h);
-        let (w, b) = if panel.task.is_some() { (508, 65) } else { (566, 222) };
-        let (x, y) = ((r.x + r.w / 2) * win.w / w, (r.y + r.h / 2) * win.h / b);
-        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-            app.event(&MSG { hwnd: h, message: msg, lParam: (x | (y << 16)) as isize, ..unsafe { zeroed() } })?;
+        assert_ok(state.frames.load(Ordering::Relaxed) >= 4, "录制窗口未产生画面")?;
+        let click = |app: &mut App, key: u8| -> io::Result<()> {
+            let panel = app.recorder.as_ref().unwrap();
+            let r = panel.buttons.iter().find(|(_, v)| *v == key).ok_or_else(|| fail("控制条缺少按钮"))?.0;
+            let win = pos(h);
+            let (w, b) = if panel.task.is_some() { (508, 65) } else { (566, 222) };
+            let (x, y) = ((r.x + r.w / 2) * win.w / w, (r.y + r.h / 2) * win.h / b);
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                app.event(&MSG { hwnd: h, message: msg, lParam: (x | (y << 16)) as isize, ..unsafe { zeroed() } })?;
+            }
+            Ok(())
+        };
+        click(app, 20)?;
+        pump(app, 110)?;
+        let before = state.frames.load(Ordering::Relaxed);
+        pump(app, 230)?;
+        assert_ok(
+            before == state.frames.load(Ordering::Relaxed) && state.control.load(Ordering::Acquire) == PAUSED,
+            "暂停时仍采集",
+        )?;
+        app.recorder.as_mut().unwrap().draw(Some(&root.join("录屏暂停.png")))?;
+        click(app, 20)?;
+        pump(app, 270)?;
+        assert_ok(state.frames.load(Ordering::Relaxed) > before, "未恢复录制")?;
+        click(app, 21)?;
+        let start = Instant::now();
+        while app.recorder.as_ref().is_some_and(Panel::busy) && start.elapsed() < Duration::from_secs(20) {
+            pump(app, 25)?;
+            app.recorder_event(&MSG { hwnd: h, message: WM_TIMER, wParam: HEARTBEAT, ..unsafe { zeroed() } })?;
         }
-        Ok(())
-    };
-    click(app, 20)?;
-    pump(app, 110)?;
-    let before = state.frames.load(Ordering::Relaxed);
-    pump(app, 230)?;
-    assert_ok(
-        before == state.frames.load(Ordering::Relaxed) && state.control.load(Ordering::Acquire) == PAUSED,
-        "暂停时仍采集",
-    )?;
-    app.recorder.as_mut().unwrap().draw(Some(&root.join("录屏暂停.png")))?;
-    click(app, 20)?;
-    pump(app, 270)?;
-    assert_ok(state.frames.load(Ordering::Relaxed) > before, "未恢复录制")?;
-    click(app, 21)?;
-    let start = Instant::now();
-    while app.recorder.as_ref().is_some_and(Panel::busy) && start.elapsed() < Duration::from_secs(20) {
-        pump(app, 25)?;
-        app.recorder_event(&MSG { hwnd: h, message: WM_TIMER, wParam: HEARTBEAT, ..unsafe { zeroed() } })?;
-    }
-    unsafe {
-        DestroyWindow(host);
-    }
-    let p = app.recorder.as_mut().unwrap();
-    p.draw(Some(&root.join("录制完成.png")))?;
-    assert_ok(p.finished.as_ref() == Some(&path) && path.is_file(), &format!("录制保存失败 {}", p.info))?;
-    assert_ok(app.s.rack().locate(&Item::File(path.to_string_lossy().into())).is_some(), "完成后未挂载录像")?;
-    click(app, 99)?;
-    assert_ok(app.recorder.is_none(), "关闭后控制条未释放")?;
-    let before = fs::metadata(&path)?.len();
-    let temp = OutputFile::new(&path, "mp4")?;
-    let pending = temp.temp.clone();
-    drop(temp);
-    assert_ok(!pending.exists() && fs::metadata(&path)?.len() == before, "取消后目标被修改或临时录屏未清理")?;
+        unsafe {
+            DestroyWindow(host);
+        }
+        let p = app.recorder.as_mut().unwrap();
+        p.draw(Some(&root.join("录制完成.png")))?;
+        assert_ok(p.finished.as_ref() == Some(&path) && path.is_file(), &format!("录制保存失败 {}", p.info))?;
+        assert_ok(app.s.rack().locate(&Item::File(path.to_string_lossy().into())).is_some(), "完成后未挂载录像")?;
+        click(app, 99)?;
+        assert_ok(app.recorder.is_none(), "关闭后控制条未释放")?;
+        let before = fs::metadata(&path)?.len();
+        let temp = OutputFile::new(&path, "mp4")?;
+        let pending = temp.temp.clone();
+        drop(temp);
+        assert_ok(!pending.exists() && fs::metadata(&path)?.len() == before, "取消后目标被修改或临时录屏未清理")?;
     }
     Ok(())
 }

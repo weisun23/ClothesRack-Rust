@@ -389,7 +389,9 @@ fn verify_snip(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<
     ed.candidates = vec![r, ed.bounds()];
     ed.screen = screen;
     let mouse = |app: &mut App, msg, x, y| app.mouse(&MSG { hwnd: app.h, message: msg, ..unsafe { zeroed() } }, x, y);
-    let (x, y) = (r.x + 67, r.y + 53);
+    // 取样选在色带的纯色留白中。字体回退和字形宽度会让标题所在位置混入抗锯齿文字像素。
+    let (x, y) = (r.x + 34, r.y + 53);
+    assert_ok(expected.pixels()[53 * r.w as usize + 34] == 0xff1e5072, "测试取色点不是纯色底图")?;
     mouse(app, WM_MOUSEMOVE, x, y)?;
     pump(app, 50)?;
     app.frame.as_ref().unwrap().save(&root.join("吸附与放大镜.png"))?;
@@ -458,7 +460,10 @@ fn verify_snip(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<
     assert_ok(unsafe { GetWindowLongPtrW(app.h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }, "截图窗口未置顶")?;
     let ed = app.ed.as_mut().unwrap();
     let (col, value) = ed.sampled_color(false).unwrap();
-    assert_ok(value == "#1E5072" && ed.sampled_color(true).unwrap().1 == "rgb(30, 80, 114)", "取色值与原图不符")?;
+    assert_ok(
+        value == "#1E5072" && ed.sampled_color(true).unwrap().1 == "rgb(30, 80, 114)",
+        &format!("取色值与原图不符，合成样本={value}，取样点={:?}", ed.pointer),
+    )?;
     ed.picked = Some((col, value, true));
     app.edit_action(Act::Mark(7))?;
     for action in [Act::Width(-1), Act::Width(1), Act::Bold] {

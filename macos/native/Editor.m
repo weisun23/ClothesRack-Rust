@@ -53,6 +53,7 @@ static NSColor *Ink(uint32_t c) {
 }
 - (void)didChangeText {
     [super didChangeText];
+    if (self.hasMarkedText) return;
     if (!self.programmatic) {
         self.modified = YES;
         if (self.number) cr_send(CRHandle(self.window), CREdited, self.number, 0);

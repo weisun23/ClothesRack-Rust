@@ -20,6 +20,7 @@ trap cleanup EXIT
 export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
 export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 CARGO_PROFILE_RELEASE_OPT_LEVEL=2
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+bash macos/build.sh check
 export CARGO_TARGET_DIR="$root/target"
 export RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$root=/source"
 export RUST_BACKTRACE=1
@@ -54,7 +55,7 @@ ln -s /Applications "$stage/Applications"
 python3 macos/licenses.py "$res/LICENSE.txt"
 echo "运行原生单元测试 $host"
 failed=0
-cargo test --release "${common[@]}" -- --test-threads=1 2>&1 | tee "$work/test.log" || failed=1
+cargo test "${common[@]}" -- --test-threads=1 2>&1 | tee "$work/test.log" || failed=1
 # 运行失败仍检查独立的图形与媒体模块，本轮有任何失败都不得上传。
 cargo build --release "${common[@]}"
 cp target/release/ClothesRack "$bin"
