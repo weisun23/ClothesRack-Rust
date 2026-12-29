@@ -11,7 +11,6 @@ fn is_gif(path: &Path) -> bool {
     path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gif"))
 }
 
-#[cfg(windows)]
 pub(super) fn verify(root: &Path) -> io::Result<()> {
     let root = root.to_owned();
     std::thread::Builder::new()
@@ -258,6 +257,7 @@ impl Marks {
     fn render(&mut self, src: &mut Canvas, r: Area, opts: Options) {
         let (x, y) = cursor();
         if r.hit(x, y) {
+            #[cfg(windows)]
             if let Some((b, pointer)) = src.pointer(r) {
                 src.overlay(&pointer, b.x, b.y)
             }
@@ -288,6 +288,8 @@ impl Marks {
         // 仅在鼠标处于录制范围、绑定窗口仍在前台时显示快捷键。
         if opts.keys && r.w > 100 && r.h > 85 && r.hit(x, y) {
             let hint = shortcut_hint(pressed);
+            #[cfg(target_os="macos")]
+            let hint = hint.replace("Ctrl+","Cmd+").replace("Alt+","Option+");
             if !hint.is_empty() {
                 self.key = Some((hint, Instant::now()))
             }
@@ -925,6 +927,8 @@ impl Panel {
         }
         let Some(path) = choose(true, ext) else { return Ok(()) };
         target.current()?;
+        #[cfg(target_os="macos")]
+        media::access(self.opts.mic,self.opts.keys)?;
         let file = OutputFile::new(Path::new(&path), ext)?;
         let opts = self.opts;
         let state = Arc::new(Progress::default());
@@ -1372,9 +1376,10 @@ impl App {
 }
 
 /// 创建本进程合成窗口作为唯一输入；工作线程不接触用户桌面、剪贴板、设备或全局快捷键。
-#[cfg(windows)]
 pub(super) fn verify_panel(app: &mut App, root: &Path) -> io::Result<()> {
-    use crate::verify::{assert_ok, pump};
+    use crate::verify::assert_ok;
+    #[cfg(windows)]
+    use crate::verify::pump;
     let mut p = Panel::new()?;
     // 框选仅使用本地合成帧，检查负坐标屏的原点映射和取消操作。
     let initial = p.screen;
@@ -1392,11 +1397,29 @@ pub(super) fn verify_panel(app: &mut App, root: &Path) -> io::Result<()> {
     p.draw(Some(&root.join("深色录屏设置.png")))?;
     p.dark = false;
     show(p.hwnd, true);
+    #[cfg(windows)]
     let h = p.hwnd;
     for key in [10, 11, 8, 5] {
         p.action(key)?;
     }
     assert_ok(!p.opts.mic && !p.opts.system && p.opts.gif, "GIF 未关闭音频")?;
+    #[cfg(target_os="macos")]
+    {
+        // 在无人桌面上不请求录制权限。剪辑与控制条使用相同合成画面，真实权限由设备验收。
+        assert_ok(unsafe { IsWindowVisible(p.hwnd) } != 0, "录制面板不可见")?;
+        app.recorder=Some(p);
+        let h=app.recorder.as_ref().unwrap().hwnd;
+        app.recorder_event(&MSG{hwnd:h,message:SHUT,..unsafe{zeroed()}})?;
+        assert_ok(app.recorder.is_none(),"录制面板未释放")?;
+        let path=root.join("合成画面.mp4");
+        let before=fs::metadata(&path)?.len();
+        let temp=OutputFile::new(&path,"mp4")?;
+        let pending=temp.temp.clone();
+        drop(temp);
+        assert_ok(!pending.exists()&&fs::metadata(&path)?.len()==before,"取消后临时文件未清理")?;
+    }
+    #[cfg(windows)]
+    {
     p.opts = Options::default();
     let screen = p.screen;
     let host = unsafe {
@@ -1484,6 +1507,7 @@ pub(super) fn verify_panel(app: &mut App, root: &Path) -> io::Result<()> {
     let pending = temp.temp.clone();
     drop(temp);
     assert_ok(!pending.exists() && fs::metadata(&path)?.len() == before, "取消后目标被修改或临时录屏未清理")?;
+    }
     Ok(())
 }
 

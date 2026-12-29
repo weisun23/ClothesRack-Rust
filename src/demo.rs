@@ -326,7 +326,6 @@ impl App {
         close.map(|_| true)
     }
 }
-#[cfg(windows)]
 pub(super) fn verify(root: &Path) -> io::Result<()> {
     let mut view = Overlay::new(DRAW)?;
     let mut stage = Canvas::new(860, 490)?;

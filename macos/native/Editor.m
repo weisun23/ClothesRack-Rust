@@ -158,6 +158,7 @@ void cr_set_text(void *h,const uint16_t *s){
     v.programmatic=YES;
     if(![v.string isEqualToString:value]){
         v.string=value;
+        if(!v.multiline&&v.number)cr_send(CRHandle(v.window),CREdited,v.number,0);
         [v setSelectedRange:NSMakeRange(0,0)];
         [v scrollRangeToVisible:v.selectedRange];
         [v.undoManager removeAllActionsWithTarget:v];

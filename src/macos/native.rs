@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 use crate::{records,macos::{cstr,cpath,Bytes},model::wide,paint::{rect,Area,Canvas}};
 use std::{ffi::{c_char,c_void,CString},io,path::{Path,PathBuf},ptr::{null,null_mut},time::{Duration,Instant}};
-pub use windows_sys::Win32::{Foundation::{HANDLE,HINSTANCE,HMODULE,HWND,POINT,RECT,SYSTEMTIME},Graphics::Gdi::{HDC,HFONT},UI::{Input::KeyboardAndMouse::{MOD_NOREPEAT,TRACKMOUSEEVENT,TME_LEAVE},WindowsAndMessaging::{WM_APP,WM_DISPLAYCHANGE,WM_DPICHANGED,WM_HOTKEY,WM_INPUT,WM_KEYDOWN,WM_KEYUP,WM_LBUTTONDBLCLK,WM_LBUTTONDOWN,WM_LBUTTONUP,WM_MBUTTONDOWN,WM_MBUTTONUP,WM_MOUSEMOVE,WM_MOUSEWHEEL,WM_QUIT,WM_RBUTTONDOWN,WM_RBUTTONUP,WM_SETFONT,WM_SETREDRAW,WM_SETTINGCHANGE,WM_SYSKEYDOWN,WM_SYSKEYUP,WM_THEMECHANGED,WM_TIMER,WM_USER,ES_AUTOHSCROLL,ES_AUTOVSCROLL,ES_MULTILINE,ES_NOHIDESEL,ES_READONLY,ES_WANTRETURN,GWLP_USERDATA,GWL_EXSTYLE,GWL_STYLE,HMENU,HTBOTTOM,HTBOTTOMLEFT,HTBOTTOMRIGHT,HTCLIENT,HTLEFT,HTRIGHT,HTTOP,HTTOPLEFT,HTTOPRIGHT,HWND_TOPMOST,IDC_SIZEALL,IDC_SIZENESW,IDC_SIZENS,IDC_SIZENWSE,IDC_SIZEWE,IDNO,IDYES,MB_DEFBUTTON3,MB_ICONINFORMATION,MB_ICONQUESTION,MB_ICONWARNING,MB_TOPMOST,MB_YESNO,MB_YESNOCANCEL,MSG,PM_REMOVE,SIZE_MINIMIZED,SM_CXDRAG,SM_CYDRAG,SWP_NOACTIVATE,SWP_NOMOVE,SWP_NOSIZE,SWP_NOZORDER,SWP_SHOWWINDOW,SW_HIDE,SW_MAXIMIZE,SW_MINIMIZE,SW_RESTORE,SW_SHOWMAXIMIZED,SW_SHOWNORMAL,WDA_EXCLUDEFROMCAPTURE,WDA_NONE,WINDOWPLACEMENT,WS_CHILD,WS_CLIPCHILDREN,WS_EX_ACCEPTFILES,WS_EX_APPWINDOW,WS_EX_NOACTIVATE,WS_EX_TOOLWINDOW,WS_EX_TOPMOST,WS_EX_TRANSPARENT,WS_OVERLAPPEDWINDOW,WS_POPUP,WS_TABSTOP,WS_VISIBLE,WS_VSCROLL,HICON}}};
+pub use windows_sys::Win32::{Foundation::{HANDLE,HINSTANCE,HMODULE,HWND,POINT,RECT,SYSTEMTIME},Graphics::Gdi::{HDC,HFONT},UI::{Input::KeyboardAndMouse::{MOD_NOREPEAT,TRACKMOUSEEVENT,TME_LEAVE},WindowsAndMessaging::{WM_APP,WM_CLOSE,WM_DISPLAYCHANGE,WM_DPICHANGED,WM_HOTKEY,WM_INPUT,WM_KEYDOWN,WM_KEYUP,WM_LBUTTONDBLCLK,WM_LBUTTONDOWN,WM_LBUTTONUP,WM_MBUTTONDOWN,WM_MBUTTONUP,WM_MOUSEMOVE,WM_MOUSEWHEEL,WM_QUIT,WM_RBUTTONDOWN,WM_RBUTTONUP,WM_SETFONT,WM_SETREDRAW,WM_SETTINGCHANGE,WM_SYSKEYDOWN,WM_SYSKEYUP,WM_THEMECHANGED,WM_TIMER,WM_USER,ES_AUTOHSCROLL,ES_AUTOVSCROLL,ES_MULTILINE,ES_NOHIDESEL,ES_READONLY,ES_WANTRETURN,GWLP_USERDATA,GWL_EXSTYLE,GWL_STYLE,HMENU,HTBOTTOM,HTBOTTOMLEFT,HTBOTTOMRIGHT,HTCLIENT,HTLEFT,HTRIGHT,HTTOP,HTTOPLEFT,HTTOPRIGHT,HWND_TOPMOST,IDC_SIZEALL,IDC_SIZENESW,IDC_SIZENS,IDC_SIZENWSE,IDC_SIZEWE,IDNO,IDYES,MB_DEFBUTTON3,MB_ICONINFORMATION,MB_ICONQUESTION,MB_ICONWARNING,MB_TOPMOST,MB_YESNO,MB_YESNOCANCEL,MSG,PM_REMOVE,SIZE_MINIMIZED,SM_CXDRAG,SM_CYDRAG,SWP_NOACTIVATE,SWP_NOMOVE,SWP_NOSIZE,SWP_NOZORDER,SWP_SHOWWINDOW,SW_HIDE,SW_MAXIMIZE,SW_MINIMIZE,SW_RESTORE,SW_SHOWMAXIMIZED,SW_SHOWNORMAL,WDA_EXCLUDEFROMCAPTURE,WDA_NONE,WINDOWPLACEMENT,WS_CHILD,WS_CLIPCHILDREN,WS_EX_ACCEPTFILES,WS_EX_APPWINDOW,WS_EX_NOACTIVATE,WS_EX_TOOLWINDOW,WS_EX_TOPMOST,WS_EX_TRANSPARENT,WS_OVERLAPPEDWINDOW,WS_POPUP,WS_TABSTOP,WS_VISIBLE,WS_VSCROLL,HICON}}};
 pub(crate) use crate::startup::startup;
 include!("../text_common.rs");
 
@@ -79,7 +79,8 @@ extern "C" {
     fn cr_clip_write(h:HWND,kind:i32,p:*const u8,n:usize,file:*const c_char,seq:u32)->bool;
     fn cr_clip_watch(h:HWND,on:bool);
     fn cr_shot(h:HWND,on:bool);
-    fn cr_paste(h:HWND)->bool;
+    fn cr_focus_target(window:HWND)->HWND;
+    fn cr_paste(window:HWND,target:HWND)->bool;
     fn cr_counts(a:*mut u32,b:*mut u32);
     fn cr_verify_window(h:HWND,path:*const c_char)->bool;
 }
@@ -343,14 +344,19 @@ pub fn read_worker(seq:u32,auto:bool,names:Vec<String>,pictures:bool,text:bool)-
 }
 pub fn paste_target()->Option<(HWND,HWND)>{
     let h=unsafe{cr_current(4)};
-    (!h.is_null()).then_some((h,h))
+    let target=unsafe{cr_focus_target(h)};
+    (!target.is_null()).then_some((h,target))
 }
 pub fn image_target()->Option<(usize,usize)>{paste_target().map(|(a,b)|(a as usize,b as usize))}
-pub fn paste_to((h,_):(HWND,HWND))->bool{unsafe{cr_paste(h)}}
+pub fn paste_to((h,field):(HWND,HWND))->bool{unsafe{cr_paste(h,field)}}
 pub fn drag_out(path:&str,right:bool,cancel:Option<(Area,Area)>)->io::Result<bool>{
     crate::transfer::drag_selection(path,&[path],false,right,cancel.unwrap_or_default())
 }
 pub fn drop_files(token:usize)->(POINT,Vec<String>){crate::transfer::file_list(token)}
+pub fn verify_file_drop(window:HWND,path:&Path)->io::Result<()>{
+    extern "C"{fn cr_verify_drop(h:HWND,file:*const c_char)->bool;}
+    if unsafe{cr_verify_drop(window,cpath(path)?.as_ptr())}{Ok(())}else{Err(io::Error::other("无法投递原生文件"))}
+}
 pub fn snapshot(window:HWND,path:&Path)->io::Result<()>{
     if unsafe{cr_verify_window(window,cpath(path)?.as_ptr())}{Ok(())}else{Err(io::Error::other("无法导出验收窗口"))}
 }
@@ -379,7 +385,7 @@ pub unsafe fn GetKeyState(k:i32)->i16{if cr_state(k){-1}else{0}}
 pub unsafe fn GetAsyncKeyState(k:i32)->i16{GetKeyState(k)}
 pub unsafe fn GetLastError()->u32{cr_get(null_mut(),7) as u32}
 pub unsafe fn DestroyWindow(h:HWND){cr_dispose(h)}
-pub unsafe fn ShowWindow(h:HWND,cmd:i32){cr_show(h,match cmd{SW_HIDE=>0,SW_MINIMIZE=>3,SW_MAXIMIZE=>4,_=>1})}
+pub unsafe fn ShowWindow(h:HWND,cmd:i32){cr_show(h,match cmd{SW_HIDE=>0,SW_MINIMIZE=>3,SW_MAXIMIZE=>4,SW_RESTORE=>5,_=>1})}
 pub unsafe fn SetWindowDisplayAffinity(h:HWND,mask:u32)->i32{cr_set(h,6,mask as isize);IsWindow(h)}
 pub unsafe fn GetClientRect(h:HWND,rect:&mut RECT)->i32{
     let r=pos(h);*rect=RECT{left:0,top:0,right:r.w,bottom:r.h};IsWindow(h)

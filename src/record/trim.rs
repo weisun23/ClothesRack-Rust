@@ -749,7 +749,6 @@ impl Panel {
     }
 }
 
-#[cfg(windows)]
 pub(super) fn verify(root: &Path, p: &mut Panel) -> io::Result<()> {
     use crate::verify::assert_ok;
     for ext in ["mp4", "gif"] {

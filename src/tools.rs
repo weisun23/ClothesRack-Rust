@@ -5434,7 +5434,6 @@ pub(super) fn verify_return(app: &mut App, root: &Path) -> io::Result<()> {
 }
 
 /// 验收覆盖真实点击、搜索输入、窗口缩放和工作线程的返回路径，只使用合成内容。
-#[cfg(windows)]
 pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
     use crate::verify::{assert_ok, pump};
     use std::io::Write;
@@ -5695,6 +5694,7 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     let original = fs::read(&input)?;
     app.direct_tool(2)?;
     // 构造真实 HDROP，经窗口过程和消息泵完成拖入。系统接管后由 drop_files 的 DragFinish 释放。
+    #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Memory::*;
         let data = file_list(&[&input.to_string_lossy()]);
@@ -5711,6 +5711,8 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
         GlobalUnlock(drop);
         SendMessageW(h, WM_DROPFILES, drop as usize, 0);
     }
+    #[cfg(target_os="macos")]
+    native::verify_file_drop(h,&input)?;
     settle(app)?;
     set_text(fields[ARG], "640");
     settle(app)?;

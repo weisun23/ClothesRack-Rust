@@ -1085,7 +1085,6 @@ impl Toolbox {
 }
 
 /// 两个独立原生窗口和真实回环套接字走完整配对流程。只接收本次生成的样图，不触碰系统剪贴板。
-#[cfg(windows)]
 pub(super) fn verify_windows(sender: &mut Toolbox, root: &Path) -> io::Result<()> {
     use crate::verify::assert_ok;
     let keep = sender.lan.paths.clone();

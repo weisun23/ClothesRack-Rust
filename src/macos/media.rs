@@ -5,6 +5,7 @@ use std::{ffi::{c_void,c_char},io::Write};
 pub(super) const SECOND:i64=10_000_000;
 type Handle=*mut c_void;
 extern "C"{
+    fn cr_record_access(mic:bool,keys:bool)->bool;
     fn cr_record_open(area:Area,key:usize,fps:u32,system:bool,mic:bool)->bool;
     fn cr_record_close();
     fn cr_record_frame(key:usize,area:Area,pixels:*mut u32)->bool;
@@ -13,8 +14,13 @@ extern "C"{
     fn cr_movie_frame(writer:Handle,bytes:*const u32,w:i32,h:i32,at:i64,duration:i64)->bool;
     fn cr_movie_audio(writer:Handle,until:i64)->i32;
     fn cr_movie_close(writer:Handle,finish:bool)->bool;
+    fn cr_movie_times(file:*const c_char,video:*mut i64,audio:*mut i64)->bool;
     fn cr_movie_still(file:*const c_char,at:i64,length:*mut i64)->Bytes;
     fn cr_movie_trim(src:*const c_char,dest:*const c_char,plan:*const u8,n:usize,stop:*const AtomicU8)->i32;
+}
+pub(super) fn access(mic:bool,keys:bool)->io::Result<()>{
+    if unsafe{cr_record_access(mic,keys)}{return Ok(())}
+    Err(fail("请在系统设置的隐私与安全性中允许录屏。仅录音时需麦克风，仅按键提示需输入监控。"))
 }
 pub(crate) struct Recording;
 impl Recording{
@@ -210,4 +216,85 @@ pub(super) fn trim(
     } else {
         Ok(frames)
     }
+}
+
+/// 与 Windows 使用同一组合成画面和多段裁剪参数，无需真实录屏权限。
+pub(super) fn verify(root: &Path) -> io::Result<()> {
+    let _runtime = Runtime::start()?;
+    let (w, h) = (320, 192);
+    let mut img = Canvas::new(w, h)?;
+    let stop = std::sync::atomic::AtomicU8::new(0);
+    for ext in ["mp4", "gif"] {
+        let path = root.join(format!("合成画面.{ext}"));
+        let cut = root.join(format!("合成裁剪.{ext}"));
+        fs::File::create_new(&path)?;
+        fs::File::create_new(&cut)?;
+        let mut out = Writer::create(&path, w, h, 10, ext == "mp4")?;
+        for i in 0..15 {
+            img.clear(0xff2654bf);
+            img.fill(rect(0, 0, w, h / 2), 0xffe64435);
+            img.rounded(rect(18 + i * 12, 36, 32, 38), 10, 0xff6ce4d4);
+            img.literal("ClothesRack", rect(20, 110, 250, 43), 22, WHITE, true, true);
+            out.frame(&img, i as i64 * SECOND / 10, SECOND / 10)?;
+            if let Writer::Mp4(movie) = &out {
+                if unsafe {cr_movie_audio(movie.0,(i as i64+1)*SECOND/10)}!=0 {return Err(fail("合成 AAC 音轨写入异常"))}
+            }
+        }
+        out.finish()?;
+        let joined = root.join(format!("合成多段-{ext}.{ext}"));
+        fs::File::create_new(&joined)?;
+        let plan = trim::Plan {
+            ranges: vec![(0, SECOND * 4 / 10), (SECOND, SECOND * 14 / 10)],
+            crop: Some(rect(16, 16, 256, 160)),
+            masks: vec![rect(26, 26, 60, 60)],
+        };
+        let total = trim(&path, &joined, &plan, &stop)?;
+        if !(8..=10).contains(&total) {
+            return Err(fail("多段保留没有正确连接帧"));
+        }
+        let (still, duration) = decode_at(&joined, SECOND / 2)?;
+        if (still.w, still.h) != (256, 160)
+            || (duration - SECOND * 8 / 10).abs() > SECOND / 8
+            || !dark_pixel(still.pixels()[32 * 256 + 32])
+        {
+            return Err(fail("剪辑后时长、尺寸或遮挡不正确"));
+        }
+        if ext == "mp4" {
+            verify_tracks(&joined,SECOND*8/10)?;
+        }
+        let cover = root.join(format!("遮挡封面-{ext}.png"));
+        let target = super::OutputFile::new(&cover, "png")?;
+        save_cover(&path, &target.temp, SECOND / 2, &plan)?;
+        let cover = target.commit()?;
+        let poster = Canvas::load(&cover.to_string_lossy(), 4096)?;
+        if (poster.w, poster.h) != (256, 160) || poster.pixels()[20 * 256 + 20] != 0xff000000 {
+            return Err(fail("封面没有应用遮挡和裁剪"));
+        }
+        let simple =
+            trim::Plan { ranges: vec![(SECOND / 5, SECOND + SECOND / 5)], crop: plan.crop, ..Default::default() };
+        let n = trim(&path, &cut, &simple, &stop)?;
+        if !(9..=12).contains(&n) {
+            return Err(io::Error::other(format!("{ext} 裁剪帧数异常 {n}")));
+        }
+        if ext=="mp4" {
+            let (c,_)=decode_at(&path,0)?;
+            c.save(&root.join("视频回读.png"))?;
+            if (c.pixels()[3210]>>16 &255)<150 || (c.pixels()[170*320+10]&255)<140 {return Err(fail("MP4 方向或颜色错误"))}
+            verify_tracks(&cut,SECOND)?;
+        } else {
+            let g = paint::Gif::read(&cut.to_string_lossy()).ok_or_else(|| fail("GIF 回读异常"))?;
+            if g.frames() != 10 || g.delay() != 100 {
+                return Err(fail("GIF 时长有误"));
+            }
+        }
+    }
+    Ok(())
+}
+fn verify_tracks(file:&Path,duration:i64)->io::Result<()>{
+    let(mut video,mut audio)=(0,0);
+    if !unsafe{cr_movie_times(cpath(file)?.as_ptr(),&mut video,&mut audio)}||
+        (video-duration).abs()>SECOND/8 || (audio-duration).abs()>SECOND/8 {
+        return Err(io::Error::other(format!("合成视频及音轨时长异常 视频={video} 音频={audio} 目标={duration}")))
+    }
+    Ok(())
 }

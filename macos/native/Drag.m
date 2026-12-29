@@ -3,6 +3,7 @@
 
 static __weak CRSurface *dragView;
 static NSEvent *dragEvent;
+static size_t serial;
 static NSMutableDictionary<NSNumber*,NSData*> *inbox;
 
 void CRListenDrag(NSView *v,NSEvent *event){
@@ -17,6 +18,16 @@ CRBytes cr_dropped(size_t token){
     NSData *data=inbox[@(token)];
     [inbox removeObjectForKey:@(token)];
     return CRData(data);
+}
+// 仅在验收进程中向真实窗口投递本轮创建的文件，后续接收与解码使用生产代码。
+bool cr_verify_drop(void *h,const char *file){
+    if(!CRTesting||!CRObject(h)||!file)return false;
+    NSString *path=CRString(file);
+    if(!path.isAbsolutePath||![NSFileManager.defaultManager fileExistsAtPath:path])return false;
+    if(!inbox)inbox=[NSMutableDictionary dictionary];
+    inbox[@(++serial)]=[NSJSONSerialization dataWithJSONObject:@[@4,@4,@[path]] options:0 error:NULL];
+    cr_send(h,CRFiles,serial,0);
+    return true;
 }
 static NSPoint Position(CRSurface *v,id<NSDraggingInfo> info){
     NSPoint p=[v convertPoint:info.draggingLocation fromView:nil];
@@ -56,7 +67,6 @@ static BOOL Allowed(CRSurface *v,id<NSDraggingInfo> info,BOOL commit){
             [paths addObject:u.absoluteString];
         }else return NO;
     }
-    static size_t serial;
     if(!inbox)inbox=[NSMutableDictionary dictionary];
     if(inbox.count>=64)return NO;
     NSPoint pt=Position(self,info);

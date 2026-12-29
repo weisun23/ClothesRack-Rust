@@ -55,6 +55,25 @@ pub fn run()->io::Result<()>{
     app.s.reduce_motion=true;
     app.s.shortcuts=false;
     writeln!(report,"macOS · {} · 合成数据原生窗口验收",std::env::consts::ARCH)?;
+    match std::env::args().nth(2).as_deref(){
+        Some("--record-test")=>{
+            sticky::verify(&mut app,&root)?;
+            writeln!(report,"通过 桌面便签提醒、合并、撤销与隐私保护")?;
+            demo::verify(&root)?;
+            writeln!(report,"通过 演示画笔、聚光灯、放大镜及冻结")?;
+            record::verify(&root)?;
+            writeln!(report,"通过 MP4、GIF、静音 AAC、存档、时长、多段裁剪、遮挡与封面回读")?;
+            record::verify_panel(&mut app,&root)?;
+            writeln!(report,"通过 录屏面板和裁剪选区操作")?;
+            return Ok(());
+        }
+        Some("--tools-test")=>{
+            app.save()?;
+            app.open(Page::Tools)?;
+            return tools::verify(&mut app,&root,&mut report);
+        }
+        _=>{}
+    }
     for i in 0..9 {
         let mut c = Canvas::new(660, 400)?;
         c.clear(WHITE);
@@ -87,6 +106,16 @@ pub fn run()->io::Result<()>{
     }
     app.save()?;
     verify_workspace(&mut app,&root,&mut report)?;
+    app.close();
+    let mut editor=Editor::new(Canvas::load(&files[0],4096)?,false);
+    editor.area=editor.bounds();
+    editor.choose(5);
+    editor.begin((130,120),String::new());
+    editor.end((270,240));
+    files::verify_stamp(&root,&files[..2],editor.stamp()?)?;
+    files::verify_export(&root,&files[..2])?;
+    files::verify_archive(&mut app)?;
+    writeln!(report,"通过 批量标注、无损 WebP、PDF 拼图和跨目录迁移")?;
     smoke(&mut app,&root,&mut report)?;
     writeln!(report,"通过 macOS 应用级验证")?;
     Ok(())

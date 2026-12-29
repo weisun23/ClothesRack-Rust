@@ -547,8 +547,10 @@ void cr_show(void *h,int32_t mode){
     if(!p)return;
     if(!mode){[p orderOut:nil];UpdateDock();return;}
     if(mode==3){[p miniaturize:nil];return;}
-    if(p.miniaturized)[p deminiaturize:nil];
+    BOOL wasMinimized=p.miniaturized;
+    if(wasMinimized)[p deminiaturize:nil];
     if(mode==4&&!p.zoomed)[p zoom:nil];
+    if(!wasMinimized&&mode==5&&p.kind==1&&p.zoomed)[p zoom:nil];
     if(mode==2||!p.canBecomeKeyWindow)[p orderFrontRegardless];
     else{
         [p orderFront:nil];UpdateDock();

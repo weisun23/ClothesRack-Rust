@@ -1772,7 +1772,6 @@ impl App {
 }
 
 /// 验收从实际便签窗口命中待办，关闭后复查记录，不读取用户剪贴板。
-#[cfg(windows)]
 pub(super) fn verify(app: &mut App, root: &Path) -> io::Result<()> {
     use crate::verify::assert_ok;
     let sample =
