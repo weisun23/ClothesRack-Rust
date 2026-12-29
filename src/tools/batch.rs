@@ -39,10 +39,16 @@ pub(super) fn safe_name(name: &str) -> bool {
 
 impl App {
     pub(crate) fn picture_export(&mut self, id: usize, paths: Vec<String>) -> io::Result<()> {
+        let origin = paths
+            .first()
+            .map(|s| Item::Image(s.clone()))
+            .filter(|it| self.s.rack().locate(it).is_some())
+            .map(|it| (self.s.rack().id, it));
         self.direct_tool(id)?;
         if let Some(t) = &mut self.toolbox {
             if !paths.is_empty() {
-                t.batch_paths(id, paths)?
+                t.batch_paths(id, paths)?;
+                t.draft.source_item = origin;
             }
             t.render()?
         }
@@ -74,6 +80,7 @@ impl Toolbox {
             80 => "开始对比",
             81 => "拆分到…",
             82 => "合并到…",
+            83 if mode == 1 => "压缩并打包到…",
             90 => "打开批注编辑器",
             108 => "导出全部帧…",
             109 if mode == 0 => "压缩到…",
@@ -108,6 +115,7 @@ impl Toolbox {
             80 => "按相对路径对比，跳过目录联接和符号链接。内容模式会读取两侧文件。",
             81 => "单位 MB，取值 1 到 4096。与分片一同保留 .rackparts 清单。",
             82 => "选择要合并的 .rackparts 清单，所有分片应与清单放在同一目录。",
+            83 if mode == 1 => "导出 JPEG 副本及 ZIP，点挂回可把压缩包放在原件旁。",
             83 => "单位 KB，透明处为白色。先调 JPEG 质量，必要时缩小尺寸。",
             84 => "可插入 {文件名}、{日期} 和 {序号}  ·  仅输出 PNG 副本",
             85 => "按从左到右、从上到下的顺序导出，余数像素保留。",
@@ -806,6 +814,10 @@ fn tiles(image: &Canvas, base: &Path, stop: &AtomicUsize) -> io::Result<()> {
     }
     Ok(())
 }
+fn output_name(source: &Path, index: usize) -> String {
+    let base = source.file_stem().unwrap_or_default().to_string_lossy().chars().take(75).collect::<String>();
+    format!("{:03}-{base}", index + 1)
+}
 fn render_images(
     id: usize,
     mode: usize,
@@ -827,9 +839,7 @@ fn render_images(
         if !model::is_image(path) || !ordinary(source)?.is_file() {
             return Err(problem("仅支持普通图片文件"));
         }
-        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-        let stem = stem.chars().take(75).collect::<String>();
-        let name = format!("{:03}-{stem}", i + 1);
+        let name = output_name(source, i);
         if dir.is_none() && i > 0 {
             out.text.push_str(&format!("\n另有 {} 张，预览仅显示第一张。", paths.len() - 1));
             break;
@@ -955,6 +965,20 @@ pub(super) fn process(
             82 => merge(Path::new(paths[0]), target, stop)?,
             83..=85 | 90 => {
                 out = render_images(id, mode, &paths, &arg, target, stop)?;
+                // 包内仅使用本次按序生成的文件，外部程序临时放入的文件不能混入。
+                if let Some(dir) = target.filter(|_| id == 83 && mode == 1) {
+                    let generated = paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, source)| dir.join(format!("{}.jpg", output_name(Path::new(source), i))))
+                        .collect::<Vec<_>>();
+                    let generated = generated
+                        .iter()
+                        .map(|v| v.to_str().ok_or_else(|| problem("输出路径无效")))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    collection::run(109, 0, &generated, "", Some(dir), stop)?;
+                    out.text.push_str("\n已生成中转文件.zip · 点挂回可选目标杆");
+                }
                 return Ok(());
             }
             _ => return Err(problem("请选择文件工具")),

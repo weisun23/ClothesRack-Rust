@@ -173,7 +173,7 @@ impl Sheet {
         self.merges.push((a, b, c, d));
         Ok(())
     }
-    fn delimited(&self, comma: bool) -> io::Result<String> {
+    pub(super) fn delimited(&self, comma: bool) -> io::Result<String> {
         let (h, w) = self.size();
         let mut csv = csv::WriterBuilder::new().delimiter(if comma { b',' } else { b'\t' }).from_writer(Vec::new());
         for y in 0..h {

@@ -19,7 +19,7 @@ pub struct Material {
 }
 
 // 主题编号已随配置和迁移包持久化，按末尾追加，展示顺序由外观页单独控制。
-pub const MATERIALS: [Material; 97] = [
+pub const MATERIALS: [Material; 121] = [
     // 基础材质
     Material { key: "classic", name: "经典银灰", ink: 0xff385577, cord: 0xffa9bccb, trim: 0xfff5fbff },
     Material { key: "linen", name: "棉麻木夹", ink: 0xff855229, cord: 0xffd89853, trim: 0xffffd59b },
@@ -131,6 +131,31 @@ pub const MATERIALS: [Material; 97] = [
     Material { key: "autumn-woods", name: "秋·枫林集", ink: 0xff9c401d, cord: 0xffd5672a, trim: 0xffffc853 },
     Material { key: "winter-cabin", name: "冬·雪夜灯", ink: 0xff304780, cord: 0xff689cda, trim: 0xffe2f9ff },
     Material { key: "pixel-trail", name: "像素冒险", ink: 0xff204788, cord: 0xff278cc6, trim: 0xffffce3c },
+    // 新主题仅追加，持久化编号与旧安装一致。
+    Material { key: "vine", name: "七彩葫芦", ink: 0xff15624c, cord: 0xff508747, trim: 0xffffd05b },
+    Material { key: "sky-patrol", name: "云端巡航", ink: 0xff19588b, cord: 0xff3d98bf, trim: 0xffffc240 },
+    Material { key: "paper-kites", name: "纸鸢放学", ink: 0xff964052, cord: 0xffdc7277, trim: 0xffffc76e },
+    Material { key: "go-club", name: "少年棋社", ink: 0xff55402d, cord: 0xffa87244, trim: 0xfff4d38c },
+    Material { key: "tape", name: "随身磁带", ink: 0xff392c83, cord: 0xff705ece, trim: 0xffff8ab4 },
+    Material { key: "blocks", name: "积木小镇", ink: 0xff1a5290, cord: 0xff247fc5, trim: 0xffffad4a },
+    Material { key: "reed", name: "墨池初晴", ink: 0xff154e4b, cord: 0xff3f7365, trim: 0xfff1aca5 },
+    Material { key: "ribbon", name: "莲火红绫", ink: 0xff981e41, cord: 0xffdd3750, trim: 0xffffd378 },
+    Material { key: "desert", name: "鹿鸣沙海", ink: 0xff7e4121, cord: 0xffc87546, trim: 0xff7bdfca },
+    Material { key: "cloud-palace", name: "云上仙阙", ink: 0xff23617b, cord: 0xff4496ad, trim: 0xffffd66e },
+    Material { key: "carp", name: "海棠游鲤", ink: 0xff9b2e4a, cord: 0xffdb5169, trim: 0xffffb0a5 },
+    Material { key: "forest-letter", name: "竹隐来信", ink: 0xff216047, cord: 0xff65a467, trim: 0xfff6ce61 },
+    Material { key: "flying-home", name: "云游小屋", ink: 0xff205978, cord: 0xff2893aa, trim: 0xffff9666 },
+    Material { key: "sky-lights", name: "天灯夜航", ink: 0xff673570, cord: 0xff9961ab, trim: 0xffffbf46 },
+    Material { key: "glass-tower", name: "冰晶城", ink: 0xff225589, cord: 0xff61a2dd, trim: 0xffe3faff },
+    Material { key: "reef", name: "珊瑚来客", ink: 0xff035d73, cord: 0xff028dad, trim: 0xffff8968 },
+    Material { key: "spring-train", name: "花间小站", ink: 0xff913855, cord: 0xffd8618c, trim: 0xffffdc9a },
+    Material { key: "post-cat", name: "午夜邮差", ink: 0xff433673, cord: 0xff5d538e, trim: 0xfffec94f },
+    Material { key: "cap-scout", name: "蘑菇远征", ink: 0xff245081, cord: 0xff3285b1, trim: 0xffffc353 },
+    Material { key: "orbital", name: "星环漫游", ink: 0xff272970, cord: 0xff5453be, trim: 0xff6de3e1 },
+    Material { key: "brass", name: "黄铜齿轮", ink: 0xff624025, cord: 0xffa66429, trim: 0xffffd66c },
+    Material { key: "oak", name: "橡果林间", ink: 0xff335730, cord: 0xff669342, trim: 0xfff3c35a },
+    Material { key: "sugar-boat", name: "糖果飞艇", ink: 0xff98375c, cord: 0xffe07192, trim: 0xffffcc64 },
+    Material { key: "rain-tea", name: "雨巷茶铺", ink: 0xff215a58, cord: 0xff599a89, trim: 0xffffb172 },
 ];
 /// 春节绳线沿用普通柔性挂点，编号在已有材质后追加。
 pub const SPRING: usize = 16;
@@ -230,6 +255,12 @@ impl Item {
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Note {
+    /// 编辑时间单独参与检索，避免编辑操作重置收集和保留期限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited: Option<u64>,
+    /// 最近一次成功复制的编号随便签保存，确保回收站和按条恢复不会遗漏进度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_number: Option<u64>,
     pub id: String,
     pub content: String,
     pub created: u64,
@@ -295,6 +326,63 @@ pub struct Temporary {
     pub start: u64,
     pub until: u64,
 }
+/// 仅在主动标记、附注或提醒时写入，始终与文件内容及剪贴板分开。
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Annotation {
+    pub text: String,
+    pub mark: u8,
+    pub alarm: u64,
+}
+impl Annotation {
+    pub fn label(&self) -> &'static str {
+        ["附注", "待处理", "重要", "稍后查看", "已处理"].get(self.mark as usize).copied().unwrap_or("附注")
+    }
+    pub fn color(&self) -> u32 {
+        [0xff3466bc, 0xff975012, 0xffbd354f, 0xff6849b0, 0xff13795b]
+            .get(self.mark as usize)
+            .copied()
+            .unwrap_or(0xff3466bc)
+    }
+    pub fn summary(&self) -> String {
+        let time = if self.alarm == 0 {
+            String::new()
+        } else if self.alarm <= now() {
+            " · 到期".into()
+        } else {
+            format!(" · {}", crate::native::local_stamp(self.alarm))
+        };
+        format!(
+            "{}{}  {}",
+            crate::lang::label(self.label()),
+            time,
+            self.text.lines().next().unwrap_or_default().chars().take(180).collect::<String>()
+        )
+    }
+    pub fn active(&self) -> bool {
+        !self.text.trim().is_empty() || self.mark != 0 || self.alarm != 0
+    }
+}
+
+/// 分组样式锚定封面挂件，分组顺序变化时仍能找回。保留旧版 bundles 数据结构。
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct BundleCover {
+    pub item: Item,
+    pub name: String,
+    pub color: u32,
+}
+
+/// 保存相对时间筛选条件，再次打开时重新计算日期，不复制搜索结果。
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct SavedSearch {
+    pub name: String,
+    pub query: String,
+    pub kind: usize,
+    pub days: usize,
+    pub stars: bool,
+    pub file_date: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Rod {
     /// 材质仍全架共用，色标仅跟随本杆，用于多杆辨认。
@@ -314,11 +402,18 @@ pub struct Rod {
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Scene {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<SceneView>,
+    /// 只在本机选择过的场景导出截图到自选目录，外部副本永不登记为可回收原件。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub capture_folder: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub temporary: Vec<Temporary>,
     /// 以内容身份记录叠放关系，拖动或接收新截图不依赖旧下标。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bundles: Vec<Vec<Item>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<BundleCover>,
     #[serde(default)]
     pub trigger_key: (u32, u32),
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -368,6 +463,9 @@ impl Scene {
             name,
             temporary: Vec::new(),
             bundles: Vec::new(),
+            covers: Vec::new(),
+            view: None,
+            capture_folder: String::new(),
             trigger_key: (0, 0),
             foreground: String::new(),
             rods: vec![Rod {
@@ -413,6 +511,7 @@ impl Scene {
     /// 同一挂件只在一组中，组员必须属于同一根杆。仅留下有效组，避免旧路径留在配置或导出包。
     pub fn prune_bundles(&mut self) {
         if self.bundles.is_empty() {
+            self.covers.clear();
             return;
         }
         let mut seen = HashSet::new();
@@ -427,9 +526,35 @@ impl Scene {
                 return false;
             }
             seen.extend(group.iter().cloned());
+            if let Some(cover) = self.covers.iter_mut().find(|c| members.contains(&c.item)) {
+                cover.item = group[0].clone();
+            }
             *members = group;
             true
         });
+        let mut assigned = HashSet::new();
+        self.covers.retain_mut(|style| {
+            style.color |= 0xff000000;
+            style.name.chars().count() <= 24
+                && !style.name.chars().any(char::is_control)
+                && self.bundles.iter().position(|g| g.contains(&style.item)).is_some_and(|i| assigned.insert(i))
+        });
+    }
+    pub fn cover(&self, members: &[Item]) -> Option<&BundleCover> {
+        self.covers.iter().find(|v| members.first() == Some(&v.item))
+    }
+    /// 单件移出时若带走了封面，名称和颜色转交剩余首项。整组移动则无需拆散。
+    pub fn separate_members(&mut self, items: &[Item]) {
+        for members in &mut self.bundles {
+            if members.iter().all(|p| items.contains(p)) {
+                continue;
+            }
+            let owner = self.covers.iter_mut().find(|c| members.first() == Some(&c.item));
+            members.retain(|p| !items.contains(p));
+            if let (Some(owner), Some(next)) = (owner, members.first()) {
+                owner.item = next.clone()
+            }
+        }
     }
     /// 插入位置按排除被拖动项后的序列计算，操作失败前不修改原行。
     pub fn place(&mut self, item: Item, row: usize, slot: usize) -> bool {
@@ -467,13 +592,284 @@ impl Retention {
             .then(|| at.saturating_sub(u64::from(self.days) * 86_400_000))
     }
 }
+/// 主题只包含有限的编号、颜色和重编码的 PNG 数据。未知字段、路径、脚本和远程资源均不接受。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeKit {
+    pub size: i32,
+    pub density: i32,
+    pub charm: Option<usize>,
+    pub peg: Option<usize>,
+    pub basket: Option<usize>,
+    pub envelope: Option<usize>,
+    pub tools: Option<usize>,
+    pub pattern: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub png: String,
+}
+impl Default for ThemeKit {
+    fn default() -> Self {
+        Self {
+            size: 100,
+            density: 100,
+            charm: None,
+            peg: None,
+            basket: None,
+            envelope: None,
+            tools: None,
+            pattern: 0,
+            png: String::new(),
+        }
+    }
+}
+impl ThemeKit {
+    pub fn check(&self) -> io::Result<()> {
+        if !(60..=150).contains(&self.size)
+            || !(40..=150).contains(&self.density)
+            || self.pattern > 4
+            || self.charm.is_some_and(|n| !(SPRING + 1..MATERIALS.len()).contains(&n))
+            || self.peg.is_some_and(|v| v >= MATERIALS.len())
+            || self.basket.is_some_and(|v| v >= 5)
+            || self.envelope.is_some_and(|v| v >= 5)
+            || self.tools.is_some_and(|v| v >= MATERIALS.len())
+            || self.png.len() > 320_000
+            || !self.png.is_empty() && self.charm.is_some()
+            || !self.png.is_empty()
+                && (!self.png.starts_with("iVBORw0KGgo")
+                    || !self.png.len().is_multiple_of(4)
+                    || !self.png.bytes().all(|v| v.is_ascii_alphanumeric() || matches!(v, b'+' | b'/' | b'=')))
+        {
+            return Err(io::Error::other("主题包的编号、图片大小或装饰参数无效"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ThemePack {
+    pub format: String,
+    pub name: String,
+    pub theme: usize,
+    pub ink: u32,
+    pub line: [i32; 4],
+    pub braid: bool,
+    pub kit: ThemeKit,
+}
+impl ThemePack {
+    pub fn check(&self) -> io::Result<()> {
+        if self.format != "ClothesRack.Theme.1"
+            || self.name.trim().is_empty()
+            || self.name.chars().count() > 32
+            || self.name.chars().any(char::is_control)
+            || self.theme >= MATERIALS.len()
+            || self.ink > 0xffffff
+            || !(0..=0xffffff).contains(&self.line[0])
+            || !(2..=16).contains(&self.line[1])
+            || !(-45..=65).contains(&self.line[2])
+            || !(0..=3).contains(&self.line[3])
+        {
+            return Err(io::Error::other("主题包格式、配色或绳线参数无效"));
+        }
+        self.kit.check()
+    }
+}
+
+/// 本地日期自动切换。不保存地点、网络地址或每天的随机顺序。
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ThemeSchedule {
+    pub mode: usize,
+    pub holiday: bool,
+    pub base: usize,
+    pub day: usize,
+    pub night: usize,
+}
+impl ThemeSchedule {
+    fn clean(&mut self) {
+        if self.mode > 3 || [self.base, self.day, self.night].into_iter().any(|id| id >= MATERIALS.len()) {
+            *self = Self::default()
+        }
+    }
+}
+
+/// 公历月日表由系统 ChineseLunisolarCalendar 取正月初一、五月初五和八月十五，遇闰月跳过闰月。
+fn festival(year: usize, mmdd: u16) -> Option<usize> {
+    const LUNAR: [[u16; 3]; 76] = [
+        [129, 531, 1006],
+        [217, 619, 925],
+        [206, 609, 915],
+        [126, 528, 1003],
+        [213, 616, 922], // 2029
+        [203, 605, 912],
+        [123, 624, 1001],
+        [211, 612, 919],
+        [131, 601, 908],
+        [219, 620, 927], // 2034
+        [208, 610, 916],
+        [128, 530, 1004],
+        [215, 618, 924],
+        [204, 607, 913],
+        [124, 527, 1002], // 2039
+        [212, 614, 920],
+        [201, 603, 910],
+        [122, 622, 928],
+        [210, 611, 917],
+        [130, 531, 1005], // 2044
+        [217, 619, 925],
+        [206, 608, 915],
+        [126, 529, 1004],
+        [214, 615, 922],
+        [202, 604, 911], // 2049
+        [123, 623, 930],
+        [211, 613, 919],
+        [201, 601, 907],
+        [219, 620, 926],
+        [208, 610, 916], // 2054
+        [128, 530, 1005],
+        [215, 617, 924],
+        [204, 606, 913],
+        [124, 625, 1002],
+        [212, 614, 921], // 2059
+        [202, 603, 909],
+        [121, 622, 928],
+        [209, 611, 917],
+        [129, 601, 1006],
+        [217, 619, 925], // 2064
+        [205, 608, 915],
+        [126, 528, 1003],
+        [214, 616, 923],
+        [203, 604, 911],
+        [123, 623, 929], // 2069
+        [211, 613, 919],
+        [131, 602, 908],
+        [219, 620, 926],
+        [207, 610, 916],
+        [127, 530, 1005], // 2074
+        [215, 617, 924],
+        [205, 606, 912],
+        [124, 624, 1001],
+        [212, 614, 920],
+        [202, 604, 910], // 2079
+        [122, 622, 928],
+        [209, 611, 917],
+        [129, 601, 1006],
+        [217, 619, 926],
+        [206, 607, 914], // 2084
+        [126, 527, 1003],
+        [214, 615, 922],
+        [203, 605, 911],
+        [124, 623, 929],
+        [210, 613, 918], // 2089
+        [130, 602, 908],
+        [218, 621, 927],
+        [207, 609, 916],
+        [127, 529, 1005],
+        [215, 617, 924], // 2094
+        [205, 606, 913],
+        [125, 624, 930],
+        [212, 614, 920],
+        [201, 604, 909],
+        [121, 623, 929], // 2099
+        [209, 612, 918], // 2100
+    ];
+    if let Some(&[spring, boat, moon]) = year.checked_sub(2025).and_then(|i| LUNAR.get(i)) {
+        if mmdd == spring || mmdd == spring + 1 || mmdd == 201 && spring == 131 {
+            return Some(SPRING);
+        }
+        if mmdd == boat {
+            return Some(56);
+        }
+        if mmdd == moon {
+            return Some(57);
+        }
+    }
+    match mmdd {
+        101 => Some(19),
+        214 => Some(91),
+        601 => Some(102),
+        1031 => Some(59),
+        1224 | 1225 => Some(58),
+        _ => None,
+    }
+}
+
+/// 场景仅覆盖可见布局与常用工具。贴图布局与挂点继续复用原有场景数据，不复制正文与快捷键。
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct SceneView {
+    pub theme: usize,
+    pub seasons: bool,
+    pub kit: ThemeKit,
+    pub schedule: ThemeSchedule,
+    pub line: [i32; 4],
+    pub braid: bool,
+    pub accent: u32,
+    pub linked: Option<bool>,
+    pub width: [i32; 2],
+    pub gap: i32,
+    pub hover: bool,
+    pub zoom: i32,
+    pub percent: i32,
+    pub anchor: usize,
+    pub focus: bool,
+    pub minimal: bool,
+    pub tools: Vec<usize>,
+    pub favorites: Vec<usize>,
+    pub home: usize,
+}
+impl SceneView {
+    fn clean(&mut self) {
+        self.theme = self.theme.min(MATERIALS.len() - 1);
+        self.schedule.clean();
+        if self.kit.check().is_err() {
+            self.kit = Default::default()
+        }
+        self.width[0] = self.width[0].clamp(40, 240);
+        self.width[1] = self.width[1].clamp(self.width[0], 240);
+        self.gap = self.gap.clamp(26, 64);
+        self.percent = self.percent.clamp(30, 95);
+        self.zoom = self.zoom.clamp(0, 50);
+        self.anchor = self.anchor.min(4);
+        self.home = self.home.min(8);
+        for list in [&mut self.tools, &mut self.favorites] {
+            let mut unique = HashSet::new();
+            list.retain(|&i| i < crate::tools::CARDS.len() && unique.insert(i));
+        }
+        self.tools.truncate(12)
+    }
+}
+/// 设备名称由 Windows 返回。纵向留白按逻辑像素记录，显示器移除后使用全局设置。
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct DisplayView {
+    pub top: i32,
+    pub anchor: usize,
+    pub percent: i32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_view: Option<SceneView>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub displays: HashMap<String, DisplayView>,
+    /// 演示保护只在本机手动开启，应用匹配只读当前进程名。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share_guard: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub meeting_apps: Vec<String>,
     pub version: u32,
     pub scenes: Vec<Scene>,
     pub scene: usize,
     pub theme: usize,
+    pub kit: ThemeKit,
+    pub schedule: ThemeSchedule,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub star_themes: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_themes: Vec<usize>,
+    /// 0 关闭，1 轻微，2 丰富。省电与减少动效优先。
+    pub ambient: u8,
     /// 仅在主动开启后按本机月份选用四季主题，普通主题沿用旧配置。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub follow_seasons: bool,
@@ -509,6 +905,10 @@ pub struct State {
     pub shot_seconds: u32,
     pub shot_outside: bool,
     pub hover_delay: u32,
+    /// 挂架预览位置，搜索结果继续优先使用窗口外的空位。
+    pub preview_anchor: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preview_files: bool,
     pub hide_delay: u32,
     /// 依次为左右键拖出动作。0 系统拖放，1 贴图，2 复制，3 取消。
     pub drag_actions: [usize; 2],
@@ -554,6 +954,16 @@ pub struct State {
     pub labels: HashMap<String, String>,
     /// 按路径保存用户填写的图片标签，不修改原文件的元数据。
     pub tags: HashMap<String, String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub annotations: HashMap<String, Annotation>,
+    /// 文件和链接没有篮子记录，只在明确挂入时记下加入日期，旧项目不猜测时间。
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub mounted_at: HashMap<String, u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub searches: Vec<SavedSearch>,
+    /// 各类型用户主动置顶或隐藏的菜单项，其余仍在「全部操作」中。
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub item_actions: HashMap<usize, Vec<i32>>,
     pub long_press: bool,
     pub update_notice: bool,
     pub notified_version: String,
@@ -584,7 +994,11 @@ pub struct State {
     pub tool_theme: usize,
     pub remember_tools: bool,
     pub common_tools: Vec<usize>,
+    /// 新建工具箱时打开的分类，不保存搜索词或上次处理内容。
+    pub tool_home: usize,
     pub setting_favorites: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub setting_recent: Vec<String>,
     /// 主卡片上的三个常用动作，其余始终保留在更多菜单。
     pub shot_actions: [u8; 3],
     pub suggest_shot: bool,
@@ -666,6 +1080,15 @@ pub fn default_toolbar() -> Vec<usize> {
 impl Default for State {
     fn default() -> Self {
         Self {
+            kit: ThemeKit::default(),
+            schedule: ThemeSchedule::default(),
+            star_themes: Vec::new(),
+            recent_themes: Vec::new(),
+            ambient: 1,
+            shared_view: None,
+            displays: HashMap::new(),
+            share_guard: false,
+            meeting_apps: Vec::new(),
             version: 2,
             scenes: vec![Scene::new("默认场景".into())],
             scene: 0,
@@ -696,6 +1119,8 @@ impl Default for State {
             shot_seconds: 4,
             shot_outside: true,
             hover_delay: 380,
+            preview_anchor: 0,
+            preview_files: false,
             hide_delay: 1250,
             drag_actions: [0, 1],
             instant_copy: false,
@@ -730,6 +1155,10 @@ impl Default for State {
             basket_view: 1,
             labels: HashMap::new(),
             tags: HashMap::new(),
+            annotations: HashMap::new(),
+            mounted_at: HashMap::new(),
+            searches: Vec::new(),
+            item_actions: HashMap::new(),
             long_press: true,
             update_notice: true,
             notified_version: String::new(),
@@ -757,7 +1186,9 @@ impl Default for State {
             tool_theme: 0,
             remember_tools: true,
             common_tools: vec![],
+            tool_home: 0,
             setting_favorites: vec![],
+            setting_recent: Vec::new(),
             shot_actions: [1, 2, 3],
             suggest_shot: false,
             smart_clip: false,
@@ -858,6 +1289,174 @@ pub const SHORTCUTS: [(&str, usize); 25] = [
     ("随手记", 24),
 ];
 impl State {
+    /// 主题包只含明确允许的绘制参数，不能捎带路径和工作区内容。
+    pub fn pack(&self) -> ThemePack {
+        ThemePack {
+            format: "ClothesRack.Theme.1".into(),
+            name: MATERIALS[self.theme].name.to_owned(),
+            theme: self.theme,
+            ink: if self.linked() { 0 } else { self.accent & 0xffffff },
+            line: [(self.line_color & 0xffffff) as i32, self.line_width, self.line_curve, self.line_clip as i32],
+            braid: self.line_braid,
+            kit: self.kit.clone(),
+        }
+    }
+    pub fn apply_pack(&mut self, pack: ThemePack) -> io::Result<()> {
+        pack.check()?;
+        self.choose_theme(pack.theme);
+        self.kit = pack.kit;
+        self.accent = pack.ink;
+        self.theme_link = Some(pack.ink == 0);
+        self.line_color = 0xff000000 | pack.line[0] as u32;
+        self.line_width = pack.line[1];
+        self.line_curve = pack.line[2];
+        self.line_clip = pack.line[3] as usize;
+        self.line_braid = pack.braid;
+        Ok(())
+    }
+    pub fn choose_theme(&mut self, id: usize) {
+        self.theme = id;
+        self.follow_seasons = false;
+        self.schedule.mode = 0;
+        self.schedule.holiday = false;
+        self.schedule.base = id;
+        self.recent_themes.retain(|v| *v != id);
+        self.recent_themes.insert(0, id);
+        self.recent_themes.truncate(12);
+    }
+    /// 先算常规轮换，再覆盖当天节日。节后自动回到原模式，普通手选不会被日期覆盖。
+    pub fn scheduled_theme(&self, year: usize, month: u16, day: u16, hour: u16) -> usize {
+        let schedule = &self.schedule;
+        if schedule.holiday {
+            if let Some(id) = festival(year, 100 * month + day) {
+                return id;
+            }
+        }
+        if self.follow_seasons {
+            return SEASONS[usize::from((month + 9) % 12 / 3)];
+        }
+        match schedule.mode {
+            1 | 2 => {
+                let mut seed = year as u64 * 372 + u64::from(month) * 31 + u64::from(day);
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if schedule.mode == 1 {
+                    SPRING + seed as usize % (MATERIALS.len() - SPRING)
+                } else if self.star_themes.is_empty() {
+                    schedule.base
+                } else {
+                    self.star_themes[seed as usize % self.star_themes.len()]
+                }
+            }
+            3 => {
+                if (7..19).contains(&hour) {
+                    schedule.day
+                } else {
+                    schedule.night
+                }
+            }
+            _ if schedule.holiday => schedule.base,
+            _ => self.theme,
+        }
+    }
+    pub fn refresh_theme(&mut self, at: u64) -> bool {
+        if !self.follow_seasons && self.schedule.mode == 0 && !self.schedule.holiday {
+            return false;
+        }
+        let t = crate::native::local_time(at);
+        let next = self.scheduled_theme(t.wYear as usize, t.wMonth, t.wDay, t.wHour);
+        let changed = self.theme != next;
+        self.theme = next;
+        changed
+    }
+
+    pub fn scene_view(&self) -> SceneView {
+        SceneView {
+            theme: self.theme,
+            seasons: self.follow_seasons,
+            kit: self.kit.clone(),
+            schedule: self.schedule.clone(),
+            line: [(self.line_color & 0xffffff) as i32, self.line_width, self.line_curve, self.line_clip as i32],
+            braid: self.line_braid,
+            accent: self.accent,
+            linked: self.theme_link,
+            width: [self.min, self.max],
+            gap: self.rod_gap,
+            hover: self.hover,
+            zoom: self.zoom,
+            percent: self.preview,
+            anchor: self.preview_anchor,
+            focus: self.rack_focus,
+            minimal: self.minimal_rack,
+            tools: self.common_tools.clone(),
+            favorites: self.favorite_tools.clone(),
+            home: self.tool_home,
+        }
+    }
+    pub fn apply_view(&mut self, mut v: SceneView) {
+        v.clean();
+        self.theme = v.theme;
+        self.follow_seasons = v.seasons;
+        self.kit = v.kit;
+        self.schedule = v.schedule;
+        self.line_color = 0xff000000 | v.line[0] as u32;
+        self.line_width = v.line[1].clamp(2, 16);
+        self.line_curve = v.line[2].clamp(-45, 65);
+        self.line_clip = v.line[3].clamp(0, 3) as usize;
+        self.line_braid = v.braid;
+        self.accent = v.accent;
+        self.theme_link = v.linked;
+        self.refresh_theme(now());
+        [self.min, self.max] = v.width;
+        self.rod_gap = v.gap;
+        self.hover = v.hover;
+        self.zoom = v.zoom;
+        self.preview = v.percent;
+        self.preview_anchor = v.anchor;
+        self.rack_focus = v.focus;
+        self.minimal_rack = v.minimal;
+        self.common_tools = v.tools;
+        self.favorite_tools = v.favorites;
+        self.tool_home = v.home;
+    }
+    /// 切换前保存当前偏好。连续进入两个独立场景仍保留最初的共用项。
+    pub fn switch_view(&mut self, next: usize) {
+        if next >= self.scenes.len() || next == self.scene {
+            return;
+        }
+        if self.rack().view.is_some() {
+            self.rack_mut().view = Some(self.scene_view());
+        } else if self.scenes[next].view.is_some() {
+            self.shared_view = Some(self.scene_view())
+        }
+        self.scene = next;
+        if let Some(view) = self.rack().view.clone() {
+            self.apply_view(view)
+        } else if let Some(v) = self.shared_view.take() {
+            self.apply_view(v)
+        }
+    }
+    pub fn independent_view(&mut self, i: usize, enable: bool) {
+        if enable == self.scenes[i].view.is_some() {
+            return;
+        }
+        if enable {
+            let view = self.scene_view();
+            if self.scene == i {
+                self.shared_view = Some(view.clone());
+            }
+            self.scenes[i].view = Some(view);
+        } else {
+            self.scenes[i].view = None;
+            if self.scene == i {
+                if let Some(v) = self.shared_view.take() {
+                    self.apply_view(v);
+                }
+            }
+        }
+    }
+
     /// 冬季跨年，无效月份不改变当前外观。
     pub fn refresh_season(&mut self, month: u16) -> bool {
         if !self.follow_seasons {
@@ -1043,7 +1642,10 @@ impl State {
             return Err(io::Error::other("桌面便签最多 64 KB、3000 行。可关闭桌面便签后继续编辑原记录。"));
         }
         let note = self.texts.iter_mut().find(|n| n.id == id).ok_or_else(|| io::Error::other("原便签已不存在"))?;
-        note.content = text;
+        if note.content != text {
+            note.content = text;
+            note.edited = Some(now());
+        }
         Ok(note.id.clone())
     }
     pub fn add_text(&mut self, s: String) -> Option<String> {
@@ -1069,6 +1671,8 @@ impl State {
                 id: id.clone(),
                 content: s,
                 created: now(),
+                edited: None,
+                template_number: None,
                 last_collected: None,
                 title: String::new(),
                 category: String::new(),
@@ -1192,6 +1796,7 @@ impl State {
         for path in &images {
             self.labels.remove(*path);
             self.tags.remove(*path);
+            self.annotations.remove(*path);
         }
         if !images.is_empty() {
             self.images.retain(|p| !images.contains(p));
@@ -1266,7 +1871,7 @@ impl State {
                     };
                     (added > 0 && added < cutoff).then(|| Item::Image(path.clone()))
                 })
-                .filter(|it| !protected.contains(it))
+                .filter(|it| !protected.contains(it) && !self.annotations.contains_key(it.path()))
                 .collect()
         } else {
             self.texts
@@ -1328,6 +1933,7 @@ impl State {
                 .iter_mut()
                 .flat_map(|r| r.items.iter_mut())
                 .chain(scene.bundles.iter_mut().flatten())
+                .chain(scene.covers.iter_mut().map(|v| &mut v.item))
                 .chain(scene.locked.iter_mut())
                 .chain(scene.temporary.iter_mut().map(|t| &mut t.item))
             {
@@ -1351,6 +1957,12 @@ impl State {
             }
         }
         if changed {
+            if let Some(at) = self.mounted_at.remove(old.path()) {
+                self.mounted_at.insert(new.path().to_owned(), at);
+            }
+            if let Some(a) = self.annotations.remove(old.path()) {
+                self.annotations.insert(new.path().to_owned(), a);
+            }
             if let Some(tags) = self.tags.remove(old.path()) {
                 self.tags.insert(new.path().to_owned(), tags);
             }
@@ -1371,9 +1983,40 @@ impl State {
         {
             return Err(io::Error::other("版本、场景或材质编号无效"));
         }
-        if self.follow_seasons {
-            self.refresh_season(crate::native::local_time(now()).wMonth);
+        self.displays.retain(|id, v| {
+            !id.is_empty()
+                && id.len() <= 128
+                && (0..=160).contains(&v.top)
+                && v.anchor <= 4
+                && (30..=95).contains(&v.percent)
+        });
+        self.meeting_apps.retain(|s| !s.is_empty() && !s.chars().any(char::is_control) && s.len() <= 260);
+        self.meeting_apps.truncate(16);
+        if self.rack().view.is_none() {
+            self.shared_view = None;
         }
+        if let Some(shared) = self.shared_view.as_mut() {
+            shared.clean();
+        }
+        for scene in &mut self.scenes {
+            if let Some(view) = scene.view.as_mut() {
+                view.clean();
+            }
+            if !scene.capture_folder.is_empty()
+                && (!Path::new(&scene.capture_folder).is_absolute() || scene.capture_folder.contains('\0'))
+            {
+                scene.capture_folder.clear()
+            }
+        }
+        self.schedule.clean();
+        self.kit.check()?;
+        self.ambient = self.ambient.min(2);
+        for list in [&mut self.star_themes, &mut self.recent_themes] {
+            let mut seen = HashSet::new();
+            list.retain(|&id| id < MATERIALS.len() && seen.insert(id))
+        }
+        self.recent_themes.truncate(12);
+        self.refresh_theme(now());
         let mut tools = HashSet::new();
         self.favorite_tools.retain(|&i| i < crate::tools::CARDS.len() && tools.insert(i));
         tools.clear();
@@ -1383,6 +2026,21 @@ impl State {
             n.chars().count() <= 36 && !n.contains(['\0', '\r', '\n']) && r.len() <= 12000 && !r.contains('\0')
         });
         self.recipes.truncate(40);
+        self.searches.retain(|v| {
+            !v.name.trim().is_empty()
+                && v.name.chars().count() <= 32
+                && !v.name.chars().any(char::is_control)
+                && !v.query.contains('\0')
+                && v.query.len() <= 4096
+                && v.kind <= 4
+                && v.days <= 6
+        });
+        self.searches.truncate(32);
+        self.item_actions
+            .retain(|&kind, items| kind < 4 && items.len() <= 64 && items.iter().all(|id| (-128..=128).contains(id)));
+        if self.annotations.values().any(|a| a.mark > 4 || a.text.len() > 64000 || a.text.contains('\0')) {
+            return Err(io::Error::other("挂件附注无效或超过 64 KB"));
+        }
         self.tool_zoom = self.tool_zoom.clamp(12, 32);
         self.tool_theme = self.tool_theme.min(2);
         self.tool_modes.retain(|&id, m| id < crate::tools::CARDS.len() && *m < 16);
@@ -1394,8 +2052,11 @@ impl State {
         tools.clear();
         self.common_tools.retain(|&id| id < crate::tools::CARDS.len() && tools.insert(id));
         self.common_tools.truncate(12);
+        self.tool_home = self.tool_home.min(8);
         self.setting_favorites.retain(|l| l.len() < 120);
         self.setting_favorites.truncate(32);
+        self.setting_recent.retain(|s| s.len() <= 120 && !s.chars().any(char::is_control));
+        self.setting_recent.truncate(12);
         self.file_clips.retain(|s| s.len() <= 32767 && !s.contains(['\0', '\r', '\n']) && Path::new(s).is_absolute());
         self.file_clips.truncate(50);
         self.redact_rules.retain(|r| !r.is_empty() && r.len() <= 300);
@@ -1549,6 +2210,7 @@ impl State {
         self.zoom = self.zoom.clamp(0, 50);
         self.preview = self.preview.clamp(30, 95);
         self.shot_seconds = self.shot_seconds.clamp(1, 60);
+        self.preview_anchor = self.preview_anchor.min(4);
         self.hover_delay = self.hover_delay.clamp(0, 3000);
         self.hide_delay = self.hide_delay.clamp(250, 10000);
         for (i, v) in self.drag_actions.iter_mut().enumerate() {
@@ -1563,6 +2225,18 @@ impl State {
     }
     /// 外部备份不能自行授予剪贴板、屏幕和自动收集权限，也不接管本机显示器及自启。
     pub fn keep_local(&mut self, prior: &State) {
+        // JSON 与迁移包使用同一边界，外部资料不能指定本机截图路径或自动触发提醒。
+        for scene in &mut self.scenes {
+            scene.capture_folder.clear();
+        }
+        for note in self.annotations.values_mut() {
+            note.alarm = 0;
+        }
+        self.setting_recent.clone_from(&prior.setting_recent);
+        self.displays.clone_from(&prior.displays);
+        self.share_guard = prior.share_guard;
+        self.meeting_apps.clone_from(&prior.meeting_apps);
+        self.preview_files = prior.preview_files;
         self.daily_backup = prior.daily_backup;
         self.trash_days = prior.trash_days;
         self.disk_limit_mb = prior.disk_limit_mb;
@@ -1631,6 +2305,13 @@ impl State {
             state.tool_recovery = false;
             state.trash_days = 0;
             state.disk_limit_mb = 0;
+            state.share_guard = false;
+            state.displays.clear();
+            state.meeting_apps.clear();
+            for scene in &mut state.scenes {
+                scene.capture_folder.clear();
+            }
+            state.preview_files = false;
             state.recent_tools.clear();
             state.tool_window = None;
             state.stickies.clear();
@@ -1638,6 +2319,9 @@ impl State {
             state.smart_clip = false;
             state.expire_secret = 0;
             state.suggest_shot = false;
+            for a in state.annotations.values_mut() {
+                a.alarm = 0;
+            }
             state.redact_rules.clear();
             state.note_retention = None;
             state.image_retention = None;
@@ -1753,6 +2437,8 @@ impl State {
                 id: string(&t["Id"]),
                 content: string(&t["Content"]),
                 created,
+                edited: None,
+                template_number: None,
                 last_collected: None,
                 title: String::new(),
                 category: String::new(),
@@ -1927,7 +2613,7 @@ impl State {
             self.tags
                 .retain(|path, t| paths.contains(path) && t.chars().count() <= 30 && !t.chars().any(char::is_control));
         }
-        if self.labels.is_empty() {
+        if self.labels.is_empty() && self.annotations.is_empty() && self.mounted_at.is_empty() {
             return;
         }
         let paths: HashSet<_> = self
@@ -1939,6 +2625,8 @@ impl State {
             .map(Item::path)
             .chain(self.images.iter().map(String::as_str))
             .collect();
+        self.annotations.retain(|path, a| paths.contains(path.as_str()) && a.active());
+        self.mounted_at.retain(|path, at| paths.contains(path.as_str()) && *at > 0);
         self.labels.retain(|path, name| {
             paths.contains(path.as_str())
                 && !name.trim().is_empty()
@@ -1979,6 +2667,7 @@ impl State {
             shot_preview,
             shot_seconds,
             shot_outside,
+            preview_anchor,
             hover_delay,
             hide_delay,
             drag_actions,
@@ -2024,6 +2713,7 @@ impl State {
             tool_theme,
             remember_tools,
             common_tools,
+            tool_home,
             minimal_rack,
             setting_favorites,
             launcher_key,
@@ -2033,6 +2723,9 @@ impl State {
             use_file_date,
             accent,
             theme_link,
+            star_themes,
+            schedule,
+            ambient,
             font_scale,
             compact_panel,
             rack_focus,
@@ -2065,6 +2758,9 @@ impl State {
             }
         }
         let mut next: Self = serde_json::from_value(config)?;
+        if input.contains_key("theme") && !input.contains_key("schedule") {
+            next.schedule = Default::default()
+        }
         if !input.contains_key("quick_note_key") && next.quick_note_key == (78, 3) {
             next.reserve_note_key();
         }
@@ -2145,7 +2841,9 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
         15 => 130.,
         SPRING..=31 => 150.,
         32..=55 | 92..=95 => 136.,
-        72..=79 | PIXEL_TRAIL => 114.,
+        72..=79 | PIXEL_TRAIL | 115 => 114.,
+        100 | 102 | 111 | 117 => 28.,
+        97 | 104 | 108 | 110 | 118 => 145.,
         84..=87 => 88.,
         _ => 200.,
     };
@@ -2696,6 +3394,81 @@ mod tests {
         assert_eq!(fixed.theme, SPRING);
         assert_eq!(MATERIALS[91].key, "berry");
         assert_eq!(MATERIALS[96].key, "pixel-trail");
+    }
+    #[test]
+    fn scene_preferences_restore_global_and_are_safe_to_import() {
+        let mut s = State { theme: 104, zoom: 25, preview_files: true, share_guard: true, ..Default::default() };
+        let mut next = Scene::new("个人".into());
+        next.id += 45;
+        s.scenes.push(next);
+        s.independent_view(1, true);
+        s.theme = 115;
+        s.switch_view(1);
+        assert_eq!(s.theme, 104);
+        s.theme = 109;
+        s.zoom = 7;
+        s.preview_anchor = 3;
+        s.rack_mut().capture_folder = r"D:\工作".into();
+        s.switch_view(0);
+        assert_eq!((s.theme, s.zoom), (115, 25));
+        s.switch_view(1);
+        assert_eq!((s.theme, s.zoom, s.preview_anchor), (109, 7, 3));
+        let prefs = s.preferences();
+        assert!(
+            !prefs.to_string().contains("工作")
+                && prefs.get("share_guard").is_none()
+                && prefs.get("preview_files").is_none()
+        );
+        s.independent_view(1, false);
+        assert_eq!(s.theme, 115);
+    }
+    #[test]
+    fn static_theme_sample_matches_gallery_and_rejects_external_content() {
+        let pack: ThemePack = serde_json::from_str(include_str!("../docs/示例/花间风铃.racktheme")).unwrap();
+        pack.check().unwrap();
+        assert_eq!(MATERIALS[pack.theme].name, "花间小站");
+        assert_eq!(MATERIALS[pack.kit.charm.unwrap()].name, "夏祭风铃");
+        let mut json = serde_json::to_value(&pack).unwrap();
+        json["url"] = "https://example.org/theme".into();
+        assert!(serde_json::from_value::<ThemePack>(json).is_err());
+        let mut invalid = pack;
+        invalid.kit.charm = None;
+        invalid.kit.png = "file:///local.png".into();
+        assert!(invalid.check().is_err());
+    }
+    #[test]
+    fn calendar_rules_and_pack_validation() {
+        let mut s = State { theme: 99, ..Default::default() };
+        s.schedule.holiday = true;
+        s.schedule.base = 99;
+        for (ymd, id) in
+            [((2027, 2, 6), 16), ((2027, 2, 8), 99), ((2027, 6, 9), 56), ((2027, 9, 15), 57), ((2027, 12, 25), 58)]
+        {
+            assert_eq!(s.scheduled_theme(ymd.0, ymd.1, ymd.2, 12), id);
+        }
+        s.schedule.mode = 3;
+        s.schedule.day = 107;
+        s.schedule.night = 110;
+        assert_eq!(s.scheduled_theme(2027, 4, 3, 18), 107);
+        assert_eq!(s.scheduled_theme(2027, 4, 3, 19), 110);
+        s.schedule.mode = 2;
+        s.star_themes = vec![97, 101, 104];
+        let pick = s.scheduled_theme(2027, 4, 4, 5);
+        assert!(s.star_themes.contains(&pick));
+        assert_eq!(s.scheduled_theme(2027, 4, 4, 21), pick);
+        s.choose_theme(115);
+        let original = s.pack();
+        let body = serde_json::to_value(&original).unwrap();
+        let mut bad = body.clone();
+        bad["kit"]["command"] = true.into();
+        assert!(serde_json::from_value::<ThemePack>(bad).is_err());
+        let mut restored = State::default();
+        restored.apply_pack(serde_json::from_value(body).unwrap()).unwrap();
+        assert_eq!(restored.pack(), original);
+        let mut invalid = original.clone();
+        invalid.kit.density = 0;
+        assert!(restored.apply_pack(invalid).is_err());
+        assert_eq!(restored.pack(), original);
     }
     #[test]
     fn motion() {

@@ -881,7 +881,7 @@ fn pinyin_text(s: &str, m: usize, sep: &str) -> io::Result<String> {
     Ok(result)
 }
 
-pub(in crate::tools) fn decode_file(path: &str, m: usize) -> io::Result<String> {
+pub(crate) fn decode_file(path: &str, m: usize) -> io::Result<String> {
     use std::io::Read;
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;

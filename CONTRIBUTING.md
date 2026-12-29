@@ -75,6 +75,7 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 | 将第二个参数换成 | 覆盖范围 |
 | --- | --- |
 | `--record-test` | 离屏合成窗口、MP4 与 GIF 编解码、多段时间轴、遮挡、封面、裁剪、便签和冻结对照，需要 Windows 媒体组件。不采集真实桌面及音频设备 |
+| `--workspace-test` | 主题包与搭配、场景往返、附注和分组、搜索、工具结果挂回、ZIP 校对、引导、操作历史、文件悬停与系统 PDF 翻页，使用合成样本 |
 | `--note-test` | 原生随手记窗口拖动与八向缩放、长文滚动、单击编辑、换杆、临时草稿、写入失败保护和窗口资源回收。复制行为另用 `--color-test` 在隔离剪贴板中核对 |
 | `--panel-test` | 侧边预览、保留规则、面板切换和窗口坐标 |
 | `--ocr-test` | 多图校对、跨页来源、文字定位、译稿失败保护、覆盖和检索，需要本机中文 OCR 语言包 |
@@ -85,8 +86,13 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 | `--stress` | 216 轮窗口、挂架和预览操作 |
 | `--public-test` | **会联网**。专测公开发布页、同版本摘要附件和断点续传，无需 GitHub CLI，不执行安装 |
 | `--update-test` | **会联网**。模拟旧版本，读取 GitHub 发布、分段下载和验证安装器，不执行安装 |
+| `--rollback-test` | **会联网**。从同一公开仓库读取 4.7.2，模拟中断后续传并核对 Windows 签名状态、摘要及版本，不执行安装与降级 |
 
 可在临时工作目录中将第二个参数换成旧版**合成**配置的绝对路径，以验证配置读取与导入。请勿提交真实的导出文件。更多测试结果和边界见[验收记录](docs/验收.md)。
+
+## 主题贡献
+
+制作静态搭配可以从[主题制作说明和示例](docs/主题制作.md)开始。提交内置图案请在 `assets/charms.svg` 使用原创矢量路径，不引入脚本、字体、外部地址或未经授权的第三方素材。保持已有 `MATERIALS` 编号，核对 `SERIES`、`CHARMS`、中英名称和图集映射。提交前运行挂饰完整性、对比度、布局以及 `--workspace-test`，使用合成资料确认深浅色和密集挂载的实拍。
 
 ## 提交变更
 
@@ -99,5 +105,7 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 ## 打包说明
 
 本项目使用本地构建，无需 GitHub Actions。常规构建生成未签名文件。可选签名使用当前用户证书存储区，执行 `./build.ps1 -Verify -SigningThumbprint <证书指纹> -TimestampServer <时间戳地址>`。主程序先签名、再封装，安装器签名后检查证书及时间戳，最后计算摘要。
+
+未传签名参数时，打包脚本要求两个 EXE 的 Authenticode 状态均为 `NotSigned`。若检测到其他状态会停止打包。已签名版本必须通过签名、时间戳及指纹检查。安装器封装的是同一份已处理的主程序，验收时还会比对解出的主程序摘要。可在 PowerShell 运行 `Get-AuthenticodeSignature -LiteralPath ./releases/ClothesRackSetup.exe` 复核安装器，或在「关于与更新 → 版本与签名」查看运行中的主程序。
 
 发布包含 `ClothesRack.exe`、`ClothesRackSetup.exe`、两个同名的 `.sha256` 文件和 `LICENSE.txt`。保持标签、Cargo 版本及 Windows 版本资源一致。自建分发版本需要检查 [更新源](src/update.rs)、名称、图标、应用标识及数据目录，避免与原应用混用。请保留 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 中的声明。

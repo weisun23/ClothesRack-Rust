@@ -11,7 +11,7 @@ fn bounds(app: &App, a: Act) -> io::Result<Area> {
         .map(|(r, _)| *r)
         .ok_or_else(|| io::Error::other(format!("没有命中区 {a:?}")))
 }
-fn snap(app: &App, name: &str) -> io::Result<()> {
+pub(super) fn snap(app: &App, name: &str) -> io::Result<()> {
     app.frame.as_ref().ok_or_else(|| io::Error::other("缺少窗口帧"))?.save(&app.root.join(format!("{name}.png")))
 }
 pub(super) fn files_ready(app: &mut App) -> io::Result<()> {
@@ -661,10 +661,14 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     let updated = "周五下午四点\n确认印刷稿并归档";
     input(app, updated)?;
     save_view(app, "单击编辑")?;
+    let started = now();
     button(app, Act::Save)?;
     let persisted = records::load(&app.root)?;
     let mut expected = original;
     expected.content = updated.into();
+    let edited = app.s.texts[0].edited;
+    assert_ok(edited.is_some_and(|at| (started..=now()).contains(&at)), "修改时间未单独更新")?;
+    expected.edited = edited;
     assert_ok(
         persisted.texts[0] == expected && persisted.rack() == &cards && persisted.favorites.contains(&item),
         "编辑改变位置、元数据、常驻或收藏",
@@ -1155,6 +1159,7 @@ fn workspace(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     storage::remember_removed(&app.root, &app.s, std::slice::from_ref(&note))?;
     assert_ok(!app.root.join("removed-records.json").exists(), "回收站未授权时写入历史")?;
     app.s.trash_days = 7;
+    app.s.texts[0].template_number = Some(41);
     storage::remember_removed(&app.root, &app.s, std::slice::from_ref(&note))?;
     app.s.forget(std::slice::from_ref(&note));
     app.save()?;
@@ -1165,8 +1170,9 @@ fn workspace(app: &mut App, report: &mut fs::File) -> io::Result<()> {
         app.s.texts.iter().any(|v| v.id == note.path()) && !app.root.join("removed-records.json").exists(),
         "回收记录还原失败",
     )?;
+    assert_ok(app.s.texts[0].template_number == Some(41), "回收站丢失模板编号")?;
     app.close();
-    writeln!(report, "通过 快捷启动、计算、标签和拼音搜索、磁盘扫描、记录回收默认关闭与手动恢复")
+    writeln!(report, "通过 快捷启动、计算、标签和拼音搜索、磁盘扫描、记录回收默认关闭、手动恢复及模板编号")
 }
 
 fn project(app: &mut App, report: &mut fs::File) -> io::Result<()> {

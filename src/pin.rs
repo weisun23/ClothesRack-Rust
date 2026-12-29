@@ -87,6 +87,11 @@ pub struct Pin {
     // 第一次更改像素时才保留原图。中键仅调整视图，数字 0 可恢复本次会话的原始画面。
     original: Option<Canvas>,
     pub label: Option<String>,
+    /// 附注单独画在预览边栏，不进入贴图、原图或复制像素。
+    pub caption: Option<String>,
+    /// 文件预览保留页码与折叠状态。视频只读取松手位置的一帧。
+    pub(super) document: Option<crate::files::FilePage>,
+    pub(super) seeking: Option<usize>,
     pub scale: f32,
     pub alpha: u8,
     pub through: bool,
@@ -145,6 +150,9 @@ impl Pin {
             img,
             original: None,
             label,
+            caption: None,
+            document: None,
+            seeking: None,
             scale,
             alpha: 255,
             through: false,
@@ -174,10 +182,8 @@ impl Pin {
             gif: None,
             pending_size: None,
         };
+        // 临时预览由调用端在附注、工具栏与最终位置就绪后一次显示，防止先闪到屏幕中央。
         pin.draw(true)?;
-        if preview {
-            show(hwnd, false)
-        }
         Ok(pin)
     }
     /// 隐藏组不再用定时器轮询可见性，重新显示时从当前 GIF 帧继续。
@@ -319,19 +325,21 @@ impl Pin {
         let show_bar = !self.mini
             && !self.tools_hidden
             && (!compact || work.w >= (184. * dpi) as i32 && work.h >= (112. * dpi) as i32);
+        let note = if self.preview && self.caption.is_some() && show_bar { (26. * dpi) as i32 } else { 0 };
         let bar = if show_bar { (if compact { 34. } else { 43. } * dpi) as i32 } else { 0 };
         if compact {
-            self.scale =
-                ((work.w - 20) as f32 / self.img.w as f32).min((work.h - bar - 20) as f32 / self.img.h as f32).min(1.);
+            self.scale = ((work.w - 20) as f32 / self.img.w as f32)
+                .min((work.h - bar - note - 20) as f32 / self.img.h as f32)
+                .min(1.);
         }
         let z = if self.mini { 160. / self.img.w.max(self.img.h) as f32 } else { self.scale };
         let iw = (self.img.w as f32 * z).round().max(1.) as i32;
         let ih = (self.img.h as f32 * z).round().max(1.) as i32;
         let max = if self.reader && !compact { self.percent as f32 / 100. } else { 1. };
         let vw = iw.min(((work.w as f32 * max) as i32 - 20).max(1));
-        let vh = ih.min(((work.h as f32 * max) as i32 - 20 - bar).max(1));
+        let vh = ih.min(((work.h as f32 * max) as i32 - 20 - bar - note).max(1));
         let w = if compact { work.w } else { (vw + 20).max(if show_bar { (335. * dpi) as i32 } else { 64 }) };
-        let h = vh + 20 + bar;
+        let h = vh + 20 + bar + note;
         let mut c = Canvas::new(w, h)?;
         c.clear(0);
         c.dark = self.dark;
@@ -344,7 +352,67 @@ impl Pin {
         c.smoothing(self.smooth);
         c.clipped(&self.img, self.image_bounds, self.viewport);
         self.hits.clear();
-        if show_bar && compact {
+        if let Some(label) = self.caption.as_deref().filter(|_| note > 0) {
+            c.scale(dpi);
+            let r = rect(12, ((vh + 11) as f32 / dpi) as i32, (w as f32 / dpi) as i32 - 24, 24);
+            c.rounded(r, 6, crate::paint::PALE);
+            c.literal(label, r.inset(3), 12, crate::paint::INK, false, false);
+        }
+        if let Some(doc) = self.document.filter(|_| show_bar && self.preview) {
+            c.scale(dpi);
+            let width = (w as f32 / dpi) as i32;
+            let y = ((h - bar) as f32 / dpi) as i32 - 3;
+            let fold = if doc.json && doc.folded {
+                "展开"
+            } else if doc.json {
+                "折叠"
+            } else {
+                "固定"
+            };
+            if width >= 208 {
+                button(
+                    &mut c,
+                    &mut self.hits,
+                    if doc.json { Act::Folder } else { Act::Lock },
+                    rect(12, y, 54, 27),
+                    fold,
+                    true,
+                    Act::None,
+                );
+                button(&mut c, &mut self.hits, Act::Close, rect(width - 46, y, 34, 27), "×", false, Act::None);
+                if doc.video {
+                    let track = rect(81, y + 2, width - 148, 23);
+                    let fraction = self.seeking.unwrap_or(doc.index) as f32 / doc.pages.saturating_sub(1).max(1) as f32;
+                    c.rounded(rect(track.x, y + 12, track.w, 4), 2, HAIR);
+                    let len = (track.w as f32 * fraction) as i32;
+                    c.rounded(rect(track.x, y + 12, len.max(2), 4), 2, BLUE);
+                    c.rounded(rect(track.x + len - 6, y + 8, 12, 12), 6, BLUE);
+                    self.hits.push((track.inset(-5), Act::Slider));
+                    let seconds = self.seeking.unwrap_or(doc.index) / 10;
+                    let value = format!(
+                        "{:02}:{:02} / {:02}:{:02}",
+                        seconds / 60,
+                        seconds % 60,
+                        doc.pages / 600,
+                        doc.pages / 10 % 60
+                    );
+                    let badge = rect(width / 2 - 55, y - 33, 110, 24);
+                    c.rounded(badge, 6, 0xe51a3045);
+                    c.literal(&value, badge, 12, WHITE, true, true);
+                } else if doc.pages > 1 {
+                    let label = format!("{}/{}", doc.index + 1, doc.pages);
+                    let mid = (width + 20) / 2;
+                    let gap = ((width - 124) / 2).clamp(36, 72);
+                    button(&mut c, &mut self.hits, Act::Prev, rect(mid - gap, y, 26, 27), "‹", false, Act::None);
+                    c.literal(&label, rect(mid - gap + 26, y, 2 * gap - 52, 27), 11, INK, false, true);
+                    button(&mut c, &mut self.hits, Act::Next, rect(mid + gap - 26, y, 26, 27), "›", false, Act::None);
+                } else {
+                    c.text("本机预览", rect(71, y, width - 120, 27), 12, MUTED, false, true);
+                }
+            } else {
+                c.text("滚轮翻页", rect(8, y, width - 16, 26), 11, MUTED, false, true);
+            }
+        } else if show_bar && compact {
             c.scale(dpi);
             let width = (w as f32 / dpi) as i32;
             let y = ((h - bar) as f32 / dpi) as i32 - 3;
@@ -434,6 +502,9 @@ impl Pin {
     }
     pub fn fixed(&mut self) {
         self.preview = false;
+        self.document = None;
+        self.seeking = None;
+        self.caption = None;
         self.side = None;
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;

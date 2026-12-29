@@ -1,6 +1,6 @@
 //! 短时截图操作卡。只保留缩略图和路径，建议仅在用户启用时在本机计算。
 use super::*;
-pub(super) const ACTIONS: [(Act, &str); 9] = [
+pub(super) const ACTIONS: [(Act, &str); 12] = [
     (Act::Copy, "复制"),
     (Act::Pin, "贴图"),
     (Act::Edit, "编辑"),
@@ -10,6 +10,9 @@ pub(super) const ACTIONS: [(Act, &str); 9] = [
     (Act::Table, "转表格"),
     (Act::Translate, "翻译"),
     (Act::Review, "脱敏"),
+    (Act::Annotate, "写附注"),
+    (Act::Flag, "标记"),
+    (Act::Alarm, "提醒"),
 ];
 const PREVIEW: Act = Act::Tool(199);
 pub(super) struct Card {
@@ -44,10 +47,10 @@ impl Card {
     }
     pub(super) fn draw(&mut self, s: &State, sample: Option<&Path>) -> io::Result<()> {
         let k = self.ratio;
-        let height = if self.expanded { 278 } else { 202 };
+        let height = if self.expanded { 312 } else { 202 };
         let mut c = Canvas::new((308. * k) as i32, (height as f32 * k) as i32)?;
         c.dark = dark_mode(s.appearance);
-        c.style(s.accent, 100);
+        c.style(s.panel_ink(s.theme), s.font_scale);
         c.clear(0);
         c.scale(k);
         c.card(rect(7, 7, 294, height - 14));
@@ -82,7 +85,11 @@ impl Card {
                 index += 1;
             }
         }
-        c.rounded(rect(20, 20 + shift, 7, 7), 3, 0xff139166);
+        c.rounded(rect(20, 20 + shift, 7, 7), 3, if s.linked() { MATERIALS[s.theme].ink } else { 0xff139166 });
+        if s.linked() && s.theme >= model::SPRING {
+            c.rounded(rect(18, 40 + shift, 42, 3), 1, MATERIALS[s.theme].cord);
+            c.rounded(rect(64, 40 + shift, 11, 3), 1, MATERIALS[s.theme].trim);
+        }
         c.text(&head, rect(35, 10 + shift, 184, 27), 12, INK, true, false);
         editor::icon_button(&mut c, &mut self.hits, rect(264, 9 + shift, 28, 28), Act::Close, self.hot, false, true);
         c.rounded(rect(17, 41 + shift, 274, 103), 8, paint::PALE);
@@ -301,6 +308,7 @@ impl App {
         self.dismiss_shot();
         let item = Item::Image(path.clone());
         match action {
+            Act::Annotate | Act::Flag | Act::Alarm => self.annotate(&item, action)?,
             Act::SendTool => self.send_items(vec![item])?,
             Act::Ocr => self.extract_text(path)?,
             Act::Translate => {
@@ -337,6 +345,7 @@ pub(super) struct Pending {
     pub img: Canvas,
     pub seq: u32,
     pub fingerprint: u64,
+    pub external: bool,
     pub worker: std::thread::JoinHandle<io::Result<(String, Vec<u8>)>>,
 }
 impl App {
@@ -346,6 +355,8 @@ impl App {
         }
         let seq = unsafe { GetClipboardSequenceNumber() };
         let root = self.root.clone();
+        let folder = self.s.rack().capture_folder.clone();
+        let external = !folder.is_empty();
         let (w, h) = (img.w, img.h);
         let pixels = img.pixels().to_vec();
         let worker = std::thread::Builder::new().name("capture-save".into()).spawn(move || {
@@ -354,9 +365,16 @@ impl App {
             drop(pixels);
             let png = frame.png()?;
             drop(frame);
-            Ok((records::store_png(&root, &png)?, png))
+            let path = if external {
+                // 选过的目录可能被替换或挂到网络盘，保存前再次核对。
+                files::local_entry(Path::new(&folder))?;
+                records::store_png_in(Path::new(&folder), &png)?
+            } else {
+                records::store_png(&root, &png)?
+            };
+            Ok((path, png))
         })?;
-        self.pending_shot = Some(Pending { img, seq, fingerprint, worker });
+        self.pending_shot = Some(Pending { img, seq, fingerprint, worker, external });
         self.timer(SHOT_SAVED, 24);
         if let Some(ed) = &mut self.ed {
             ed.flash = "正在保存截图…".into()
@@ -376,12 +394,10 @@ impl App {
         }
         self.timer(SHOT_SAVED, 0);
         let Some(p) = self.pending_shot.take() else { return Ok(()) };
-        let result = p
-            .worker
-            .join()
-            .map_err(|_| io::Error::other("截图保存线程中断"))
-            .and_then(|v| v)
-            .and_then(|(file, png)| self.register_image(p.fingerprint, file, false, Some((p.img, png, p.seq))));
+        let result =
+            p.worker.join().map_err(|_| io::Error::other("截图保存线程中断")).and_then(|v| v).and_then(
+                |(file, png)| self.register_image(p.fingerprint, file, p.external, Some((p.img, png, p.seq))),
+            );
         if let Err(e) = result {
             if let Some(ed) = &mut self.ed {
                 ed.flash = "保存失败，已保留选区，可另存或重试".into()

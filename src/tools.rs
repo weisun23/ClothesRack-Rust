@@ -232,6 +232,7 @@ fn modes(id: usize) -> &'static [&'static str] {
         77 => &["全部待办", "未完成", "已完成", "便签原文"],
         79 => &["另存副本", "原地改名"],
         80 => &["按内容", "仅大小"],
+        83 => &["仅图片", "图片和 ZIP"],
         84 => &["右下白色", "右下深色", "居中", "平铺"],
         89 => &["展开模板", "变量清单"],
         _ => &[],
@@ -570,6 +571,8 @@ enum Action {
     ToggleTodo,
     Order(usize),
     SaveTask,
+    HangResult,
+    StartPage,
     Tool(usize),
     Star(usize),
     Back,
@@ -630,6 +633,8 @@ enum Action {
 }
 #[derive(Default)]
 struct Draft {
+    /// 只在内存里保存实际发送来源，避免把结果放到另一场景或已挪走的槽位。
+    source_item: Option<(u64, Item)>,
     // 仅在本次工具箱会话保存，退出时整体释放。
     fields: [String; 3],
     sheet: sheet::Sheet,
@@ -975,7 +980,7 @@ impl Toolbox {
                     _ => dark_mode(s.appearance),
                 },
                 style: (s.panel_ink(s.theme), s.font_scale, s.compact_panel),
-                group: 0,
+                group: s.tool_home.min(8),
                 query: String::new(),
                 list: vec![],
                 favorites: s.favorite_tools.clone(),
@@ -1993,7 +1998,8 @@ impl Toolbox {
             "搜索结果"
         };
         self.link(c, rect(x + w - 263, 18, 111, 34), "编辑器设置", Action::Style);
-        c.text(title, rect(x, 14, w - 212, 40), 24, INK, true, false);
+        self.link(c, rect(x + w - 364, 18, 96, 34), "首页分类", Action::StartPage);
+        c.text(title, rect(x, 14, w - 370, 40), 24, INK, true, false);
         let help = if self.query.is_empty() {
             if self.group < 2 {
                 local("拖动卡片调整顺序，点击星标收藏。", "Drag to reorder. Select a star to save.")
@@ -2140,7 +2146,12 @@ impl Toolbox {
         self.button(c, rect(x, 18, 36, 33), if self.collapsed { "»" } else { "«" }, Action::Collapse, false);
         c.rounded(rect(x + 48, 14, 43, 43), 12, paper);
         icons::icon(c, id, rect(x + 48, 14, 43, 43), fg);
-        c.text(title, rect(x + 103, 10, w - 460, 44), if w < 815 { 17 } else { 20 }, INK, true, false);
+        let hang = !matches!(id, 55 | 56 | 91 | 114 | 128);
+        let button_offset = if hang { 84 } else { 0 };
+        c.text(title, rect(x + 103, 10, w - 460 - button_offset, 44), if w < 815 { 17 } else { 20 }, INK, true, false);
+        if hang {
+            self.button(c, rect(x + w - 440, 18, 80, 32), "挂回…", Action::HangResult, false);
+        }
         self.link(c, rect(x + w - 357, 18, 45, 32), "样式", Action::Style);
         if !self.separate {
             self.link(c, rect(x + w - 310, 18, 76, 32), "新窗口", Action::Detach)
@@ -2997,6 +3008,7 @@ impl Toolbox {
     }
 
     fn replace_source(&mut self, text: String) {
+        self.draft.source_item = None;
         if self.draft.selection.take().is_some() {
             self.draft.restore = None
         } else if !self.draft.fields[0].is_empty() && text != self.draft.fields[0] {
@@ -3009,6 +3021,7 @@ impl Toolbox {
     }
     fn open_path(&mut self, path: &str) -> io::Result<()> {
         let Some(id) = self.selected else { return Err(io::Error::other("请先选择工具")) };
+        self.draft.source_item = None;
         if id == 128 {
             return self.lan_files(vec![path.to_owned()]);
         }
@@ -3726,6 +3739,7 @@ impl App {
         }
         self.direct_tool(id)?;
         let Some(t) = self.toolbox.as_mut().filter(|t| t.selected == Some(id)) else { return Ok(()) };
+        t.draft.source_item = None;
         if id == 121 {
             if !t.can_replace_translation()? {
                 return Ok(());
@@ -3760,6 +3774,11 @@ impl App {
         Ok(())
     }
     pub(super) fn send_items(&mut self, items: Vec<Item>) -> io::Result<()> {
+        let origin =
+            items.first().filter(|it| self.s.rack().locate(it).is_some()).map(|it| (self.s.rack().id, it.clone()));
+        self.send_to_tool(items, origin)
+    }
+    fn send_to_tool(&mut self, items: Vec<Item>, origin: Option<(u64, Item)>) -> io::Result<()> {
         self.stop_hover();
         if items.is_empty() {
             self.flash("先选择要处理的内容");
@@ -3769,16 +3788,33 @@ impl App {
             if items.len() > 1 {
                 match popup(
                     self.h,
-                    &[(1, "图片篮子批处理", false), (2, "多图识别为表格", false), (3, "加入文件中转站", false)],
+                    &[
+                        (1, "图片篮子批处理", false),
+                        (4, "批量压缩并打包…", false),
+                        (2, "多图识别为表格", false),
+                        (3, "加入文件中转站", false),
+                    ],
                 ) {
+                    4 => {
+                        self.direct_tool(83)?;
+                        if let Some(t) = self.toolbox.as_mut() {
+                            t.draft.mode = 1;
+                            t.batch_paths(83, items.iter().map(|v| v.path().into()).collect())?;
+                            t.draft.source_item = origin;
+                            t.render()?;
+                        }
+                        return Ok(());
+                    }
                     n @ (2 | 3) => {
                         self.direct_tool(if n == 2 { 120 } else { 113 })?;
                         if let Some(t) = self.toolbox.as_mut() {
                             let paths = items.iter().map(|i| i.path().to_owned()).collect();
                             if n == 2 {
+                                t.draft.source_item = origin;
                                 return t.identify_table(paths, None);
                             }
                             t.batch_paths(113, paths)?;
+                            t.draft.source_item = origin;
                             return t.render();
                         }
                         return Ok(());
@@ -3804,6 +3840,7 @@ impl App {
             if id == 120 {
                 self.direct_tool(id)?;
                 if let Some(t) = self.toolbox.as_mut() {
+                    t.draft.source_item = origin;
                     return t.identify_table(vec![items[0].path().to_owned()], None);
                 }
                 return Ok(());
@@ -3814,6 +3851,7 @@ impl App {
             self.direct_tool(id)?;
             let Some(t) = self.toolbox.as_mut() else { return Ok(()) };
             t.open_path(items[0].path())?;
+            t.draft.source_item = origin;
             return t.render();
         }
         if let [Item::File(path)] = &items[..] {
@@ -3859,6 +3897,7 @@ impl App {
                     t.draft.mode = 1
                 }
                 t.open_path(path)?;
+                t.draft.source_item = origin;
                 t.render()?
             }
             return Ok(());
@@ -3880,6 +3919,7 @@ impl App {
             self.direct_tool(id)?;
             if let Some(t) = self.toolbox.as_mut() {
                 t.batch_paths(id, items.iter().map(|it| it.path().to_owned()).collect())?;
+                t.draft.source_item = origin;
                 t.render()?
             }
             return Ok(());
@@ -3888,6 +3928,7 @@ impl App {
             self.direct_tool(113)?;
             if let Some(win) = self.toolbox.as_mut() {
                 win.batch_paths(113, items.iter().map(|i| i.path().to_string()).collect())?;
+                win.draft.source_item = origin;
                 win.render()?;
             }
             return Ok(());
@@ -3924,10 +3965,14 @@ impl App {
         let menu = ids.iter().map(|&i| (i as u32, CARDS[i].2, false)).collect::<Vec<_>>();
         let id = popup(self.h, &menu) as usize;
         match id {
-            0 => Ok(()),
+            0 => return Ok(()),
             41 | 63 if lines.len() == 2 => self.send_text(id, lines.remove(0), lines.pop()),
             _ => self.send_text(id, lines.join(&self.s.merge_separator), None),
+        }?;
+        if let Some(t) = self.toolbox.as_mut().filter(|t| t.selected == Some(id)) {
+            t.draft.source_item = origin;
         }
+        Ok(())
     }
     /// 由用户明确选择下一个工具。复用目标草稿的恢复操作，不改变系统剪贴板。
     fn forward_result(&mut self, id: usize) -> io::Result<()> {
@@ -3935,8 +3980,147 @@ impl App {
         if t.busy() || t.draft.result.is_empty() || t.draft.result.len() > 1_000_000 {
             return Err(io::Error::other("结果为空、过长或尚未完成"));
         }
-        self.send_text(id, t.draft.result.clone(), None)
+        let origin = t.draft.source_item.clone();
+        self.send_text(id, t.draft.result.clone(), None)?;
+        if let Some(t) = self.toolbox.as_mut().filter(|v| v.selected == Some(id)) {
+            t.draft.source_item = origin;
+        }
+        Ok(())
     }
+    /// 工具结果必须由用户选杆。保留原件及原顺序，不替换已挂的同文记录。
+    fn hang_result(&mut self, target: Option<(usize, usize)>) -> io::Result<()> {
+        use std::io::Write;
+        let Some(t) = self.toolbox.as_mut() else { return Ok(()) };
+        if self.s.presenting || t.busy() || t.draft.invalid || t.selected.is_none() || t.selected == Some(91) {
+            return Err(io::Error::other("请先完成处理，确认结果后再挂上"));
+        }
+        let id = t.selected.unwrap();
+        if matches!(id, 79 | 81..=85 | 90 | 108 | 109 | 113) && t.draft.exported.is_none() {
+            return Err(io::Error::other("请先导出实际文件，再挂回结果，原件保持不变"));
+        }
+        let scene = self.s.rack();
+        let origin =
+            t.draft.source_item.as_ref().filter(|(key, _)| *key == scene.id).and_then(|(_, it)| scene.locate(it));
+        let (to, slot) = if let Some(target) = target {
+            target
+        } else {
+            let mut menu = Vec::new();
+            if origin.is_some() {
+                menu.push((90, "挂在原件右侧", true));
+            }
+            menu.extend(scene.rods.iter().enumerate().map(|(i, r)| (i as u32 + 1, r.name.as_str(), self.ui.row == i)));
+            match popup(t.h, &menu) {
+                90 => {
+                    let Some((r, i)) = origin else { return Ok(()) };
+                    (r, i + 1)
+                }
+                n if n > 0 => (n as usize - 1, usize::MAX),
+                _ => return Ok(()),
+            }
+        };
+        if scene.rods.get(to).is_none_or(|r| r.items.len() >= CAPACITY) {
+            return Err(io::Error::other("目标杆已满，请换一根杆"));
+        }
+        let before = self.s.clone();
+        let mut created = None;
+        let item = if let Some(dir) = t.draft.exported.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            if !dir.is_dir() {
+                return Err(io::Error::other("输出目录已移走"));
+            }
+            let archive = dir.join("中转文件.zip");
+            let zipped = matches!((id, t.draft.mode), (83, 1) | (109, 0) | (113, 2));
+            let target = if zipped {
+                if !archive.is_file() {
+                    return Err(io::Error::other("压缩包已移走，请重新打包"));
+                }
+                archive
+            } else {
+                dir.clone()
+            };
+            let path = target.to_string_lossy().to_string();
+            self.s.mounted_at.entry(path.clone()).or_insert_with(now);
+            Item::File(path)
+        } else if matches!(id, 69 | 106 | 119) && t.workbook.is_some()
+            || matches!(id, 2 | 53 | 105..=107 | 119) && t.image.is_some()
+        {
+            let png;
+            let (ext, bytes) = if let Some(data) = &t.workbook {
+                (
+                    if id == 106 {
+                        "ico"
+                    } else if t.image.is_some() {
+                        "jpg"
+                    } else {
+                        "xlsx"
+                    },
+                    data.as_slice(),
+                )
+            } else {
+                png = t.image.as_ref().unwrap().png()?;
+                ("png", png.as_slice())
+            };
+            let folder = self.root.join("Imported");
+            fs::create_dir_all(&folder)?;
+            files::ordinary(&folder)?;
+            let path = folder.join(format!("工具结果_{}_{}.{}", now(), id, ext));
+            let mut file = fs::File::create_new(&path)?;
+            if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+            created = Some(path.clone());
+            let item = Item::from_file(path.to_string_lossy().into_owned());
+            if matches!(item, Item::Image(_)) {
+                self.s.collect(item.path().to_owned(), false, false);
+            } else {
+                self.s.mounted_at.insert(item.path().into(), now());
+            }
+            item
+        } else {
+            let body = match id {
+                120 => t.draft.sheet.delimited(false)?,
+                12 if !t.draft.result.is_empty() => t.draft.result.clone(),
+                12 | 77 => t.draft.fields[0].clone(),
+                _ => t.draft.result.clone(),
+            };
+            let key = self.s.add_text(body).ok_or_else(|| io::Error::other("没有可挂上的文字或结果过长"))?;
+            Item::Note(key)
+        };
+        if self.s.rack().locate(&item).is_some() {
+            self.s = before;
+            t.info("相同内容已挂在当前场景，保留原位", false);
+            return t.render();
+        }
+        if !self.s.rack_mut().place(item, to, slot) {
+            self.s = before;
+            if let Some(path) = created {
+                let _ = fs::remove_file(path);
+            }
+            return Err(io::Error::other("挂杆不可用"));
+        }
+        self.s.rack_mut().rods[to].collapsed = false;
+        self.remember(before);
+        if let Err(e) = self.save() {
+            if let Some(path) = created {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e);
+        }
+        self.ui.row = to;
+        self.ui.target = to;
+        let dir = self.toolbox.as_ref().and_then(|t| t.draft.exported.clone()).filter(|p| !p.as_os_str().is_empty());
+        self.log_activity(format!("{} · 已挂回", CARDS[id].2), dir);
+        self.paint()?;
+        let name = &self.s.rack().rods[to].name;
+        if let Some(t) = self.toolbox.as_mut() {
+            t.info(&format!("已挂到「{name}」"), false);
+            t.render()?;
+        }
+        records::log(&self.root, &format!("工具结果挂回 编号={id} 目标杆={to}"));
+        Ok(())
+    }
+
     fn tools_action(&mut self, a: Action) -> io::Result<()> {
         let Some(t) = &mut self.toolbox else { return Ok(()) };
         if let Action::Tool(i) = a {
@@ -3948,6 +4132,18 @@ impl App {
             }
         }
         match a {
+            Action::HangResult => self.hang_result(None),
+            Action::StartPage => {
+                let rows = [0, 1, 8, 2, 3, 4, 5, 6, 7]
+                    .map(|i| (i as u32 + 1, if i == 8 { "最近使用" } else { GROUPS[i] }, self.s.tool_home == i));
+                let Some(n) = popup(t.h, &rows).checked_sub(1) else { return Ok(()) };
+                self.s.tool_home = n as usize;
+                t.act(Action::Group(n as usize))?;
+                t.render()?;
+                self.save()?;
+                records::log(&self.root, &format!("工具箱首页 分类={n}"));
+                Ok(())
+            }
             Action::OcrLine(index) if matches!(t.selected, Some(3 | 121)) => t.ocr_line(index),
             Action::Lan(5) if t.selected == Some(113) => {
                 let files = t.draft.fields[0].lines().map(str::to_owned).collect::<Vec<_>>();
@@ -5140,6 +5336,77 @@ impl Toolbox {
     pub(super) fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.h) != 0 }
     }
+}
+
+/// 用真实工具输出验证挂回时的位置和重复记录处理。
+pub(super) fn verify_return(app: &mut App, root: &Path) -> io::Result<()> {
+    use crate::verify::{assert_ok, pump};
+    app.s.tool_home = 2;
+    app.open_tools()?;
+    assert_ok(app.toolbox.as_ref().is_some_and(|t| t.group == 2), "工具箱未使用偏好的首页分类")?;
+    let settle = |app: &mut App| -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        pump(app, 60)?;
+        while app.toolbox.as_ref().is_some_and(|t| t.busy() || t.job.is_some()) && Instant::now() < deadline {
+            pump(app, 40)?
+        }
+        assert_ok(!app.toolbox.as_ref().unwrap().busy(), "挂回结果未就绪")
+    };
+    let src = app.s.rack().rods[0].items[0].clone();
+    let bytes = fs::read(src.path())?;
+    app.send_text(18, r#"{"核对":"运费","数量":3}"#.into(), None)?;
+    app.tools_action(Action::Run)?;
+    settle(app)?;
+    let t = app.toolbox.as_ref().unwrap();
+    assert_ok(!t.draft.result.is_empty() && t.hits.iter().any(|p| p.1 == Action::HangResult), "缺少结果挂回按钮")?;
+    t.snapshot(&root.join("结果挂回.png"))?;
+    let expected = t.draft.result.clone();
+    app.hang_result(Some((0, 1)))?;
+    assert_ok(
+        app.s.rack().rods[0].items[1].name(&app.s) == expected && app.s.rack().rods[0].items[0] == src,
+        "挂回落点错误",
+    )?;
+    let count = app.s.texts.len();
+    app.hang_result(Some((0, 1)))?;
+    assert_ok(app.s.texts.len() == count, "重复挂回创建新记录")?;
+    app.send_text(53, "示例二维码 2027".into(), None)?;
+    app.tools_action(Action::Run)?;
+    settle(app)?;
+    app.hang_result(Some((1, 0)))?;
+    let img = &app.s.rack().rods[1].items[0];
+    assert_ok(
+        matches!(img, Item::Image(_))
+            && fs::read(src.path())? == bytes
+            && !app.s.owned.contains(img.path())
+            && Canvas::load(img.path(), 160).is_ok(),
+        "图片挂回不完整",
+    )?;
+    let input = app.s.images.iter().filter(|s| app.s.screenshots.contains(*s)).take(2).cloned().collect::<Vec<_>>();
+    let output = batch::process(
+        83,
+        1,
+        [input.join("\n"), "150".into(), String::new()],
+        Some(root.into()),
+        &AtomicUsize::new(0),
+    )?;
+    app.direct_tool(83)?;
+    let t = app.toolbox.as_mut().unwrap();
+    t.cancel();
+    t.draft.mode = 1;
+    t.draft.exported = output.exported;
+    t.draft.result = output.text;
+    t.draft.invalid = false;
+    let archive = t.draft.exported.as_ref().unwrap().join("中转文件.zip");
+    let zip = zip::ZipArchive::new(fs::File::open(&archive)?)?;
+    assert_ok(zip.len() == 2, "图片压缩包内容数量错误")?;
+    drop(zip);
+    app.hang_result(Some((0, 1)))?;
+    assert_ok(
+        app.s.rack().rods[0].items[1].path() == archive.to_string_lossy() && fs::read(src.path())? == bytes,
+        "挂回 ZIP 结果或原件有误",
+    )?;
+    app.toolbox.take();
+    Ok(())
 }
 
 /// 验收覆盖真实点击、搜索输入、窗口缩放和工作线程的返回路径，只使用合成内容。

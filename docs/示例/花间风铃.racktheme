@@ -1,0 +1,18 @@
+{
+  "format": "ClothesRack.Theme.1",
+  "name": "花间风铃",
+  "theme": 113,
+  "ink": 0,
+  "line": [2398591, 7, 35, 0],
+  "braid": false,
+  "kit": {
+    "size": 110,
+    "density": 90,
+    "charm": 64,
+    "peg": 1,
+    "basket": 1,
+    "envelope": 2,
+    "tools": 113,
+    "pattern": 4
+  }
+}

@@ -22,6 +22,7 @@ pub enum Page {
     Tools,
     Pins,
     Storage,
+    Activity,
     Editor,
     Long,
 }
@@ -39,6 +40,7 @@ impl Page {
                 | Self::Scenes
                 | Self::Pins
                 | Self::Storage
+                | Self::Activity
         )
     }
 }
@@ -52,6 +54,7 @@ pub enum Act {
     Compare(usize),
     CancelFiles,
     Presentation,
+    ShareGuard,
     ClipPause,
     IgnoreWords,
     Separator,
@@ -66,6 +69,7 @@ pub enum Act {
     NotePreview(usize),
     Backup,
     RestoreRecords,
+    Activity(usize),
     QuickText,
     Sensitive,
     Range(usize),
@@ -89,6 +93,9 @@ pub enum Act {
     DiskRow(usize),
     DiskPick(usize),
     Releases,
+    PreviousVersion,
+    CheckSignature,
+    Tour(usize),
     License,
     Format,
     RecoverDraft,
@@ -132,6 +139,8 @@ pub enum Act {
     Series(usize, usize),
     CurrentTheme,
     ThemeLink,
+    ThemeOptions,
+    Studio(usize),
     FollowSeasons,
     LineStyle,
     LineChoice(usize),
@@ -182,6 +191,7 @@ pub enum Act {
     HoverTime,
     HideTime,
     PreviewSample,
+    PreviewMode,
     Retention(bool),
     KeepDays(u32),
     KeepCount(usize),
@@ -194,6 +204,10 @@ pub enum Act {
     MergeNotes,
     ClearFilters,
     SearchKind,
+    SavedSearch,
+    Annotate,
+    Flag,
+    Alarm,
     ScrollList,
     Ocr,
     Table,
@@ -266,7 +280,7 @@ pub const FLAGS: [(&str, &str, usize); 32] = [
     ("收集剪贴板文字", "重复内容移到最前，专注时暂停。", 7),
     ("自动挂上新图", "将新截图挂到当前场景的默认杆。", 1),
     ("监听系统截图目录", "从 Windows 截图目录收集新增图片。", 0),
-    ("悬停居中预览", "鼠标停在图片上时显示大图，离开后自动收起。", 1),
+    ("悬停大图预览", "停在缩略图上看大图，文件预览需单独开启。", 1),
     ("点击外部收起", "单击挂架之外的空白区域时收起。", 1),
     ("屏幕上沿触发", "关闭后仍可通过托盘或快捷键展开。", 1),
     ("双击图片打开", "双击挂件时用默认程序打开原图。", 9),
@@ -295,7 +309,7 @@ pub const FLAGS: [(&str, &str, usize); 32] = [
 ];
 pub const NUMBERS: [(&str, &str); 8] = [
     ("触发距离", "按当前屏幕宽度的百分比计算，0 表示停靠触发。"),
-    ("预览占屏", "居中大图占工作区的最大比例。"),
+    ("预览占屏", "挂架大图占工作区的最大比例。"),
     ("悬停放大", "鼠标移到缩略图上时的放大比例。"),
     ("最小宽度", "挂件多时缩略图允许缩小到的宽度。"),
     ("最大宽度", "挂件少时缩略图允许放大的宽度。"),
@@ -321,6 +335,7 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (1, Act::HoverTime, "预览延迟", "停留后显示大图，设为 0 可以立即显示。"),
     (1, Act::HideTime, "自动收起", "离开挂架和预览后等待的时间。"),
     (9, Act::Animation, "动画与速度", "减少动态效果、自定义动画速度和清空特效。"),
+    (1, Act::PreviewMode, "位置与文件预览", "预览位置、文本、表格、PDF、视频与网址。"),
     (1, Act::PreviewSample, "试试预览", "用示例图演示当前大图预览效果。"),
     (2, Act::Customize, "自定义截图工具栏", "拖动图标排序，也可隐藏扩展工具。"),
     (2, Act::Speed, "自动滚动速度", "长截图自动滚动的间隔，支持慢、中、快。"),
@@ -331,6 +346,7 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (5, Act::Retention(true), "图片篮子保留", "按加入时间整理全部图片记录，保留原图。"),
     (5, Act::Retention(false), "文字信封保留", "按最近收集时间清理，保留置顶和收藏文字。"),
     (5, Act::Backup, "每日备份", "默认关闭。开启后保留最近 7 份配置和记录。"),
+    (5, Act::Activity(0), "操作历史", "查看本次运行的整理、导出与恢复。"),
     (5, Act::RestoreRecords, "恢复记录与备份", "仅补回缺失记录，图片原件需先从回收站还原。"),
     (5, Act::Export, "备份配置", "导出 JSON，包含文字及图片路径。"),
     (5, Act::Import, "导入备份", "从 JSON 恢复资料和偏好，导入前需要确认。"),
@@ -340,6 +356,8 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (5, Act::RepairLinks, "修复失效路径", "在指定目录中按同名匹配失效挂件。"),
     (5, Act::Usage, "存储管理", "查看磁盘用量、无引用截图、相似图和回收站"),
     (6, Act::Update, "检查更新", "查询正式版，可查看进度并重试。"),
+    (6, Act::CheckSignature, "版本与签名", "离线检查 Windows 签名和本机文件的 SHA-256。"),
+    (6, Act::PreviousVersion, "恢复旧版…", "先备份资料，再下载并校验 4.7.2 安装器。"),
     (6, Act::Releases, "发布记录", "查看版本日志、常见问题或 GitHub 发布页。"),
     (6, Act::License, "开源许可", "查看本版本随附的第三方许可。"),
     (6, Act::Diagnostics, "运行诊断", "查看运行状态，可导出不包含个人内容的报告。"),
@@ -359,6 +377,7 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (8, Act::ToolRecovery, "工具工作恢复", "在本机保存工具输入，关闭后清除暂存。"),
     (5, Act::Trash, "记录回收站", "可选保留期，默认关闭，不改变 Windows 回收站。"),
     (9, Act::RackFocus, "单杆专注", "只显示当前杆的挂件，其他杆保留名称。"),
+    (8, Act::ShareGuard, "共享时保护", "检测系统演示状态、远程协助或自选会议应用，自动隐藏内容。"),
     (8, Act::Presentation, "演示模式", "隐藏贴图和挂架，暂停收集。从托盘退出。"),
 ];
 pub fn switch_action(i: usize) -> Act {
@@ -445,6 +464,12 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
         }
         Act::Backup => on(s.daily_backup),
         Act::OcrCache => on(s.ocr_cache),
+        Act::ShareGuard => on(s.share_guard),
+        Act::PreviewMode => format!(
+            "{} · {}",
+            crate::lang::label(["居中", "指针", "下方", "侧边", "避让"][s.preview_anchor]),
+            crate::lang::label(&on(s.preview_files))
+        ),
         Act::Sensitive => on(s.filter_sensitive),
         Act::Exclude => format!("{} 项", s.clip_exclusions.len()),
         Act::IgnoreWords => format!("{} 条", s.ignore_phrases.len()),
@@ -480,9 +505,12 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
         }
         Act::Customize => if s.toolbar_customized { "自定义" } else { "默认" }.into(),
         Act::HomeSetup => if s.home_actions == [0, 1, 2] { "默认" } else { "自定义" }.into(),
-        Act::Display => {
-            if s.preferred_display.is_empty() && s.disabled_displays.is_empty() { "默认" } else { "自定义" }.into()
+        Act::Display => if s.preferred_display.is_empty() && s.disabled_displays.is_empty() && s.displays.is_empty() {
+            "默认"
+        } else {
+            "自定义"
         }
+        .into(),
         Act::Separator => if s.merge_separator == "\n" { "换行" } else { "自定义" }.into(),
         _ => String::new(),
     }
@@ -556,7 +584,10 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::Customize => "自定义图标 排序 截图按钮 扫码 二维码 识别 序号",
             Act::Format => "颜色 rgb hsl hsv hex 拾色 吸色",
             Act::Switch(31) => "tools toolbox 右侧 常驻 挂架 工具",
-            Act::Switch(6) | Act::Number(1) => "大图 预览比例 悬浮 预览大小",
+            Act::Switch(6) | Act::Number(1) => "大图 预览比例 悬浮 预览大小 悬停居中预览",
+            Act::PreviewMode => {
+                "智能避让 鼠标附近 挂架下方 屏幕侧边 Excel XLSX CSV 文档 文件夹 视频预览 本地文件与网址预览"
+            }
             Act::Number(0) => "滑动距离 滑动百分比 边缘 触发长度",
             Act::Number(3 | 4) => "缩略图尺寸 图片大小",
             Act::Number(5) => "多杆行距 绳子间隔 紧凑",
@@ -564,7 +595,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::Go(Page::Themes) => concat!(
                 "绳子 晾衣杆 主题 颜色 粗细 弧度 星星 夹子 纹理 编织 光面 春节 过年 红绳 灯笼 福字 新年 lantern ",
                 "生肖 节气 十二属相 设置联动 面板配色 follow theme 跟随四季 自动换季 春天 夏天 秋天 冬天 ",
-                "像素冒险 金币 砖块 绿管 超级马里奥 super mario seasons auto",
+                "像素冒险 金币 砖块 绿管 蘑菇远征 藤蔓 葫芦 预览 主题包 组合 配件 自动换装 seasons auto",
             ),
             Act::Switch(25) | Act::RecoverDraft => "崩溃 恢复截图 草稿 隐私",
             Act::Switch(26 | 27) => "隐藏 快捷操作 隐私 首页预览",
@@ -686,11 +717,19 @@ pub struct Ui {
     pub comparison: Option<crate::files::Compare>,
     pub file_progress: Option<(usize, usize)>,
     pub setting_focus: Act,
+    pub setting_baseline: HashMap<&'static str, String>,
     pub editing_number: Option<usize>,
     /// 当前规则只在点保存时生效。最后一项为按当前设置预计移除的记录数。
     pub retention_edit: Option<(bool, Retention, usize)>,
     pub visual_edit: Option<(u32, i32, bool, bool)>,
     pub line_edit: Option<LineEdit>,
+    pub studio: Option<ThemePack>,
+    pub tour: Option<usize>,
+    pub history: Vec<String>,
+    pub completed: std::collections::VecDeque<(String, Option<std::path::PathBuf>)>,
+    pub can_redo: bool,
+    pub ambient_phase: f32,
+    custom_charm: Option<(String, Canvas)>,
     /// 浏览位置仅在本次打开时有效，切换系列不写偏好。
     pub series: usize,
     pub category: String,
@@ -719,6 +758,8 @@ pub struct Ui {
     pub days: usize,
     // 只缓存当前篮子会话需要的本地日期，分页和搜索不重复读取磁盘。
     pub dates: HashMap<String, String>,
+    /// 常用搜索恢复个人时间条件时，不覆盖图片篮子的日期偏好。
+    pub search_file_date: Option<bool>,
     pub loading_dates: bool,
     pub pull: f32,
     pub anchor: f32,
@@ -789,6 +830,10 @@ pub const SERIES: &[(&str, &[usize])] = &[
     ("材质质感", &[84, 85, 86, 87]),
     ("经典配色", &[88, 89, 90, 91]),
     ("四季物语", &SEASONS),
+    ("放学以后", &[97, 98, 99, 100, 101, 102]),
+    ("东方画卷", &[103, 104, 105, 106, 107, 108]),
+    ("童话剧场", &[109, 110, 111, 112, 113, 114]),
+    ("幻想乐园", &[115, 116, 117, 118, 119, 120]),
 ];
 pub const SEASON_SERIES: usize = 13;
 pub const ALL_SERIES: usize = SERIES.len();
@@ -818,8 +863,7 @@ pub fn find_series(query: &str) -> (usize, usize) {
     ) {
         return (SEASON_SERIES, 0);
     }
-    if matches!(q.as_str(), "马里奥" | "超级马里奥" | "mario" | "super mario" | "砖块" | "金币" | "绿管")
-    {
+    if matches!(q.as_str(), "砖块" | "金币" | "绿管") {
         return theme_location(PIXEL_TRAIL);
     }
     if matches!(q.as_str(), "春节" | "新年" | "灯笼" | "过年" | "红绳" | "福字") {
@@ -1185,86 +1229,110 @@ fn charm_sheet() -> io::Result<Canvas> {
 
 // 每款主图搭配四种挂饰。格号按图集从左到右、从上到下计数，同一份搭配用于样卡和真实窗口。
 const CHARMS: [[u8; 4]; MATERIALS.len() - SPRING - 1] = [
-    [105, 25, 104, 106],  // 锦鲤迎春 · cash xiaoshu red-pocket cloud-scroll
-    [118, 117, 34, 122],  // 梅开五福 · lantern-red coin-knot xiaoxue flower-pink
-    [104, 105, 142, 118], // 金玉满堂 · red-pocket cash lucky-sack lantern-red
-    [116, 105, 80, 142],  // 子鼠探春 · rice cash bell lucky-sack
-    [23, 80, 116, 15],    // 丑牛耕福 · mangzhong bell rice lichun
-    [110, 146, 118, 117], // 寅虎生威 · paw drum lantern-red coin-knot
-    [111, 108, 122, 144], // 卯兔望月 · crescent carrot flower-pink cookie-moon
-    [106, 119, 69, 147],  // 辰龙腾云 · cloud-scroll pearl jade wave
-    [148, 119, 121, 84],  // 巳蛇衔珠 · jade-leaf pearl bamboo gem
-    [140, 106, 80, 120],  // 午马逐风 · boots cloud-scroll bell sunrise
-    [85, 80, 81, 106],    // 未羊如意 · daisy bell leaf cloud-scroll
-    [107, 81, 142, 105],  // 申猴摘桃 · peach leaf lucky-sack cash
-    [120, 109, 23, 80],   // 酉鸡报晓 · sunrise plume mangzhong bell
-    [110, 80, 104, 127],  // 戌狗守岁 · paw bell red-pocket cookie
-    [142, 105, 107, 115], // 亥猪迎喜 · lucky-sack cash peach coral-bow
-    [85, 86, 81, 122],    // 立春·抽芽 · daisy bee leaf flower-pink
-    [123, 95, 81, 124],   // 雨水·新霁 · umbrella cloud leaf rainbow-cloud
-    [95, 15, 16, 86],     // 惊蛰·初雷 · cloud lichun yushui bee
-    [31, 95, 122, 87],    // 春分·纸鸢 · hanlu cloud flower-pink tulip
-    [16, 95, 123, 15],    // 清明·柳色 · yushui cloud umbrella lichun
-    [81, 16, 15, 121],    // 谷雨·新茶 · leaf yushui lichun bamboo
-    [25, 16, 122, 86],    // 立夏·青蛙 · xiaoshu yushui flower-pink bee
-    [15, 16, 81, 85],     // 小满·麦青 · lichun yushui leaf daisy
-    [90, 22, 15, 116],    // 芒种·金穗 · sun xiaoman lichun rice
-    [86, 15, 90, 26],     // 夏至·向阳 · bee lichun sun dashu
-    [112, 29, 21, 81],    // 小暑·荷风 · fish bailu lixia leaf
-    [89, 90, 125, 147],   // 大暑·冰瓜 · beachball sun pineapple wave
-    [92, 91, 141, 90],    // 立秋·梧叶 · ginkgo acorn pear sun
-    [111, 81, 29, 95],    // 处暑·流萤 · crescent leaf bailu cloud
-    [81, 111, 23, 95],    // 白露·凝珠 · leaf crescent mangzhong cloud
-    [111, 144, 81, 92],   // 秋分·桂香 · crescent cookie-moon leaf ginkgo
-    [95, 92, 135, 29],    // 寒露·南雁 · cloud ginkgo mountain bailu
-    [92, 34, 81, 27],     // 霜降·柿红 · ginkgo xiaoxue leaf liqiu
-    [94, 91, 74, 93],     // 立冬·松果 · fir acorn berry mitten
-    [93, 94, 33, 35],     // 小雪·初晶 · mitten fir lidong daxue
-    [94, 34, 93, 78],     // 大雪·雪人 · fir xiaoxue mitten winter-cabin
-    [118, 34, 130, 117],  // 冬至·汤圆 · lantern-red xiaoxue nori coin-knot
-    [34, 93, 94, 80],     // 小寒·红莓 · xiaoxue mitten fir bell
-    [34, 118, 33, 37],    // 大寒·腊梅 · xiaoxue lantern-red lidong xiaohan
-    [121, 146, 147, 81],  // 端午粽香 · bamboo drum wave leaf
-    [144, 118, 6, 106],   // 桂月中秋 · cookie-moon lantern-red rabbit cloud-scroll
-    [126, 80, 94, 128],   // 雪夜圣诞 · gift bell fir candy
-    [128, 111, 129, 127], // 南瓜夜游 · candy crescent torch cookie
-    [106, 135, 148, 120], // 云海飞剑 · cloud-scroll mountain jade-leaf sunrise
-    [25, 106, 119, 69],   // 青莲宝灯 · xiaoshu cloud-scroll pearl jade
-    [122, 80, 111, 129],  // 玄山灵狐 · flower-pink bell crescent torch
-    [146, 104, 117, 118], // 锦绣狮舞 · drum red-pocket coin-knot lantern-red
-    [112, 147, 26, 122],  // 夏祭风铃 · fish wave dashu flower-pink
-    [131, 111, 120, 135], // 星轨电车 · ticket crescent sunrise mountain
-    [124, 95, 81, 87],    // 晴空纸鹤 · rainbow-cloud cloud leaf tulip
-    [130, 112, 116, 118], // 海街拉面 · nori fish rice lantern-red
-    [95, 124, 90, 135],   // 浮岛气球 · cloud rainbow-cloud sun mountain
-    [147, 95, 88, 112],   // 鲸游云海 · wave cloud shell fish
-    [114, 124, 51, 113],  // 奇妙城堡 · crown rainbow-cloud balloon heart
-    [133, 132, 82, 57],   // 星港火箭 · planet capsule pixel-star starship
-    [96, 101, 82, 103],   // 像素街机 · pixel-coin pixel-heart pixel-star pixel-shard
-    [99, 102, 105, 114],  // 幻境宝箱 · pixel-key pixel-chest cash crown
-    [133, 82, 54, 149],   // 星际战机 · planet pixel-star rocket pixel-cloud
-    [101, 96, 82, 99],    // 掌上时光 · pixel-heart pixel-coin pixel-star pixel-key
-    [131, 139, 83, 60],   // 复古放映 · ticket popcorn film-strip slate
-    [83, 131, 59, 139],   // 银幕开场 · film-strip ticket film popcorn
-    [140, 134, 82, 145],  // 落日西部 · boots sunset-palm pixel-star compass
-    [123, 16, 113, 82],   // 霓虹雨巷 · umbrella yushui heart pixel-star
-    [121, 135, 138, 106], // 水墨远山 · bamboo mountain feather-quill cloud-scroll
-    [111, 136, 82, 137],  // 油彩星夜 · crescent brush pixel-star palette
-    [136, 143, 137, 87],  // 水彩花束 · brush bellflower palette tulip
-    [137, 84, 136, 113],  // 几何拼贴 · palette gem brush heart
-    [148, 147, 121, 119], // 青花瓷韵 · jade-leaf wave bamboo pearl
-    [92, 86, 91, 81],     // 琥珀流金 · ginkgo bee acorn leaf
-    [121, 148, 119, 106], // 翡翠玉环 · bamboo jade-leaf pearl cloud-scroll
-    [119, 84, 34, 82],    // 切面水晶 · pearl gem xiaoxue pixel-star
-    [147, 76, 88, 145],   // 蓝白海岸 · wave summer-bay shell compass
-    [105, 84, 82, 119],   // 黑金典藏 · cash gem pixel-star pearl
-    [81, 127, 121, 15],   // 抹茶奶绿 · leaf cookie bamboo lichun
-    [113, 81, 107, 115],  // 莓果撞色 · heart leaf peach coral-bow
-    [122, 86, 87, 85],    // 春·花间蝶 · flower-pink bee tulip daisy
-    [147, 88, 90, 89],    // 夏·逐浪湾 · wave shell sun beachball
-    [27, 91, 92, 141],    // 秋·枫林集 · liqiu acorn ginkgo pear
-    [94, 34, 35, 93],     // 冬·雪夜灯 · fir xiaoxue daxue mitten
-    [96, 97, 98, 100],    // 像素冒险 · pixel-coin pixel-pipe pixel-wall pixel-flag
+    [129, 25, 128, 130],  // 锦鲤迎春 · cash xiaoshu red-pocket cloud-scroll
+    [142, 141, 34, 146],  // 梅开五福 · lantern-red coin-knot xiaoxue flower-pink
+    [128, 129, 166, 142], // 金玉满堂 · red-pocket cash lucky-sack lantern-red
+    [140, 129, 104, 166], // 子鼠探春 · rice cash bell lucky-sack
+    [23, 104, 140, 15],   // 丑牛耕福 · mangzhong bell rice lichun
+    [134, 170, 142, 141], // 寅虎生威 · paw drum lantern-red coin-knot
+    [135, 132, 146, 168], // 卯兔望月 · crescent carrot flower-pink cookie-moon
+    [130, 143, 69, 171],  // 辰龙腾云 · cloud-scroll pearl jade wave
+    [172, 143, 145, 108], // 巳蛇衔珠 · jade-leaf pearl bamboo gem
+    [164, 130, 104, 144], // 午马逐风 · boots cloud-scroll bell sunrise
+    [109, 104, 105, 130], // 未羊如意 · daisy bell leaf cloud-scroll
+    [131, 105, 166, 129], // 申猴摘桃 · peach leaf lucky-sack cash
+    [144, 133, 23, 104],  // 酉鸡报晓 · sunrise plume mangzhong bell
+    [134, 104, 128, 151], // 戌狗守岁 · paw bell red-pocket cookie
+    [166, 129, 131, 139], // 亥猪迎喜 · lucky-sack cash peach coral-bow
+    [109, 110, 105, 146], // 立春·抽芽 · daisy bee leaf flower-pink
+    [147, 119, 105, 148], // 雨水·新霁 · umbrella cloud leaf rainbow-cloud
+    [119, 15, 16, 110],   // 惊蛰·初雷 · cloud lichun yushui bee
+    [31, 119, 146, 111],  // 春分·纸鸢 · hanlu cloud flower-pink tulip
+    [16, 119, 147, 15],   // 清明·柳色 · yushui cloud umbrella lichun
+    [105, 16, 15, 145],   // 谷雨·新茶 · leaf yushui lichun bamboo
+    [25, 16, 146, 110],   // 立夏·青蛙 · xiaoshu yushui flower-pink bee
+    [15, 16, 105, 109],   // 小满·麦青 · lichun yushui leaf daisy
+    [114, 22, 15, 140],   // 芒种·金穗 · sun xiaoman lichun rice
+    [110, 15, 114, 26],   // 夏至·向阳 · bee lichun sun dashu
+    [136, 29, 21, 105],   // 小暑·荷风 · fish bailu lixia leaf
+    [113, 114, 149, 171], // 大暑·冰瓜 · beachball sun pineapple wave
+    [116, 115, 165, 114], // 立秋·梧叶 · ginkgo acorn pear sun
+    [135, 105, 29, 119],  // 处暑·流萤 · crescent leaf bailu cloud
+    [105, 135, 23, 119],  // 白露·凝珠 · leaf crescent mangzhong cloud
+    [135, 168, 105, 116], // 秋分·桂香 · crescent cookie-moon leaf ginkgo
+    [119, 116, 159, 29],  // 寒露·南雁 · cloud ginkgo mountain bailu
+    [116, 34, 105, 27],   // 霜降·柿红 · ginkgo xiaoxue leaf liqiu
+    [118, 115, 74, 117],  // 立冬·松果 · fir acorn berry mitten
+    [117, 118, 33, 35],   // 小雪·初晶 · mitten fir lidong daxue
+    [118, 34, 117, 78],   // 大雪·雪人 · fir xiaoxue mitten winter-cabin
+    [142, 34, 154, 141],  // 冬至·汤圆 · lantern-red xiaoxue nori coin-knot
+    [34, 117, 118, 104],  // 小寒·红莓 · xiaoxue mitten fir bell
+    [34, 142, 33, 37],    // 大寒·腊梅 · xiaoxue lantern-red lidong xiaohan
+    [145, 170, 171, 105], // 端午粽香 · bamboo drum wave leaf
+    [168, 142, 6, 130],   // 桂月中秋 · cookie-moon lantern-red rabbit cloud-scroll
+    [150, 104, 118, 152], // 雪夜圣诞 · gift bell fir candy
+    [152, 135, 153, 151], // 南瓜夜游 · candy crescent torch cookie
+    [130, 159, 172, 144], // 云海飞剑 · cloud-scroll mountain jade-leaf sunrise
+    [25, 130, 143, 69],   // 青莲宝灯 · xiaoshu cloud-scroll pearl jade
+    [146, 104, 135, 153], // 玄山灵狐 · flower-pink bell crescent torch
+    [170, 128, 141, 142], // 锦绣狮舞 · drum red-pocket coin-knot lantern-red
+    [136, 171, 26, 146],  // 夏祭风铃 · fish wave dashu flower-pink
+    [155, 135, 144, 159], // 星轨电车 · ticket crescent sunrise mountain
+    [148, 119, 105, 111], // 晴空纸鹤 · rainbow-cloud cloud leaf tulip
+    [154, 136, 140, 142], // 海街拉面 · nori fish rice lantern-red
+    [119, 148, 114, 159], // 浮岛气球 · cloud rainbow-cloud sun mountain
+    [171, 119, 112, 136], // 鲸游云海 · wave cloud shell fish
+    [138, 148, 51, 137],  // 奇妙城堡 · crown rainbow-cloud balloon heart
+    [157, 156, 106, 57],  // 星港火箭 · planet capsule pixel-star starship
+    [120, 125, 106, 127], // 像素街机 · pixel-coin pixel-heart pixel-star pixel-shard
+    [123, 126, 129, 138], // 幻境宝箱 · pixel-key pixel-chest cash crown
+    [157, 106, 54, 173],  // 星际战机 · planet pixel-star rocket pixel-cloud
+    [125, 120, 106, 123], // 掌上时光 · pixel-heart pixel-coin pixel-star pixel-key
+    [155, 163, 107, 60],  // 复古放映 · ticket popcorn film-strip slate
+    [107, 155, 59, 163],  // 银幕开场 · film-strip ticket film popcorn
+    [164, 158, 106, 169], // 落日西部 · boots sunset-palm pixel-star compass
+    [147, 16, 137, 106],  // 霓虹雨巷 · umbrella yushui heart pixel-star
+    [145, 159, 162, 130], // 水墨远山 · bamboo mountain feather-quill cloud-scroll
+    [135, 160, 106, 161], // 油彩星夜 · crescent brush pixel-star palette
+    [160, 167, 161, 111], // 水彩花束 · brush bellflower palette tulip
+    [161, 108, 160, 137], // 几何拼贴 · palette gem brush heart
+    [172, 171, 145, 143], // 青花瓷韵 · jade-leaf wave bamboo pearl
+    [116, 110, 115, 105], // 琥珀流金 · ginkgo bee acorn leaf
+    [145, 172, 143, 130], // 翡翠玉环 · bamboo jade-leaf pearl cloud-scroll
+    [143, 108, 34, 106],  // 切面水晶 · pearl gem xiaoxue pixel-star
+    [171, 76, 112, 169],  // 蓝白海岸 · wave summer-bay shell compass
+    [129, 108, 106, 143], // 黑金典藏 · cash gem pixel-star pearl
+    [105, 151, 145, 15],  // 抹茶奶绿 · leaf cookie bamboo lichun
+    [137, 105, 131, 139], // 莓果撞色 · heart leaf peach coral-bow
+    [146, 110, 111, 109], // 春·花间蝶 · flower-pink bee tulip daisy
+    [171, 112, 114, 113], // 夏·逐浪湾 · wave shell sun beachball
+    [27, 115, 116, 165],  // 秋·枫林集 · liqiu acorn ginkgo pear
+    [118, 34, 35, 117],   // 冬·雪夜灯 · fir xiaoxue daxue mitten
+    [120, 121, 122, 124], // 像素冒险 · pixel-coin pixel-pipe pixel-wall pixel-flag
+    [174, 175, 176, 177], // 七彩葫芦 · vine
+    [119, 181, 169, 144], // 云端巡航 · sky-patrol
+    [109, 119, 148, 105], // 纸鸢放学 · paper-kites
+    [145, 63, 172, 64],   // 少年棋社 · go-club
+    [182, 106, 108, 75],  // 随身磁带 · tape
+    [183, 113, 148, 109], // 积木小镇 · blocks
+    [184, 15, 171, 145],  // 墨池初晴 · reed
+    [44, 153, 130, 146],  // 莲火红绫 · ribbon
+    [130, 133, 144, 69],  // 鹿鸣沙海 · desert
+    [130, 43, 131, 129],  // 云上仙阙 · cloud-palace
+    [146, 171, 0, 143],   // 海棠游鲤 · carp
+    [145, 185, 172, 135], // 竹隐来信 · forest-letter
+    [51, 119, 148, 186],  // 云游小屋 · flying-home
+    [135, 187, 47, 106],  // 天灯夜航 · sky-lights
+    [34, 70, 117, 35],    // 冰晶城 · glass-tower
+    [112, 143, 136, 171], // 珊瑚来客 · reef
+    [146, 47, 188, 172],  // 花间小站 · spring-train
+    [135, 160, 186, 104], // 午夜邮差 · post-cat
+    [180, 106, 183, 124], // 蘑菇远征 · cap-scout
+    [157, 54, 156, 106],  // 星环漫游 · orbital
+    [189, 169, 104, 108], // 黄铜齿轮 · brass
+    [115, 185, 105, 118], // 橡果林间 · oak
+    [152, 151, 139, 137], // 糖果飞艇 · sugar-boat
+    [147, 168, 105, 109], // 雨巷茶铺 · rain-tea
 ];
 
 /// 绘制图集里的单个挂件，拖动不裁剪或复制整张图。
@@ -1279,6 +1347,185 @@ fn mix(a: u32, b: u32, percent: u32) -> u32 {
     let channel =
         |shift: u32| ((((a >> shift) & 255) * (100 - percent) + ((b >> shift) & 255) * percent) / 100) << shift;
     0xff000000 | channel(16) | channel(8) | channel(0)
+}
+
+/// 自选图片仅接受普通 PNG。先核对来源与尺寸，再用内存画布重新编码，不转存路径及图片附加信息。
+pub(super) fn read_charm_png(bytes: &[u8]) -> io::Result<Canvas> {
+    if bytes.len() > 4_000_000
+        || bytes.len() < 33
+        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || &bytes[12..16] != b"IHDR"
+    {
+        return Err(io::Error::other("挂饰需要静态 PNG 图片"));
+    }
+    let mut pos = 8;
+    let mut end = false;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        pos += 12 + len;
+        if kind == b"acTL" || pos > bytes.len() {
+            return Err(io::Error::other("挂饰不接受动画或损坏的 PNG"));
+        }
+        if kind == b"IEND" {
+            end = true;
+            break;
+        }
+    }
+    let dim = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+    if !end || pos != bytes.len() || !(1..=4096).contains(&dim(16)) || !(1..=4096).contains(&dim(20)) {
+        return Err(io::Error::other("挂饰图像尺寸或数据不符合要求"));
+    }
+    Canvas::memory(bytes, 192)
+}
+pub(super) fn theme_picture(text: &str) -> io::Result<Canvas> {
+    read_charm_png(&crate::tools::convert::decode_bytes(text)?)
+}
+
+// 葫芦依次挂出六种配色，与主图组成七色。样卡和实物共用这个序列。
+const VINE_CHARMS: [usize; 6] = [174, 175, 176, 177, 178, 179];
+
+/// 环境装饰只占绳下空隙，动画时不移动原挂点。图集外的主挂饰复用用户显式导入的静态图片。
+#[derive(Clone, Copy)]
+struct Decoration<'a> {
+    id: usize,
+    sheet: Option<&'a Canvas>,
+    custom: Option<&'a Canvas>,
+    scale: i32,
+    density: i32,
+    phase: f32,
+}
+impl Decoration<'_> {
+    fn item(self, c: &mut Canvas, slot: usize, point: (i32, i32), size: i32, sway: i32) {
+        let (x, y) = point;
+        let id = self.id;
+        let m = MATERIALS[id];
+        let cell = id - SPRING - 1;
+        let index = if slot == 0 {
+            cell
+        } else if id == 97 {
+            VINE_CHARMS[slot - 1]
+        } else {
+            CHARMS[cell][slot - 1] as usize
+        };
+        let step = (size / 6).max(2);
+        let center = x + sway;
+        let float = (self.phase * 2.4 + x as f32 * 0.031).sin();
+        let wave = if self.phase > 0. { (float * size as f32 * 0.048).round() as i32 } else { 0 };
+        let offset = match id {
+            97 | 108 | 118 => {
+                if slot == 0 {
+                    step
+                } else {
+                    (slot % 3) as i32 * step + 2
+                }
+            }
+            98 | 99 | 109 | 110 | 119 => {
+                if slot == 0 {
+                    step * 2 + wave
+                } else {
+                    step + wave
+                }
+            }
+            100 | 102 | 111 | 113 | 117 => 2,
+            115 => {
+                if slot == 0 || slot == 1 {
+                    step + wave
+                } else {
+                    step * 2 + wave
+                }
+            }
+            103 | 104 | 107 | 112 | 116 | 120 => step + wave + (slot % 2) as i32 * step,
+            _ => step,
+        };
+        let area = rect(center - size / 2, y + offset, size, size);
+        let pivot = area.y + size / 3;
+        let custom = self.custom.filter(|_| slot == 0);
+        if custom.is_some() || id >= 97 {
+            match id {
+                115 => {
+                    // 吊桥两侧承重，角色立在木台上。像素画布保留 5/64 透明边，不让脚底悬空。
+                    let half = (size * 7 / 16).max(5);
+                    let base = area.y + size * 59 / 64;
+                    if slot == 0 || slot == 1 {
+                        for k in [-1, 1] {
+                            let u = center + k * (half - 2);
+                            c.stroke(&[(x + k * (half / 2), y), (u, base)], (size as f32 / 26.).max(1.), 0xff975634);
+                            c.fill(rect(x + k * (half / 2) - 2, y - 2, 4, 5), m.ink);
+                            c.fill(rect(x + k * (half / 2) - 1, y - 2, 2, 2), m.trim);
+                        }
+                        c.fill(rect(center - half, base, 2 * half, step.max(3)), 0xff382f54);
+                        c.fill(rect(center - half + 1, base + 1, 2 * half - 2, (step - 3).max(1)), 0xffc25938);
+                        if size >= 26 {
+                            c.fill(rect(center - half + 1, base, 2 * half - 2, 2), 0xffffd976);
+                            c.fill(rect(center - 2, base + 2, 2, (step - 3).max(1)), 0xff522c35);
+                        }
+                    } else {
+                        c.stroke(&[(x, y), (center, pivot)], 2., 0xff553c56);
+                        c.fill(rect(x - 3, y - 3, 6, 6), m.trim);
+                    }
+                }
+                97 | 108 | 118 => {
+                    c.stroke(
+                        &[(x, y), (center + step, y + 4), (center, pivot)],
+                        if size < 22 { 1.5 } else { 3. },
+                        0xff456c35,
+                    );
+                    if size >= 26 {
+                        c.stroke(&[(x, y + 1), (x - step, y + step), (x - 2 * step, y + step)], 2.1, 0xff46753a);
+                        charm(c, self.sheet, 105, rect(x - step * 3, y, step * 3, step * 2));
+                    }
+                }
+                109 | 110 | 119 | 98 | 99 => {
+                    c.stroke(&[(x, y), (center, pivot)], 2., m.ink);
+                    if size > 26 && slot == 0 {
+                        for dx in [-step, step] {
+                            c.stroke(&[(x, y), (center + dx, pivot)], 1.4, m.cord);
+                        }
+                    }
+                    c.rounded(rect(x - 3, y - 3, 6, 6), 3, m.trim)
+                }
+                102 | 113 | 117 | 100 | 111 => {
+                    let ww = (size * 2 / 3).max(8);
+                    c.rounded(rect(center - ww / 2, y - 3, ww, step + 5), 2, m.ink);
+                    c.fill(rect(center - ww / 2 + 2, y - 2, ww - 4, 3), m.trim);
+                    c.stroke(&[(x, y + step), (center, area.y + size / 4)], 2., m.ink);
+                }
+                103 | 107 | 112 => {
+                    c.stroke(&[(x, y), (center, pivot)], 1.8, tint(m.cord, 210));
+                    if size >= 28 {
+                        c.outline(rect(x - step * 2, y + 3, step, step), true, 1.4, m.cord);
+                        c.outline(rect(x + step, y + size / 3, step, step), true, 1.6, m.trim);
+                        if id == 103 {
+                            c.outline(
+                                rect(center - size / 2, area.y + size * 3 / 4, size, step),
+                                true,
+                                1.,
+                                tint(m.ink, 170),
+                            );
+                        }
+                    }
+                }
+                104 | 106 | 116 => {
+                    c.stroke(&[(x, y), (center, pivot)], 2., m.trim);
+                    if size >= 28 {
+                        c.outline(area.inset(2), true, 1.5, tint(m.cord, 146));
+                    }
+                }
+                _ => {
+                    c.stroke(&[(x, y), (center, pivot)], 2., m.ink);
+                    c.rounded(rect(x - 3, y - 3, 6, 6), 3, m.trim);
+                }
+            }
+            if let Some(img) = custom {
+                c.blit(img, area.fit(img.w, img.h))
+            } else {
+                charm(c, self.sheet, index, area)
+            }
+        } else {
+            pendant(c, self.sheet, id, slot, (x, y), size, sway)
+        }
+    }
 }
 
 /// 挂饰的位置按挂点计算。拖动时只有细线和下端的吊坠侧摆，上面的扣环永远压在杆线上。
@@ -1332,8 +1579,7 @@ fn pendant(c: &mut Canvas, sheet: Option<&Canvas>, id: usize, which: usize, (x, 
 /// 挂饰不占用点击区。每端按自己的余量安排主图和配件，边角和窄屏留出摆幅。
 fn charm_row(
     c: &mut Canvas,
-    sheet: Option<&Canvas>,
-    id: usize,
+    decor: Decoration,
     (edge, room, dir): (i32, i32, i32),
     hang: impl Fn(i32) -> i32,
     pull: f32,
@@ -1342,11 +1588,27 @@ fn charm_row(
         return;
     }
     // 每个挂点至少留约 50 个逻辑像素。两端独立计算，空闲侧无需迁就拥挤侧。
-    let count = ((room + 11) / 54).clamp(1, 15);
+    let id = decor.id;
+    let stride = if id == 115 && room >= 225 { 64 } else { 54 };
+    let count = (((room + 11) * decor.density) / (stride * 100)).clamp(1, (room / 24).clamp(1, 18));
     let pitch = room / count;
     for j in 0..count {
         let x = edge + dir * ((2 * j + 1) * room / (2 * count));
-        let which = if id == PIXEL_TRAIL {
+        let which = if id == 97 {
+            if decor.custom.is_some() && j % 2 == 0 {
+                0
+            } else if dir > 0 {
+                j as usize % 7
+            } else {
+                6 - j as usize % 7
+            }
+        } else if id == 115 {
+            if dir > 0 {
+                [0, 1, 2, 3, 2, 1][j as usize % 6]
+            } else {
+                [4, 3, 2, 1, 0, 1][j as usize % 6]
+            }
+        } else if id == PIXEL_TRAIL {
             // 保留左侧起点与右侧终点。短绳放不下全部道具时仍保留主角。
             if dir > 0 {
                 [0, 1, 2, 3, 1, 0, 1, 3][j as usize % 8]
@@ -1365,16 +1627,26 @@ fn charm_row(
         };
         let target = match (id, which) {
             (_, 0) => 60,
+            (115, 1) => 50,
             (PIXEL_TRAIL, 1) => 32,
             (PIXEL_TRAIL, _) => 45,
             (_, 1 | 2) => 38,
             _ => 33,
         };
-        let size = target.min(pitch - 4);
+        let target = if id == 97 {
+            if j % 2 == 0 {
+                56
+            } else {
+                46
+            }
+        } else {
+            target
+        };
+        let size = (target * decor.scale / 100).clamp(14, (pitch - 4).clamp(14, 84));
         let swing = (pull * 0.08).clamp(-8., 8.) * size as f32 / 60.;
         let limit = ((pitch - size) / 2).max(0) as f32;
         let sway = -(dir as f32) * swing.clamp(-limit, limit);
-        pendant(c, sheet, id, which, (x, hang(x)), size, sway.round() as i32);
+        decor.item(c, which, (x, hang(x)), size, sway.round() as i32);
     }
 }
 
@@ -1386,8 +1658,9 @@ fn hanging_charms(
     rear: &Hits,
     y: impl Fn(f32) -> i32,
     pull: f32,
-    (id, sheet): (usize, Option<&Canvas>),
+    decor: Decoration,
 ) {
+    let id = decor.id;
     let (start, pitch, n, right) = slots;
     let hang = |x: i32| y(x as f32 / w as f32);
     let left = if w < 760 { 114 } else { 148 };
@@ -1402,7 +1675,7 @@ fn hanging_charms(
     let space = (a - left).min(right_edge - b);
     for (edge, room, dir) in [(left, a - left, 1), (right_edge, right_edge - b, -1)] {
         if id > SPRING {
-            charm_row(c, sheet, id, (edge, room, dir), hang, pull);
+            charm_row(c, decor, (edge, room, dir), hang, pull);
             continue;
         }
         if room < 30 {
@@ -1422,6 +1695,8 @@ fn hanging_charms(
             380..=539 => 4,
             _ => 5,
         };
+        let count = ((count * decor.density + 50) / 100).clamp(1, (room / 62).max(1));
+        let factor = (decor.scale as f32 / 100.).min(room as f32 / count as f32 / 60.);
         for j in 0..count {
             let x = edge + dir * (2 * j + 1) * room / (2 * count);
             if j % 2 == 1 {
@@ -1430,7 +1705,14 @@ fn hanging_charms(
                 let big = j % 4 == 0;
                 // 流苏借用下拉和回弹的位移向两侧拂开，绳子静止后立即停帧。
                 let sway = -(dir as f32) * (pull * 0.085).clamp(-8., 8.);
-                spring_lantern(c, x, hang(x), if big { 1. } else { 0.82 }, big, sway);
+                spring_lantern(
+                    c,
+                    x,
+                    hang(x),
+                    factor * if big { 1. } else { 0.82 },
+                    big,
+                    sway + if decor.phase > 0. { (decor.phase * 2.5 + j as f32).sin() * 3. } else { 0. },
+                );
             }
         }
     }
@@ -1447,7 +1729,9 @@ fn hanging_charms(
         if id > SPRING {
             // 两张卡之间只有 18 个逻辑像素，配件和小主图交替，避免占用缩略图本身。
             let which = if i % 2 == 0 { 0 } else { 1 + (i as usize / 2 % 4) };
-            pendant(c, sheet, id, which, (x, hang(x)), 18, 0);
+            if decor.density >= 70 || i % 2 == 0 {
+                decor.item(c, which, (x, hang(x)), (18 * decor.scale / 100).clamp(11, 18), 0);
+            }
         } else if i % 2 == 0 {
             spring_lantern(c, x, hang(x), 0.27, false, 0.);
         } else {
@@ -1481,7 +1765,7 @@ fn ornaments(c: &mut Canvas, id: usize, r: Area, slots: Option<(i32, i32, i32, i
     let step = available as f32 / count as f32;
     let mut previous = -interval;
     for i in 0..count {
-        let mut local = if mini { [15, 60, 105][i as usize] } else { inset + (step * (i as f32 + 0.5)) as i32 };
+        let mut local = if mini { r.w * (1 + i * 3) / 8 } else { inset + (step * (i as f32 + 0.5)) as i32 };
         // 只移动装饰。夹子与卡片命中区域始终取原挂点，满架时把大挂饰收进卡片间的空隙。
         let mut tight = mini && i == 1;
         if let Some((start, pitch, n, _)) = slots {
@@ -1879,7 +2163,7 @@ fn material(
             14 => (0xff163e57, 0xff107b90, 0xff74d6da, 8.),
             15 => (0xff2b295a, 0xff7265b5, 0xffcbbcff, 5.),
             SPRING => (0xff790d21, 0xffd7212f, 0xffff8650, 7.4),
-            PIXEL_TRAIL => (0xff1a2b46, 0xff70352f, 0xffbb6e2d, 10.),
+            PIXEL_TRAIL | 115 => (0xff1a2b46, 0xff70352f, 0xffbb6e2d, 10.),
             95 => (0xff526eaa, 0xff88c1ef, 0xfff2ffff, 7.2),
             17.. => {
                 let m = MATERIALS[id];
@@ -1910,19 +2194,19 @@ fn material(
         if id > SPRING {
             let m = MATERIALS[id];
             let step = match (id, miniature) {
-                (PIXEL_TRAIL, true) => 7,
-                (PIXEL_TRAIL, false) => 15,
+                (PIXEL_TRAIL | 115, true) => 7,
+                (PIXEL_TRAIL | 115, false) => 15,
                 (_, true) => 13,
                 (92..=95, _) => 23,
                 _ => 32,
             };
-            let begin = if id == PIXEL_TRAIL { 0 } else { 4 };
+            let begin = if matches!(id, PIXEL_TRAIL | 115) { 0 } else { 4 };
             for (i, x) in (begin..r.w).step_by(step).enumerate() {
                 let u = r.x + x;
                 let v = y(x as f32 / r.w as f32);
                 let half = (size * k * 0.46).round() as i32;
                 match id {
-                    92 | 94 => {
+                    92 | 94 | 97 | 108 | 118 => {
                         // 叶梗沿切线附近短距离生长，下拉时叶尖和枝条仍接在一起。
                         let autumn = id == 94;
                         let side = if i % 2 == 0 { 1 } else { -1 };
@@ -1945,7 +2229,7 @@ fn material(
                             }
                         }
                     }
-                    93 => {
+                    93 | 103 | 107 | 112 | 120 => {
                         let dx = if miniature { 3 } else { 7 };
                         let next = |n: i32| y((x + n) as f32 / r.w as f32);
                         c.stroke(
@@ -1958,7 +2242,7 @@ fn material(
                             c.rounded(rect(u + 3, v - 8, 3, 3), 1, 0xffaefaff);
                         }
                     }
-                    95 => {
+                    95 | 111 => {
                         if miniature {
                             c.rounded(rect(u - 2, v - 1, 4, 4), 2, 0xfffaffff);
                         } else {
@@ -1973,7 +2257,7 @@ fn material(
                             }
                         }
                     }
-                    PIXEL_TRAIL => {
+                    PIXEL_TRAIL | 115 => {
                         // 同一条物理曲线上铺砖，连接边逐段取样，避免回弹后悬空。
                         let x1 = (x + step as i32 - 1).min(r.w);
                         let v1 = y(x1 as f32 / r.w as f32);
@@ -2014,6 +2298,47 @@ fn material(
                             c.rounded(rect(u - 1, v - 2, 2, 2), 1, 0xc6ffffff);
                         }
                     }
+                    102 | 100 | 113 | 117 => {
+                        let w = if miniature { 4 } else { 8 };
+                        let color = if id == 100 {
+                            if i % 2 == 0 {
+                                WHITE
+                            } else {
+                                0xff1e2938
+                            }
+                        } else if i % 2 == 0 {
+                            m.trim
+                        } else {
+                            mix(m.cord, WHITE, 38)
+                        };
+                        if id == 102 || id == 113 {
+                            c.rounded(rect(u - w / 2, v - w, w, w), 1, m.ink);
+                            c.fill(rect(u - w / 2 + 1, v - w + 1, w - 2, w - 2), color);
+                            if id == 113 {
+                                c.fill(rect(u - w, v - 1, w * 2, 2), m.ink);
+                            }
+                        } else {
+                            c.rounded(rect(u - w / 2 - 1, v - w / 2 - 1, w + 2, w + 2), w, m.ink);
+                            c.rounded(rect(u - w / 2, v - w / 2, w, w), w, color);
+                            c.fill(rect(u - 1, v - 2, 2, 2), WHITE);
+                        }
+                    }
+                    98 | 99 | 101 | 104..=106 | 109 | 110 | 114 | 116 | 119 => {
+                        let size = if miniature { 2 } else { 4 };
+                        if id == 104 || id == 106 {
+                            c.stroke(
+                                &[(u - size * 2, v - size), (u, v + size), (u + size * 2, v - size)],
+                                1.45,
+                                m.trim,
+                            );
+                        } else if id == 116 {
+                            c.outline(rect(u - 2 * size, v - size, 4 * size, 2 * size), true, 1.3, m.trim);
+                        } else {
+                            c.rounded(rect(u - size * 2, v - size * 2, 4 * size, 4 * size), size * 2, tint(m.trim, 58));
+                            c.rounded(rect(u - size, v - size, 2 * size, 2 * size), size, m.trim);
+                            c.rounded(rect(u - 1, v - 1, 2, 2), 1, WHITE)
+                        }
+                    }
                     72..=79 => {
                         let r = if miniature { 1 } else { 2 };
                         for dx in [0, 3 * r] {
@@ -2032,12 +2357,14 @@ fn material(
             }
         } else if matches!(id, 1 | 2 | 14 | SPRING) || id == 11 && line.braid {
             braid(c, &path, id, size * k, miniature);
-            if miniature && id == SPRING {
+            if miniature && trial.is_none() && id == SPRING {
                 let large = r.h > 90;
                 for (i, dx) in [0.13, 0.32, 0.5, 0.68, 0.87].into_iter().enumerate() {
                     let x = r.x + (r.w as f32 * dx) as i32;
                     if i % 2 == 0 {
-                        let scale = if large {
+                        let scale = if r.h < 50 {
+                            0.32
+                        } else if large {
                             if i == 2 {
                                 1.12
                             } else {
@@ -2050,7 +2377,18 @@ fn material(
                         };
                         spring_lantern(c, x, y(dx), scale, large, 0.);
                     } else {
-                        spring_knot(c, x, y(dx), if large { 13 } else { 7 });
+                        spring_knot(
+                            c,
+                            x,
+                            y(dx),
+                            if large {
+                                13
+                            } else if r.h < 50 {
+                                4
+                            } else {
+                                7
+                            },
+                        );
                     }
                 }
             }
@@ -2064,7 +2402,7 @@ fn material(
                     CLIPS[i % 6],
                 )
             }
-        } else if miniature && matches!(id, 12 | 13 | 15) {
+        } else if miniature && trial.is_none() && matches!(id, 12 | 13 | 15) {
             ornaments(c, id, r, None, y)
         }
     }
@@ -2148,6 +2486,71 @@ fn clip(c: &mut Canvas, id: usize, index: usize, x: i32, y: i32, small: bool, em
         c.fill(rect(x, mid, 1, 1), edge);
     }
 }
+/// 完整短语才识别为条件。前置等号保留逐字查询，避免吞掉项目名中的「今天」等字眼。
+fn smart_search(q: &str) -> (&str, usize, usize, u8) {
+    if let Some(text) = q.strip_prefix('=') {
+        return (text, 0, 0, 0);
+    }
+    let (mut body, mut period) = (q, 0);
+    for (word, n) in [("今天", 1), ("昨天", 4), ("上周", 7), ("最近7天", 2), ("近7天", 2), ("近30天", 3)] {
+        if let Some(rest) = body.strip_prefix(word) {
+            body = rest.trim_start_matches('的').trim();
+            period = n;
+            break;
+        }
+    }
+    let mut flag = 0;
+    for (word, n) in [
+        ("待处理", 1),
+        ("未处理", 1),
+        ("重要", 2),
+        ("稍后查看", 3),
+        ("已处理", 4),
+        ("有附注", 5),
+        ("有提醒", 6),
+        ("到期", 7),
+        ("最近修改", 8),
+    ] {
+        if let Some(rest) = body.strip_prefix(word) {
+            body = rest.trim_start_matches('的').trim();
+            flag = n;
+            break;
+        }
+    }
+    if body == "复制的链接" {
+        body = "链接"
+    }
+    let mut kind = 0;
+    for (word, n) in [
+        ("截图", 5),
+        ("图片", 1),
+        ("便签", 2),
+        ("文字", 2),
+        ("文件", 3),
+        ("链接", 4),
+        ("网址", 4),
+        ("excel", 6),
+        ("表格", 6),
+    ] {
+        if body == word && (period != 0 || flag != 0 || n == 6) {
+            body = "";
+            kind = n;
+            break;
+        }
+        if let Some(term) =
+            body.strip_suffix(word).and_then(|s| s.strip_suffix('的')).and_then(|s| s.strip_prefix("包含"))
+        {
+            body = term.trim();
+            kind = n;
+            break;
+        }
+    }
+    if kind == 0 && !body.is_empty() {
+        return (q, 0, 0, 0);
+    }
+    (body, period, kind, flag)
+}
+
 impl Ui {
     pub fn reset_sprites(&mut self) {
         self.sprites.clear();
@@ -2203,7 +2606,13 @@ impl Ui {
         if !matches!(self.page, Page::Images | Page::Texts | Page::Search) {
             return;
         }
-        let q = self.query.to_lowercase();
+        let lower = self.query.to_lowercase();
+        let (q, period, kind, flag) = if self.page == Page::Search && self.launcher.is_none() && !lower.is_empty() {
+            smart_search(lower.trim())
+        } else {
+            (lower.as_str(), 0, 0, 0)
+        };
+        let period = if period > 0 { period } else { self.days };
         let tag = q.trim().strip_prefix('#').map(str::trim);
         let words: Vec<_> = if tag.is_some() { vec![] } else { q.split_whitespace().collect() };
         // 每个词都可命中不同字段。同一挂件在不同场景出现时仍只显示一次。
@@ -2242,6 +2651,11 @@ impl Ui {
                         location.push_str(&scene.name);
                         location.push(' ');
                         location.push_str(&rod.name);
+                        if let Some(cover) = scene.bundles.iter().find(|g| g.contains(it)).and_then(|g| scene.cover(g))
+                        {
+                            location.push(' ');
+                            location.push_str(&cover.name);
+                        }
                     }
                 }
             }
@@ -2251,14 +2665,26 @@ impl Ui {
         let today = crate::native::date(at);
         let yesterday = crate::native::date(at.saturating_sub(86400000));
         let week = crate::native::week_start();
-        let since = crate::native::date(at.saturating_sub((if self.days == 2 { 6 } else { 29 }) * 86400000));
-        let in_period = |day: &str| match self.days {
+        let since = crate::native::date(at.saturating_sub((if period == 2 { 6 } else { 29 }) * 86400000));
+        let last_week = crate::native::date(
+            at.saturating_sub((7 + u64::from((crate::native::local_time(at).wDayOfWeek + 6) % 7)) * 86400000),
+        );
+        let in_period = |day: &str| match period {
+            7 => day >= last_week.as_str() && day < week.as_str(),
             1 => day == today,
             2 | 3 => day >= since.as_str() && day <= today.as_str(),
             4 => day == yesterday,
             5 => day >= week.as_str() && day < yesterday.as_str(),
             6 => !day.is_empty() && day < week.as_str() && day < yesterday.as_str(),
             _ => true,
+        };
+        let annotation = |p: &str| state.annotations.get(p).map_or("", |a| a.text.as_str());
+        let marked = |p: &str| match flag {
+            0 => true,
+            5 => !annotation(p).is_empty(),
+            6 => state.annotations.get(p).is_some_and(|v| v.alarm != 0),
+            7 => state.annotations.get(p).is_some_and(|v| v.alarm > 0 && v.alarm <= at),
+            _ => state.annotations.get(p).is_some_and(|v| v.mark == flag),
         };
         let mounted: HashSet<_> = if self.pending && self.page == Page::Images {
             state
@@ -2273,6 +2699,9 @@ impl Ui {
         };
         if self.page == Page::Images || self.page == Page::Search && matches!(self.kind, 0 | 1) {
             for path in &state.images {
+                if !matches!(kind, 0 | 1 | 5) || kind == 5 && !state.screenshots.contains(path) || !marked(path) {
+                    continue;
+                }
                 if self.page == Page::Images
                     && (mounted.contains(path)
                         || !self.category.is_empty()
@@ -2287,11 +2716,12 @@ impl Ui {
                     state.tags.get(path).map_or("", String::as_str),
                     state.labels.get(path).map_or("", String::as_str),
                     self.recognized.get(path).map_or("", String::as_str),
+                    annotation(path),
                     place(path),
                 ]) {
                     continue;
                 }
-                if self.days != 0 || !self.month.is_empty() {
+                if period != 0 || !self.month.is_empty() {
                     if let Some(day) = self.dates.get(path) {
                         if !day.starts_with(&self.month) || !in_period(day) {
                             continue;
@@ -2310,9 +2740,18 @@ impl Ui {
                     .texts
                     .iter()
                     .filter(|t| {
-                        matches(&[&t.content, &t.title, &t.category, place(&t.id)])
+                        let link = web(t.content.trim());
+                        (matches!(kind, 0 | 2) || kind == 4 && link)
+                            && matches!(flag, 0 | 8)
+                            && (flag != 8 || t.edited.is_some_and(|when| when >= at.saturating_sub(30 * 86_400_000)))
+                            && matches(&[&t.content, &t.title, &t.category, place(&t.id)])
                             && (self.category.is_empty() || t.category == self.category)
-                            && (self.days == 0 || in_period(&crate::native::date(t.activity())))
+                            && (period == 0
+                                || in_period(&crate::native::date(if flag == 8 {
+                                    t.edited.unwrap_or_default()
+                                } else {
+                                    t.activity()
+                                })))
                     })
                     .map(|t| Item::Note(t.id.clone())),
             );
@@ -2320,15 +2759,27 @@ impl Ui {
         if self.page == Page::Search {
             let mut found = HashSet::new();
             for item in state.scenes.iter().flat_map(|scene| &scene.rods).flat_map(|rod| &rod.items) {
-                let kind = match item {
+                let category = match item {
                     Item::File(_) => 3,
                     Item::Link(_) => 4,
                     _ => continue,
                 };
-                if self.days == 0
-                    && (self.kind == 0 || self.kind == kind)
+                if (kind == 0
+                    || kind == category
+                    || kind == 6
+                        && category == 3
+                        && Path::new(item.path()).extension().is_some_and(|e| {
+                            matches!(
+                                e.to_string_lossy().to_lowercase().as_str(),
+                                "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "csv"
+                            )
+                        }))
+                    && marked(item.path())
+                    && (self.kind == 0 || self.kind == category)
+                    && (period == 0
+                        || state.mounted_at.get(item.path()).is_some_and(|&t| in_period(&crate::native::date(t))))
                     && found.insert(item)
-                    && matches(&[item.path(), item.label(state), place(item.path())])
+                    && matches(&[item.path(), item.label(state), annotation(item.path()), place(item.path())])
                 {
                     self.list.push(item.clone())
                 }
@@ -2349,6 +2800,11 @@ impl Ui {
                 Item::Note(id) => notes.contains(id.as_str()),
                 _ => false,
             });
+        }
+        if flag == 8 {
+            let edited =
+                state.texts.iter().filter_map(|t| t.edited.map(|ts| (t.id.as_str(), ts))).collect::<HashMap<_, _>>();
+            self.list.sort_by_key(|it| std::cmp::Reverse(edited.get(it.path()).copied().unwrap_or_default()));
         }
         if self.only_favorites {
             self.list.retain(|it| state.favorites.contains(it))
@@ -2463,6 +2919,7 @@ impl Ui {
     pub fn clear_thumbs(&mut self) {
         self.cache.clear();
         self.charms = None;
+        self.custom_charm = None;
         self.thumbs = 0;
         self.reset_sprites();
     }
@@ -2569,6 +3026,16 @@ impl Ui {
                 }
             }
         }
+        if let Some(a) = s.annotations.get(it.path()).filter(|_| r.w >= 34 && r.h >= 25) {
+            let wide = r.w >= 90 && r.h >= 54;
+            let tag = rect(r.x + 2, r.y + 2, if wide { 54 } else { 17 }, 17);
+            c.rounded(tag, 6, a.color());
+            if wide {
+                c.text(a.label(), tag, 10, WHITE, true, true)
+            } else {
+                c.stroke(&[(tag.x + 5, tag.y + 8), (tag.x + 8, tag.y + 11), (tag.x + 12, tag.y + 5)], 1.7, WHITE);
+            }
+        }
     }
 
     /// 在组的缩略图下方横向展开，浮层与组封面共享悬停区域，移向下一张时不会合起。
@@ -2602,7 +3069,13 @@ impl Ui {
                 check_badge(c, tile, accent)
             }
         }
-        let text = if count > 1 {
+        let text = if let Some(v) = scene.cover(group).filter(|v| !v.name.is_empty()) {
+            if count > 1 {
+                format!("{} · {} 项  {}/{}", v.name, group.len(), self.fan_page + 1, count)
+            } else {
+                format!("{} · {} 项", v.name, group.len())
+            }
+        } else if count > 1 {
             format!("{} 项   ·   滚轮翻页   {}/{}", group.len(), self.fan_page + 1, count)
         } else {
             format!("{} 项   ·   Ctrl 单击多选", group.len())
@@ -2664,22 +3137,58 @@ impl Ui {
     /// 面板和置顶预览取同一临时值。鼠标离开后恢复已保存的材质。
     pub fn shown_theme(&self, s: &State) -> usize {
         match (self.page, self.hot) {
+            (Page::Themes, _) if self.studio.is_some() => self.studio.as_ref().unwrap().theme,
             (Page::Themes, _) if self.line_edit.is_some() => 11,
             (Page::Themes, Act::Theme(i)) if i < MATERIALS.len() => i,
             _ => s.theme,
         }
     }
 
+    fn cache_custom(&mut self, s: &State) -> io::Result<()> {
+        let png = &self.studio.as_ref().map_or(&s.kit, |v| &v.kit).png;
+        if png.is_empty() {
+            self.custom_charm = None;
+        } else if self.custom_charm.as_ref().is_none_or(|(key, _)| key != png) {
+            self.custom_charm = Some((png.clone(), theme_picture(png)?));
+        }
+        Ok(())
+    }
+
     /// 展开时才加载选中主题需要的挂饰，解码失败上报给当前窗口。
     pub fn rack(&mut self, c: &mut Canvas, s: &State, w: i32, h: i32) -> io::Result<()> {
         let id = self.shown_theme(s);
         let rack = s.rack();
-        let custom = self.line_edit.unwrap_or_else(|| LineEdit::from_state(s));
+        self.cache_custom(s)?;
+        // 悬停内置样卡展示该款原貌，不能被上一套自选图片遮住。
+        let reset = ThemeKit::default();
+        let kit = if self.page == Page::Themes
+            && self.studio.is_none()
+            && (matches!(self.hot, Act::Theme(_)) || self.line_edit.is_some())
+        {
+            &reset
+        } else {
+            self.studio.as_ref().map_or(&s.kit, |p| &p.kit)
+        };
+        let (basket, envelope, tools, size, density) = (kit.basket, kit.envelope, kit.tools, kit.size, kit.density);
+        let has_custom = !kit.png.is_empty();
+        let custom = self
+            .studio
+            .as_ref()
+            .map(|p| LineEdit {
+                color: 0xff000000 | p.line[0] as u32,
+                width: p.line[1],
+                curve: p.line[2],
+                clip: p.line[3] as usize,
+                braid: p.braid,
+            })
+            .or(self.line_edit)
+            .unwrap_or_else(|| LineEdit::from_state(s));
         let spacing = (s.rod_gap, custom.curve);
-        let peg = if id == 11 { custom.peg() } else { id };
-        let minimal = s.minimal_rack && self.line_edit.is_none();
+        let peg = kit.peg.unwrap_or_else(|| if id == 11 { custom.peg() } else { id });
+        let minimal = s.minimal_rack && self.line_edit.is_none() && self.studio.is_none();
         let accent = MATERIALS[id].ink;
-        if id > SPRING && !minimal && self.charms.is_none() {
+        let ornament = kit.charm.unwrap_or(if !kit.png.is_empty() && id <= SPRING { 97 } else { id });
+        if (ornament > SPRING || id > SPRING) && !minimal && self.charms.is_none() {
             self.charms = Some(charm_sheet()?);
         }
         let active = self.row.min(rack.rods.len() - 1);
@@ -2728,7 +3237,7 @@ impl Ui {
         rear.copy_from_slice(&self.rear_pixels);
         blank.fill(if pinned { 0 } else { 0x01000000 });
         lower.fill(0);
-        if !s.minimal_rack && matches!(id, 5 | 6 | 8..=10) {
+        if !minimal && matches!(id, 5 | 6 | 8..=10) {
             let colors = if id == 10 {
                 [0xff43291f, 0xff83503b, 0xffbe8b69, 0xff36211b]
             } else if matches!(id, 8 | 9) {
@@ -2772,7 +3281,53 @@ impl Ui {
                 self.rear_key = key;
             }
             if !compact || !reused {
-                material(c, rect(0, 0, w, h), id, ri, Some((self.anchor, pull)), !compact, (s, self.line_edit, pinned));
+                // 极简状态只画窄线，搭配预览仍按实际材质绘制。
+                material(
+                    c,
+                    rect(0, 0, w, h),
+                    id,
+                    ri,
+                    Some((self.anchor, pull)),
+                    !compact,
+                    (s, (!minimal).then_some(custom), pinned),
+                );
+            }
+            // 环境粒子在卡片之前绘制，不登记命中区；挂架静止后立即停帧。
+            if !compact && !minimal && self.ambient_phase > 0. && id >= SPRING {
+                let t = self.ambient_phase;
+                let m = MATERIALS[id];
+                let count = if s.ambient == 1 { 10 } else { 24 };
+                for i in 0..count {
+                    let f = (t * 0.34 + i as f32 * 0.413).fract();
+                    let opacity = ((std::f32::consts::PI * f).sin() * 196.) as u32;
+                    let px = left
+                        + ((i * 153 + 37) % (w - left - right).max(1))
+                        + (t * 1.6 + i as f32).sin().mul_add(7., 0.) as i32;
+                    let py = height(id, ri, px as f32 / w as f32, self.anchor, pull, spacing) as i32;
+                    let y = py + (f * 82.) as i32;
+                    let col = tint(if i % 2 == 0 { m.trim } else { m.cord }, opacity);
+                    match id {
+                        93 | 103 | 107 | 112 | 14 => {
+                            c.outline(rect(px, py + 82 - (f * 78.) as i32, 6 + i % 5, 6 + i % 5), true, 1.25, col);
+                        }
+                        15 | 116 | 110 | 108 | 118 | 109 | 98 => {
+                            let y = py + 12 + (18. * (t * 1.7 + i as f32).cos()) as i32;
+                            c.rounded(rect(px - 6, y - 6, 13, 13), 6, tint(m.trim, opacity / 5));
+                            c.rounded(rect(px - 2, y - 2, 5, 5), 2, tint(0xffffdd72, opacity));
+                            if id == 116 && i % 5 == 0 {
+                                c.stroke(&[(px - 15, y - 6), (px, y)], 1.5, col);
+                            }
+                        }
+                        34..=38 | 95 | 111 => {
+                            c.rounded(rect(px, y, 5, 5), 2, tint(0xffb5eaff, opacity));
+                            c.stroke(&[(px - 1, y + 2), (px + 6, y + 2)], 1., tint(WHITE, opacity));
+                        }
+                        96 | 115 | 102 => c.fill(rect(px, y, 4, 4), col),
+                        _ => {
+                            c.stroke(&[(px, y), (px + ((f * std::f32::consts::TAU).cos() * 5.) as i32, y + 4)], 3., col)
+                        }
+                    }
+                }
             }
             if row.collapsed || s.rack_focus && compact {
                 continue;
@@ -2805,12 +3360,20 @@ impl Ui {
             // 挂件少时尽量保持桌面居中，满架时再让出右侧入口。
             let balance = ((right - left) / 2).clamp(-room / 2 - stagger, room / 2 - stagger);
             let start = left + room / 2 + stagger + balance - limit.min(offset);
-            if !s.minimal_rack && !compact && matches!(id, 12 | 13 | 15..) {
+            if !minimal && !compact && matches!(ornament, 12 | 13 | 15..) {
                 let y = |f: f32| height(id, ri, f, self.anchor, self.pull, spacing).round() as i32;
                 let slots = (start, pitch, n, right);
-                if id >= SPRING {
+                if ornament >= SPRING {
                     let motion = if s.reduce_motion { 0. } else { self.pull };
-                    hanging_charms(c, w, slots, &self.hits, y, motion, (id, self.charms.as_ref()));
+                    let decor = Decoration {
+                        id: ornament,
+                        sheet: self.charms.as_ref(),
+                        custom: self.custom_charm.as_ref().filter(|_| has_custom).map(|(_, img)| img),
+                        scale: size,
+                        density,
+                        phase: self.ambient_phase,
+                    };
+                    hanging_charms(c, w, slots, &self.hits, y, motion, decor);
                 } else {
                     ornaments(c, id, rect(0, 0, w, h), Some(slots), y);
                 }
@@ -2826,7 +3389,13 @@ impl Ui {
             for (pos, i) in
                 entries.clone().filter(|&(_, i)| Some(i) != hover).chain(entries.filter(|&(_, i)| Some(i) == hover))
             {
-                let it = &row.items[i];
+                let member = &row.items[i];
+                let cover = if counts[i] > 1 {
+                    rack.bundles.iter().find(|g| g.first() == Some(member)).and_then(|g| rack.cover(g))
+                } else {
+                    None
+                };
+                let it = cover.map_or(member, |v| &v.item);
                 if self.clearing.contains(it.path()) {
                     continue;
                 }
@@ -2866,7 +3435,7 @@ impl Ui {
                     continue;
                 }
                 self.hits.push((r, Act::Card(ri, i)));
-                let selected = self.rack_selection.contains(it);
+                let selected = self.rack_selection.contains(member);
                 if self.motion.is_some_and(|p| {
                     p.0 == ri && p.1 == i
                         || selected
@@ -3000,8 +3569,13 @@ impl Ui {
                     }
                 }
                 if counts[i] > 1 {
-                    let label = rect(r.x + r.w - 30, r.y + r.h - 20, 28, 18);
-                    c.rounded(label, 7, 0xef152942);
+                    if let Some(v) = cover.filter(|_| r.w > 70 && !compact) {
+                        let strip = rect(r.x + 3, r.y + r.h - 22, r.w - 6, 19);
+                        c.rounded(strip, 6, v.color);
+                        c.literal(&v.name, rect(strip.x + 3, strip.y, strip.w - 30, 19), 11, WHITE, true, false);
+                    }
+                    let label = rect(r.x + r.w - 30, r.y + r.h - 21, 28, 18);
+                    c.rounded(label, 7, cover.map_or(0xef152942, |v| v.color));
                     c.text(&counts[i].to_string(), label, 11, WHITE, true, true)
                 }
                 if selected {
@@ -3177,6 +3751,7 @@ impl Ui {
                 continue;
             }
             if n == 2 {
+                let accent = tools.map_or(accent, |tool| MATERIALS[tool].ink);
                 // 金属提手挂在默认杆上，工具箱开合与图片篮子相互独立。
                 let hover = self.hot == act;
                 let t = y + if hover { 10 } else { 13 };
@@ -3225,6 +3800,7 @@ impl Ui {
                 72..=75 | 89 => 4,
                 _ => 3,
             };
+            let idx = if n == 0 { basket.unwrap_or(idx) } else { envelope.unwrap_or(idx) };
             let key = format!("asset{n}-{idx}");
             if !self.cache.contains_key(&key) {
                 let bytes: &[u8] = match (n, idx) {
@@ -3284,7 +3860,8 @@ impl Ui {
                 c.rounded(rect(x - 4, dy - 1, 8, 8), 4, 0xffba1629);
                 c.rounded(rect(x - 2, dy + 1, 4, 4), 2, 0xffffdf8b);
             }
-            if id > SPRING {
+            if ornament > SPRING {
+                let id = ornament;
                 let m = MATERIALS[id];
                 let dy = y + if hot { 31 } else { 29 };
                 if n == 0 {
@@ -3296,7 +3873,12 @@ impl Ui {
                 let primary = id - SPRING - 1;
                 let (cell, size) = if n == 0 { (usize::from(CHARMS[primary][0]), 17) } else { (primary, 21) };
                 c.rounded(rect(x - 8, dy - 4, 16, 16), 8, 0xecfff9ed);
-                charm(c, self.charms.as_ref(), cell, rect(x - size / 2, dy + 4 - size / 2, size, size));
+                let dest = rect(x - size / 2, dy + 4 - size / 2, size, size);
+                if let Some((_, img)) = self.custom_charm.as_ref().filter(|_| has_custom) {
+                    c.blit(img, dest.fit(img.w, img.h))
+                } else {
+                    charm(c, self.charms.as_ref(), cell, dest);
+                }
             }
             if count > 0 {
                 let label = if count > 99999 { "99999+".to_owned() } else { count.to_string() };
@@ -3560,11 +4142,14 @@ impl Ui {
                         _ => CLIPS[j % 6],
                     };
                     let color = tint(col, (255. * (1. - t / 0.6)).max(0.) as u32);
-                    if id == PIXEL_TRAIL {
+                    if matches!(id, PIXEL_TRAIL | 115 | 102) {
                         let step = if j % 2 == 0 { 3 } else { 2 };
                         c.fill(rect(px - step, py - step, 2 * step, 2 * step), color);
                         c.fill(rect(px, py, step, step), tint(0xffffefa8, color >> 24));
-                    } else if matches!(id, SPRING..=31 | 56..=59 | 72..=79) {
+                    } else if matches!(id, 103 | 107 | 112 | 116 | 120) {
+                        c.outline(rect(px - 4, py - 4, 8, 8), true, 1.65, color);
+                        c.fill(rect(px - 2, py - 2, 2, 2), color);
+                    } else if matches!(id, SPRING..=31 | 56..=59 | 72..=79 | 97..=101|104..=106|109|110|117|119) {
                         // 红纸和金箔沿已有爆发轨迹翻转、淡出，不启动额外动画时钟。
                         let phase = ang + 12. * t;
                         let (sin, cos) = phase.sin_cos();
@@ -3690,7 +4275,7 @@ impl Ui {
                 } else if j == 0 && guide && !s.hover {
                     ("悬停大图当前关闭", "旧版的显示选择已保留。", "查看预览设置", Act::Guide)
                 } else if j == 0 && guide {
-                    ("探索 4.4 新功能", "录屏剪辑、局域网互传和绳线设计。", "打开新工具", Act::Guide)
+                    ("欢迎使用晾衣架 5.0", "试试挂件、便签、查找与主题搭配。", "开始引导 →", Act::Tour(0))
                 } else if j == 0 {
                     ("本机工具箱", "图片、表格、代码与日常工具。", "打开工具箱", Act::Go(Page::Tools))
                 } else if !s.focused() && !self.recent_actions.is_empty() {
@@ -3706,7 +4291,7 @@ impl Ui {
                 if hot == action {
                     c.fill(rect(x + 14, 382, 78, 1), BLUE)
                 }
-                if guide && j == 0 && action == Act::Guide {
+                if guide && j == 0 && matches!(action, Act::Guide | Act::Tour(0)) {
                     let done = rect(x + 197, 352, 77, 32);
                     c.text("知道了", done, 12, MUTED, false, true);
                     self.hits.push((done, Act::DismissGuide));
@@ -3956,6 +4541,7 @@ impl Ui {
             btn(c, Act::Pending, rect(530, 99, 104, 34), "仅看待挂", self.pending);
             btn(c, Act::File, rect(644, 99, 148, 34), "＋ 添加文件", true);
         } else {
+            btn(c, Act::SavedSearch, rect(533, 99, 109, 34), "常用搜索", false);
             btn(c, Act::SearchKind, rect(651, 99, 141, 34), SEARCH_KINDS[self.kind], self.kind != 0);
         }
         let q = rect(
@@ -3966,7 +4552,7 @@ impl Ui {
             } else if text {
                 173
             } else {
-                438
+                320
             },
             34,
         );
@@ -3983,6 +4569,9 @@ impl Ui {
             } else {
                 ("还没有可搜索的内容", "查找图片、文字及所有场景的文件和网址")
             };
+            if s.linked() && s.theme > SPRING && !self.loading_dates {
+                charm(c, self.charms.as_ref(), s.theme - SPRING - 1, rect(465, 166, 64, 64))
+            }
             c.text(title, rect(205, 237, 584, 39), 19, INK, true, true);
             c.text(hint, rect(205, 279, 584, 28), 13, MUTED, false, true);
             if !self.loading_dates && (has_filters || self.kind != 0) {
@@ -4125,6 +4714,7 @@ impl Ui {
                     Item::Link(url) => format!("网页 · {}", website(url)),
                     Item::File(path) => format!("文件 · {}", path),
                 };
+                let detail = if let Some(a) = s.annotations.get(current.path()) { a.summary() } else { detail };
                 let detail = if p == Page::Search {
                     let spots = s
                         .scenes
@@ -4422,7 +5012,7 @@ impl Ui {
             for slot in [2, 5, 7, 8] {
                 let x = area.x + 5 + slot * (area.w - 10) / 10;
                 let cloud = rect(x - 12, area.y + if slot == 5 { 31 } else { 14 }, 24, 24);
-                charm(c, self.charms.as_ref(), 149, cloud);
+                charm(c, self.charms.as_ref(), 173, cloud);
             }
             c.fill(rect(area.x + 8, base - 3, area.w - 16, 3), if dark { 0xff387257 } else { 0xff63b183 });
         }
@@ -4439,20 +5029,15 @@ impl Ui {
         let line = rect(area.x + 5, area.y + top, area.w - 10, area.h);
         material(c, line, i, 0, None, true, (s, None, false));
         if i > SPRING {
+            let decor =
+                Decoration { id: i, sheet: self.charms.as_ref(), custom: None, scale: 100, density: 100, phase: 0. };
             let y = |f| line.y + (height(i, 0, f, 0.5, 0., s.spacing()) * 0.35).round() as i32;
-            let side = ((area.h - top - 15) * 4 / 5).clamp(22, 72);
+            let side = ((area.h - top - 15) * 4 / 5).clamp(18, 72);
             let wide = large || line.w >= 190;
             // 窄样卡突出主图和两件配饰。像素冒险横卡使用绳线两端的完整布局。
             if i == PIXEL_TRAIL && line.w > 400 {
                 for (edge, dir) in [(line.x, 1), (line.x + line.w, -1)] {
-                    charm_row(
-                        c,
-                        self.charms.as_ref(),
-                        i,
-                        (edge, line.w / 2, dir),
-                        |x| y((x - line.x) as f32 / line.w as f32),
-                        0.,
-                    );
+                    charm_row(c, decor, (edge, line.w / 2, dir), |x| y((x - line.x) as f32 / line.w as f32), 0.);
                 }
             } else {
                 let sizes = if large { [35, 43, side, 43, 35] } else { [21, 25, side, 25, 21] };
@@ -4463,7 +5048,7 @@ impl Ui {
                     }
                     let f = if wide { f } else { [0., 0.15, 0.5, 0.85, 0.][slot] };
                     let x = line.x + (line.w as f32 * f) as i32;
-                    pendant(c, self.charms.as_ref(), i, which[slot], (x, y(f)), sizes[slot], 0);
+                    decor.item(c, which[slot], (x, y(f)), sizes[slot].min(if large { side } else { side.min(39) }), 0);
                 }
             }
         } else if i < SPRING {
@@ -4508,6 +5093,253 @@ impl Ui {
         c.style(s.panel_ink(self.shown_theme(s)), s.font_scale);
     }
 
+    /// 在内存里展示可撤销步骤及不可撤销的导出和清理摘要。
+    fn activity_panel(&mut self, c: &mut Canvas) {
+        let hot = self.hot;
+        c.text("操作历史", rect(204, 24, 198, 44), 22, INK, true, false);
+        button(c, &mut self.hits, Act::RestoreRecords, rect(425, 28, 108, 34), "备份与恢复", false, hot);
+        button(c, &mut self.hits, Act::Trash, rect(540, 28, 104, 34), "记录回收站", false, hot);
+        button(c, &mut self.hits, Act::Activity(23), rect(651, 28, 101, 34), "系统回收站", false, hot);
+        c.text("可撤销的整理", rect(205, 101, 207, 30), 16, INK, true, false);
+        c.text("已完成的操作", rect(504, 101, 204, 30), 16, INK, true, false);
+        if self.can_redo {
+            button(c, &mut self.hits, Act::Redo, rect(418, 100, 69, 31), "重做", true, hot);
+        }
+        if !self.completed.is_empty() {
+            button(c, &mut self.hits, Act::Activity(22), rect(718, 100, 73, 31), "清空", false, hot);
+        }
+        let pages = self.history.len().max(self.completed.len()).div_ceil(6).max(1);
+        self.index = self.index.min(pages - 1);
+        for col in 0..2 {
+            let x = 205 + col * 299;
+            let total = if col == 0 { self.history.len() } else { self.completed.len() };
+            if total == 0 {
+                c.rounded(rect(x, 148, 287, 124), 10, PALE);
+                c.text(
+                    if col == 0 { "暂无可撤销的整理" } else { "导出和清理完成后会显示在这里" },
+                    rect(x + 7, 188, 273, 43),
+                    13,
+                    MUTED,
+                    false,
+                    true,
+                );
+            }
+            for row in 0..6 {
+                let idx = self.index * 6 + row;
+                if idx >= total {
+                    break;
+                }
+                let (label, act, tip) = if col == 0 {
+                    (&self.history[idx], Act::Activity(idx + 1), "撤到此步")
+                } else {
+                    let (s, dir) = &self.completed[idx];
+                    if dir.is_some() {
+                        (s, Act::Activity(100 + idx), "打开输出目录")
+                    } else {
+                        (s, Act::None, "仅记录 · 不可撤销")
+                    }
+                };
+                let area = rect(x, 145 + row as i32 * 53, 287, 48);
+                let over = act != Act::None && hot == act;
+                c.rounded(area, 9, if over { BLUE } else { HAIR });
+                c.rounded(area.inset(1), 8, if over { PALE } else { WHITE });
+                c.rounded(rect(area.x + 9, area.y + 11, 3, 25), 1, if col == 0 { BLUE } else { 0xff42a583 });
+                c.text(label, rect(x + 19, area.y + 2, 258, 24), 13, INK, true, false);
+                c.text(
+                    tip,
+                    rect(x + 19, area.y + 24, 258, 20),
+                    11,
+                    if act == Act::None { MUTED } else { BLUE },
+                    false,
+                    false,
+                );
+                if act != Act::None {
+                    self.hits.push((area, act))
+                }
+            }
+        }
+        c.fill(rect(205, 470, 585, 1), HAIR);
+        c.text("仅本次运行 · 清理原件后请查系统回收站", rect(205, 482, 320, 42), 12, MUTED, false, false);
+        if pages > 1 {
+            c.literal(&format!("{}/{}", self.index + 1, pages), rect(545, 483, 60, 36), 12, MUTED, false, true);
+            if self.index > 0 {
+                button(c, &mut self.hits, Act::Activity(20), rect(611, 485, 83, 32), "上一页", false, hot)
+            }
+            if self.index + 1 < pages {
+                button(c, &mut self.hits, Act::Activity(21), rect(703, 485, 84, 32), "下一页", false, hot)
+            }
+        }
+    }
+
+    /// 引导仅用合成图标。每步可进入实际功能，也可跳过，不改变用户隐私设置。
+    fn guide_panel(&mut self, c: &mut Canvas, s: &State, step: usize) {
+        self.hits.clear();
+        let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
+        let at = |x, y, w, h| rect(140 + shift / 2 + x, 93 + y, w, h);
+        let hot = self.hot;
+        let (title, desc, action, name, key) = match step {
+            0 => (
+                "从屏幕上沿开始",
+                "拖一张图片或文件到杆上。按住 Ctrl 点选多件，再按 Ctrl+G 叠放。",
+                Act::Go(Page::Rack),
+                "展开挂架",
+                0,
+            ),
+            1 => ("写下下一步", "单击便签继续编辑。长文可拖动窗口边角，按 Ctrl+Enter 挂上。", Act::Note, "写便签", 24),
+            2 => (
+                "给截图加一条线索",
+                "右键截图添加附注。打开常用搜索，可筛选未处理的截图。",
+                Act::Go(Page::Search),
+                "打开搜索",
+                19,
+            ),
+            _ => (
+                "让挂架适合你",
+                "在主题管理里搭配挂饰和夹子。隐私设置可控制预览和演示保护。",
+                Act::Go(Page::Themes),
+                "选择主题",
+                12,
+            ),
+        };
+        c.rounded(rect(9 + shift, 9, 812 - shift, 549), 12, 0x8c14233a);
+        c.card(at(0, 0, 550, 382));
+        c.text("快速上手", at(28, 16, 135, 28), 14, BLUE, true, false);
+        c.literal(&format!("0{}   /   04", step + 1), at(382, 16, 135, 28), 14, MUTED, true, true);
+        let area = at(26, 53, 498, 122);
+        self.sample_line(c, s, [97, 109, 115, 110][step], area);
+        for i in 0..4 {
+            let hit = at(26 + i as i32 * 40, 177, 39, 23);
+            c.rounded(rect(hit.x + 2, hit.y + 9, 33, 4), 2, if i == step { BLUE } else { HAIR });
+            self.hits.push((hit, Act::Tour(i)));
+        }
+        c.text(title, at(28, 205, 335, 34), 21, INK, true, false);
+        let shortcut = s.hotkey(key);
+        if s.shortcuts && shortcut.0 != 0 && step < 3 {
+            c.literal(&key_label(shortcut.0, shortcut.1), at(365, 206, 156, 30), 13, MUTED, true, true)
+        }
+        c.text(desc, at(28, 242, 500, 50), 13, MUTED, false, false);
+        c.fill(at(25, 300, 500, 1), HAIR);
+        button(c, &mut self.hits, Act::DismissGuide, at(28, 322, 84, 36), "跳过", false, hot);
+        if step > 0 {
+            button(c, &mut self.hits, Act::Tour(step - 1), at(126, 322, 92, 36), "上一步", false, hot)
+        }
+        button(c, &mut self.hits, action, at(275, 322, 119, 36), name, false, hot);
+        button(
+            c,
+            &mut self.hits,
+            if step == 3 { Act::DismissGuide } else { Act::Tour(step + 1) },
+            at(404, 322, 116, 36),
+            if step == 3 { "完成" } else { "下一步" },
+            true,
+            hot,
+        )
+    }
+
+    fn studio_dialog(&mut self, c: &mut Canvas, s: &State) {
+        self.hits.clear();
+        let p = self.studio.as_ref().unwrap();
+        let kit = &p.kit;
+        let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
+        let at = |x, y, w, h| rect(100 + shift / 2 + x, 32 + y, w, h);
+        let m = MATERIALS[p.theme];
+        c.rounded(rect(9 + shift, 9, 812 - shift, 549), 12, 0x87182442);
+        c.card(at(0, 0, 630, 500));
+        c.style(if p.ink == 0 { m.ink } else { p.ink }, 100);
+        c.text("自由搭配", at(23, 13, 160, 33), 20, INK, true, false);
+        c.text("仅预览 · 确认后应用", at(333, 16, 272, 26), 12, MUTED, false, true);
+        let dest = at(23, 58, 584, 121);
+        let dark = c.dark;
+        c.dark = false;
+        c.style(0, 100);
+        c.rounded(dest, 12, if dark { mix(0xff192337, m.cord, 22) } else { mix(WHITE, m.cord, 12) });
+        let line = LineEdit {
+            color: 0xff000000 | p.line[0] as u32,
+            width: p.line[1],
+            curve: p.line[2],
+            clip: p.line[3] as usize,
+            braid: p.braid,
+        };
+        let bounds = dest.inset(8);
+        material(c, bounds, p.theme, 0, None, true, (s, Some(line), false));
+        let ornament = kit.charm.unwrap_or(if !kit.png.is_empty() && p.theme <= SPRING { 97 } else { p.theme });
+        let center = |x| {
+            bounds.y + (height(p.theme, 0, x as f32 / bounds.w as f32, 0.5, 0., (s.rod_gap, line.curve)) * 0.35) as i32
+        };
+        if ornament > SPRING {
+            let decor = Decoration {
+                id: ornament,
+                sheet: self.charms.as_ref(),
+                custom: self.custom_charm.as_ref().map(|v| &v.1),
+                scale: kit.size.min(126),
+                density: kit.density,
+                phase: 0.,
+            };
+            for (edge, dir) in [(bounds.x, 1), (bounds.x + bounds.w, -1)] {
+                charm_row(c, decor, (edge, bounds.w / 2 - 69, dir), |x| center(x - bounds.x), 0.);
+            }
+        } else if ornament == SPRING {
+            // 两端各放一盏灯，中央留给照片。改成别的挂饰时不要再叠画原灯笼。
+            for dx in [bounds.w / 5, bounds.w * 4 / 5] {
+                spring_lantern(c, bounds.x + dx, center(dx), (kit.size as f32 / 120.).min(0.92), true, 0.);
+            }
+        } else if matches!(ornament, 12 | 13 | 15) {
+            ornaments(c, ornament, bounds, None, |u| center((u * bounds.w as f32) as i32))
+        }
+        let x = bounds.x + bounds.w / 2;
+        let y = center(bounds.w / 2);
+        c.rounded(rect(x - 50, y + 13, 102, 64), 9, 0x2c172848);
+        c.rounded(rect(x - 51, y + 10, 102, 64), 9, WHITE);
+        c.rounded(rect(x - 46, y + 15, 92, 54), 6, mix(WHITE, m.cord, 22));
+        c.stroke(&[(x - 41, y + 62), (x - 17, y + 33), (x + 1, y + 52), (x + 17, y + 38), (x + 40, y + 62)], 4., m.ink);
+        c.rounded(rect(x + 14, y + 21, 12, 12), 6, m.trim);
+        clip(c, kit.peg.unwrap_or_else(|| if p.theme == 11 { line.peg() } else { p.theme }), 1, x, y, false, None);
+        c.dark = dark;
+        c.style(if p.ink == 0 { m.ink } else { p.ink }, 100);
+        let dock =
+            |index: Option<usize>| index.map_or("跟随材质", |id| ["原色", "亚麻", "青瓷", "彩色", "石墨"][id]);
+        let auto = |index: Option<usize>| index.map_or("跟随材质", |id| MATERIALS[id].name);
+        let value =
+            if p.ink == 0 { crate::lang::label("跟随材质").into_owned() } else { format!("#{:06X}", p.ink) };
+        let size = format!("{}%", kit.size);
+        let density = format!("{}%", kit.density);
+        for (i, (label, value)) in [
+            ("绳线", m.name),
+            ("挂饰", if kit.png.is_empty() { auto(kit.charm) } else { "自选 PNG" }),
+            ("夹子", auto(kit.peg)),
+            ("篮子", dock(kit.basket)),
+            ("信封", dock(kit.envelope)),
+            ("工具箱", auto(kit.tools)),
+            ("纹理", ["跟随材质", "简洁", "星点", "细格", "叶影"][kit.pattern]),
+            ("配色", value.as_str()),
+            ("大小", size.as_str()),
+            ("密度", density.as_str()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let action = Act::Studio(i + 1);
+            let r = at(23 + (i as i32 % 2) * 297, 193 + (i as i32 / 2) * 45, 287, 38);
+            let hot = self.hot == action;
+            c.rounded(r, 8, if hot { BLUE } else { HAIR });
+            c.rounded(r.inset(1), 7, if hot { PALE } else { WHITE });
+            c.text(label, rect(r.x + 13, r.y, 92, r.h), 13, MUTED, false, false);
+            c.text(value, rect(r.x + 104, r.y, 150, r.h), 13, INK, true, false);
+            c.text("›", rect(r.x + r.w - 29, r.y, 21, r.h), 16, MUTED, true, true);
+            self.hits.push((r, action));
+        }
+        c.fill(at(23, 426, 584, 1), HAIR);
+        for (id, x, w, title) in [
+            (14, 23, 84, "导入…"),
+            (12, 113, 84, "导出…"),
+            (11, 204, 91, "重置搭配"),
+            (0, 398, 92, "取消"),
+            (13, 498, 109, "应用主题"),
+        ] {
+            button(c, &mut self.hits, Act::Studio(id), at(x, 444, w, 36), title, id == 13, self.hot);
+        }
+        c.style(s.panel_ink(s.theme), s.font_scale)
+    }
+
     /// 总览保留当前材质的入口，系列页只为可见卡片生成命中框。
     fn theme_gallery(&mut self, c: &mut Canvas, s: &State) {
         let hot = self.hot;
@@ -4521,13 +5353,14 @@ impl Ui {
             c,
             &mut self.hits,
             Act::MinimalRack,
-            rect(348, 28, 106, 35),
+            rect(336, 28, 88, 35),
             if s.minimal_rack { "✓ 极简" } else { "极简模式" },
             s.minimal_rack,
             hot,
         );
-        button(c, &mut self.hits, Act::LineStyle, rect(463, 28, 144, 35), "自定义绳线…", false, hot);
-        button(c, &mut self.hits, Act::Animation, rect(615, 28, 135, 35), "动画设置…", false, hot);
+        button(c, &mut self.hits, Act::LineStyle, rect(431, 28, 103, 35), "自定义绳线…", false, hot);
+        button(c, &mut self.hits, Act::Animation, rect(540, 28, 88, 35), "动画设置…", false, hot);
+        button(c, &mut self.hits, Act::ThemeOptions, rect(634, 28, 114, 35), "主题管理…", true, hot);
         let link = if overview { rect(505, 174, 137, 33) } else { rect(657, 93, 136, 36) };
         if hot == Act::ThemeLink {
             c.rounded(link, 9, PALE);
@@ -4543,7 +5376,13 @@ impl Ui {
             let paper = if c.dark { mix(0xff172334, m.ink, 40) } else { mix(WHITE, m.cord, 10) };
             c.rounded(featured, 11, if hot == jump { active } else { paper });
             c.rounded(featured.inset(2), 9, paper);
-            let status = if s.follow_seasons { "已应用 · 跟随四季" } else { "已应用" };
+            let status = if s.schedule.holiday {
+                "节日自动换装"
+            } else if s.follow_seasons {
+                "已应用 · 跟随四季"
+            } else {
+                ["已应用", "每日轮换", "收藏轮换", "日夜切换"][s.schedule.mode]
+            };
             c.text(status, rect(216, 101, 150, 21), 12, active, true, false);
             c.text(m.name, rect(215, 121, 141, 34), if en { 13 } else { 16 }, ink, true, false);
             self.sample_line(c, s, s.theme, rect(354, 100, 130, 61));
@@ -4576,6 +5415,9 @@ impl Ui {
             }
             self.hits.push((tile, seasons));
             c.text("系列精选", rect(205, 174, 115, 33), 16, INK, true, false);
+            if !s.minimal_rack {
+                button(c, &mut self.hits, Act::Studio(15), rect(344, 175, 134, 30), "自由搭配", false, hot);
+            }
             if s.minimal_rack {
                 c.text("已隐藏挂饰", rect(328, 174, 172, 33), 12, MUTED, false, true);
             }
@@ -4586,9 +5428,10 @@ impl Ui {
             }
             c.text("基础材质  16  ›", link, 13, active, true, true);
             self.hits.push((link, basics));
-            for (slot, &(name, ids)) in SERIES[1..SEASON_SERIES].iter().enumerate() {
-                let group = slot + 1;
-                let r = rect(204 + (slot % 4) as i32 * 150, 213 + (slot / 4) as i32 * 112, 140, 104);
+            for (slot, (group, &(name, ids))) in
+                SERIES.iter().enumerate().skip(1).filter(|(i, _)| *i != SEASON_SERIES).enumerate()
+            {
+                let r = rect(204 + (slot % 4) as i32 * 150, 212 + (slot / 4) as i32 * 84, 140, 78);
                 let focus = current == group;
                 let act = Act::Series(group, if focus { selected_page } else { 0 });
                 let over = hot == act;
@@ -4602,11 +5445,11 @@ impl Ui {
                     5 => 3,
                     _ => 0,
                 };
-                let id = if focus { s.theme } else { ids[cover] };
-                self.sample_line(c, s, id, rect(r.x + 5, r.y + 5, 130, 64));
+                let id = if focus { s.theme } else { ids[if group >= 14 { 0 } else { cover }] };
+                self.sample_line(c, s, id, rect(r.x + 5, r.y + 4, 130, 44));
                 c.text(
                     name,
-                    rect(r.x + 9, r.y + 70, 100, 30),
+                    rect(r.x + 9, r.y + 47, 100, 30),
                     if en && s.font_scale > 105 {
                         11
                     } else if en {
@@ -4618,7 +5461,7 @@ impl Ui {
                     true,
                     false,
                 );
-                let count = rect(r.x + 104, r.y + 75, 27, 20);
+                let count = rect(r.x + 104, r.y + 52, 27, 20);
                 c.rounded(count, 7, if focus { BLUE } else { 0xfff0f4f8 });
                 c.text(&ids.len().to_string(), count, 12, if focus { WHITE } else { MUTED }, true, true);
                 self.hits.push((r, act));
@@ -4699,10 +5542,12 @@ impl Ui {
         let value = format!("{}  ·  {}", crate::lang::label(status), crate::lang::label(MATERIALS[shown].name));
         c.literal(&value, rect(548, 132, 245, 26), 12, active, true, true);
         let arcade = ids.first() == Some(&PIXEL_TRAIL);
-        let big = ids.len() == 4 || arcade;
+        let big = ids.len() == 4 || ids.len() == 6 || arcade;
         // 四款系列保留大图，生肖和节气按四列等宽展示。
         let (cols, dx, dy) = if arcade {
             (2, 300, 130)
+        } else if ids.len() == 6 {
+            (2, 300, 129)
         } else if big {
             (2, 300, 194)
         } else if self.series == 0 {
@@ -4721,10 +5566,10 @@ impl Ui {
             };
             let a = Act::Theme(i);
             let selected = s.theme == i;
-            let over = hot == a;
+            let over = a == hot;
             c.rounded(r, 11, if selected || over { active } else { HAIR });
             c.rounded(r.inset(if selected || over { 2 } else { 1 }), 10, if selected { PALE } else { WHITE });
-            let caption = if arcade {
+            let caption = if arcade || ids.len() == 6 {
                 34
             } else if big {
                 51
@@ -4733,6 +5578,11 @@ impl Ui {
             };
             let area = rect(r.x + 5, r.y + 5, r.w - 10, r.h - caption - 6);
             self.sample_line(c, s, i, area);
+            if s.star_themes.contains(&i) {
+                let place = rect(area.x + area.w - 23, area.y + 3, 20, 20);
+                c.rounded(place, 9, 0xff59340b);
+                c.literal("★", place, 13, 0xffffdd76, true, true);
+            }
             let m = MATERIALS[i];
             let cy = area.y + area.h + caption / 2;
             c.text(
@@ -5066,7 +5916,7 @@ impl Ui {
             "保存后在窗口收起时定期检查，原始图片文件不会删除。"
         };
         c.text(detail, at(40, 305, 490, 24), 12, MUTED, false, false);
-        c.text("始终保留收藏、已挂载、置顶和固定贴图。", at(26, 346, 518, 25), 12, MUTED, false, false);
+        c.text("保留收藏、附注图片、已挂载、置顶和固定贴图。", at(26, 346, 518, 25), 12, MUTED, false, false);
         c.fill(at(26, 381, 518, 1), HAIR);
         button(c, &mut self.hits, Act::CancelRetention, at(329, 394, 92, 34), "取消", false, hot);
         button(c, &mut self.hits, Act::SaveRetention, at(430, 394, 114, 34), "保存规则", true, hot);
@@ -5079,13 +5929,20 @@ impl Ui {
             self.draw_panel(c, s, undo, progress);
             return Ok(());
         }
-        if self.charms.is_none() && (self.page == Page::Themes || s.linked() && id > SPRING) {
+        if self.charms.is_none() && (self.page == Page::Themes || self.tour.is_some() || s.linked() && id > SPRING) {
             self.charms = Some(charm_sheet()?);
         }
         let shift = if s.folded { SIDEBAR_FOLD } else { 0 };
         // 绘图变换、命中和原生输入框共用折叠偏移。右侧沿用同一份布局。
         c.shift_x(-shift);
         self.draw_panel(c, s, undo, progress);
+        if let Some(step) = self.tour {
+            self.guide_panel(c, s, step);
+        }
+        if self.studio.is_some() {
+            self.cache_custom(s)?;
+            self.studio_dialog(c, s);
+        }
         if let Some(trial) = self.line_edit {
             self.line_dialog(c, s, trial)
         }
@@ -5101,7 +5958,12 @@ impl Ui {
             }
         }
         c.scale(self.scale);
-        if self.retention_edit.is_some() || self.visual_edit.is_some() || self.line_edit.is_some() {
+        if self.retention_edit.is_some()
+            || self.visual_edit.is_some()
+            || self.line_edit.is_some()
+            || self.studio.is_some()
+            || self.tour.is_some()
+        {
             return Ok(());
         }
         let corner = rect(795 - shift, 531, 23, 23);
@@ -5215,6 +6077,36 @@ impl Ui {
         let style_id = self.shown_theme(s);
         let m = MATERIALS[style_id];
         if linked && !s.folded {
+            let pattern = if s.kit.pattern == 0 {
+                match style_id {
+                    92 | 94 | 97 | 108 | 118 => 4,
+                    16..=31 | 70 | 72 | 95 | 96 | 110..=116 => 2,
+                    100..=102 | 117 => 3,
+                    _ => 1,
+                }
+            } else {
+                s.kit.pattern
+            };
+            for j in 0..7 {
+                let x = 23 + j * 22;
+                let y = 421 + (j * 13) % 34;
+                let color = tint(m.cord, 74);
+                match pattern {
+                    2 => {
+                        c.stroke(&[(x - 3, y), (x + 3, y)], 1.2, color);
+                        c.stroke(&[(x, y - 3), (x, y + 3)], 1.2, color);
+                    }
+                    3 => {
+                        c.stroke(&[(x, 424), (x, 461)], 0.75, color);
+                        c.stroke(&[(20, 424 + j * 6), (159, 424 + j * 6)], 0.65, color);
+                    }
+                    4 => {
+                        c.stroke(&[(x - 4, y + 5), (x + 4, y - 3)], 4., color);
+                        c.stroke(&[(x - 2, y + 6), (x + 9, y + 4)], 2., color);
+                    }
+                    _ => (),
+                }
+            }
             // 品牌图标不换色。用一段弧线和挂扣把侧栏与上方绳线连起来。
             let cord = if style_id == 11 { s.line_color } else { m.cord };
             c.stroke(&[(22, 76), (56, 81), (92, 83), (129, 81), (166, 76)], 2., tint(cord, 177));
@@ -5449,6 +6341,7 @@ impl Ui {
             Page::Home => self.home(c, s, undo),
             Page::Pins => self.pin_panel(c, s),
             Page::Storage => self.draw_storage(c, s),
+            Page::Activity => self.activity_panel(c),
             Page::Themes => self.theme_gallery(c, s),
             Page::Settings => {
                 let tab = self.preferences.min(TABS.len() - 1);
@@ -5525,7 +6418,7 @@ impl Ui {
                     _ => "自动收集仅保存在本机，专注期间暂停。",
                 };
                 if hot == Act::FavoriteSettings {
-                    hint = "右键设置项可以收藏，点击星标快速定位。"
+                    hint = "星标里有常用、收藏和最近修改。右键设置项可重置。"
                 }
                 let is_hot = |a: Act| hot == a || self.setting_focus == a;
                 let flags = flags(s, self.startup && !self.startup_disabled);
@@ -5647,12 +6540,13 @@ impl Ui {
                     for (j, (a, label)) in [
                         (Act::HoverTime, format!("预览延迟  {} ms", s.hover_delay)),
                         (Act::HideTime, format!("自动收起  {} ms", s.hide_delay)),
+                        (Act::PreviewMode, "位置与文件".to_owned()),
                         (Act::PreviewSample, "试试预览".to_owned()),
                     ]
                     .into_iter()
                     .enumerate()
                     {
-                        button(c, &mut self.hits, a, rect(205 + j as i32 * 198, 436, 190, 34), &label, is_hot(a), hot)
+                        button(c, &mut self.hits, a, rect(205 + j as i32 * 148, 436, 143, 34), &label, is_hot(a), hot)
                     }
                 } else if tab == 4 {
                     button(
@@ -5736,7 +6630,7 @@ impl Ui {
                         match tab {
                             0 => 55,
                             3 => 61,
-                            8 => 44,
+                            8 => 40,
                             5 => 40,
                             7 => 36,
                             _ => 48,
@@ -6078,6 +6972,63 @@ pub fn is_local(p: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn annotated_items_and_dynamic_queries() {
+        let mut state = State::default();
+        let shot = Item::Image(r"C:\samples\screen.png".into());
+        state.collect(shot.path().into(), true, true);
+        state
+            .annotations
+            .insert(shot.path().into(), Annotation { text: "接口错误 订单号 52".into(), mark: 1, alarm: 0 });
+        let old = state.add_text("first".into()).unwrap();
+        state.write_note(Some(&old), "changed".into()).unwrap();
+        let link = state.add_text("https://example.invalid/report".into()).unwrap();
+        state.texts[0].created = now() - 86_400_000;
+        let mut ui = Ui { page: Page::Search, page_size: 7, ..Ui::default() };
+        ui.dates.insert(shot.path().into(), crate::native::date(now()));
+        for query in ["今天的截图", "未处理的图片", "包含订单号的截图", "接口 错误", "有附注"]
+        {
+            ui.query = query.into();
+            ui.refresh(&state);
+            assert_eq!(&ui.list, std::slice::from_ref(&shot), "{query}");
+        }
+        ui.query = "最近修改的便签".into();
+        ui.refresh(&state);
+        assert_eq!(ui.list, [Item::Note(old)]);
+        ui.query = "昨天复制的链接".into();
+        ui.refresh(&state);
+        assert_eq!(ui.list, [Item::Note(link)]);
+        assert_eq!(smart_search("上周的excel"), ("", 7, 6, 0));
+        assert_eq!(smart_search("今天的会议纪要"), ("今天的会议纪要", 0, 0, 0));
+        assert_eq!(smart_search("=重要"), ("重要", 0, 0, 0));
+    }
+    #[test]
+    fn named_cover_and_annotation_follow_relink_and_expiration() {
+        let mut s = State::default();
+        let a = Item::Image(r"C:\samples\alpha.png".into());
+        let b = Item::File(r"C:\samples\file.xls".into());
+        let c = Item::Image(r"C:\samples\new.png".into());
+        s.collect(a.path().into(), true, true);
+        s.rack_mut().place(b.clone(), 0, 1);
+        s.rack_mut().bundles.push(vec![a.clone(), b.clone()]);
+        s.rack_mut().covers.push(BundleCover { item: a.clone(), name: "评审资料".into(), color: 0xff30669c });
+        s.annotations.insert(a.path().into(), Annotation { mark: 2, ..Annotation::default() });
+        assert!(s.relink(&a, c.clone()));
+        s.validate().unwrap();
+        assert_eq!(s.rack().covers[0].item, c);
+        let mut ui = Ui { query: "评审资料".into(), page: Page::Search, page_size: 9, ..Ui::default() };
+        ui.refresh(&s);
+        assert_eq!(ui.list.len(), 2);
+        s.rack_mut().remove(&c);
+        s.prune_labels();
+        assert!(s.rack().covers.is_empty() && s.annotations.contains_key(c.path()));
+        s.image_added.insert(c.path().into(), 1);
+        s.set_retention(true, Retention { days: 1, threshold: 0 });
+        assert!(s.expired(now()).is_empty());
+        s.forget(&[c]);
+        assert!(s.annotations.is_empty());
+    }
+
+    #[test]
     fn words_across_fields_and_scenes() {
         let mut state = State { retention_days: 7, ..State::default() };
         let id = state.add_text("更新周报".into()).unwrap();
@@ -6389,7 +7340,7 @@ mod tests {
         ]));
         let mut ids = HashSet::new();
         let mut keys = HashSet::new();
-        assert_eq!(SERIES.len(), 14);
+        assert_eq!(SERIES.len(), 18);
         for (group, &(name, themes)) in SERIES.iter().enumerate() {
             assert_eq!(
                 themes.len(),
@@ -6398,6 +7349,7 @@ mod tests {
                     2 => 12,
                     3 => 24,
                     8 => 5,
+                    14..=17 => 6,
                     _ => 4,
                 },
                 "{name}"
@@ -6486,9 +7438,9 @@ mod tests {
             .lines()
             .filter_map(|line| line.trim_start().strip_prefix("<g id=\"").and_then(|v| v.split('"').next()))
             .collect();
-        assert_eq!(names.len(), 150);
-        assert_eq!((sheet.w, sheet.h), (960, 1440));
-        assert_eq!(&names[80..85], &["bell", "leaf", "pixel-star", "film-strip", "gem"]);
+        assert_eq!(names.len(), 190);
+        assert_eq!((sheet.w, sheet.h), (960, 1824));
+        assert_eq!(&names[104..109], &["bell", "leaf", "pixel-star", "film-strip", "gem"]);
         let mut used = HashSet::new();
         for (index, parts) in CHARMS.iter().enumerate() {
             let mut unique = HashSet::from([index]);
@@ -6501,6 +7453,7 @@ mod tests {
                 used.insert(part as usize);
             }
         }
+        used.extend(VINE_CHARMS);
         assert!((CHARMS.len()..names.len()).all(|k| used.contains(&k)), "有配件未参与主题");
         for (offset, name) in names.into_iter().enumerate() {
             let mut preview = Canvas::new(96, 96).unwrap();
@@ -6531,7 +7484,11 @@ mod tests {
         assert_eq!(find_series("春节"), (1, 0));
         assert_eq!(find_series("跟随四季"), (13, 0));
         assert_eq!(find_series("像素冒险"), (8, 0));
-        for word in ["超级马里奥", "super mario", "金币", "绿管", "砖块"] {
+        for word in ["超级马里奥", "super mario"] {
+            assert_eq!(find_series(word), (ALL_SERIES, 0));
+        }
+        assert_eq!(find_series("蘑菇远征"), theme_location(115));
+        for word in ["金币", "绿管", "砖块"] {
             assert!(settings_matches(word).iter().any(|(_, a, _)| *a == Act::Go(Page::Themes)));
             assert_eq!(find_series(word), theme_location(PIXEL_TRAIL));
         }
@@ -6561,6 +7518,22 @@ mod tests {
                 assert!(contrast >= 4.5, "{} 深色={dark} 白字对比度 {contrast}", m.name);
             }
         }
+    }
+
+    #[test]
+    fn minimal_cord_has_a_single_ink_and_no_material_highlights() {
+        let _runtime = Runtime::start().unwrap();
+        let mut s = State { theme: SPRING, minimal_rack: true, ..Default::default() };
+        let mut ui = Ui { page: Page::Rack, scale: 1., ..Default::default() };
+        let mut frame = Canvas::new(1280, 320).unwrap();
+        for id in [SPRING, 7, 6, 115] {
+            s.theme = id;
+            ui.rack(&mut frame, &s, 1280, 320).unwrap();
+            let thickness = frame.pixels().as_chunks::<1280>().0.iter().filter(|row| row[260] >> 24 > 48).count();
+            assert!((1..=6).contains(&thickness), "极简绳线出现额外装饰 {id} {thickness}");
+        }
+        assert!(settings_matches("悬停居中预览").iter().any(|v| v.1 == Act::Switch(6)));
+        assert!(settings_matches("文件预览").iter().any(|v| v.1 == Act::PreviewMode));
     }
 
     #[test]

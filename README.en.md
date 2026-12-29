@@ -15,9 +15,17 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
-## What's new in [4.7.2](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.7.2)
+## What's new in [5.0.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v5.0.0)
 
 Upgrade through Settings or run the installer above. Your records, shortcuts and startup preference carry over.
+
+- Right-click an image, file or link to add a note, set a reminder or mark progress. Name a stack, pick a cover and save searches for repeated tasks.
+- Choose one of five preview positions. Local file and link previews are opt-in. Read spreadsheets, PDF pages, text, JSON, folder and ZIP listings, or scrub muted video frames. PDF and video rely on Windows components.
+- Mix ornaments, clips and textures in Materials. Import a static `.racktheme` file, choose a local PNG or set a daily or day/night rotation. See the [theme guide and sample](docs/主题制作.md).
+- Keep individual settings for each scene, hang tool results next to the original, review session history and restore selected missing records.
+- The optional presentation guard uses system signals or a foreground program you choose. Check the screen before you share. Exit presentation mode from the tray.
+
+## Quick note
 
 - Drag any edge or corner to resize Quick note. Adjust the width alone to keep automatic height. Once you set the height, long notes scroll inside the window.
 - Drag the title bar to move the window. New and existing notes share the last size and position. Press **Esc** while dragging to cancel.
@@ -30,10 +38,10 @@ Upgrade through Settings or run the installer above. Your records, shortcuts and
 
 ## Materials and seasons
 
-- **Materials** now includes 81 designs in 13 collections, plus 16 original styles under **Essentials**. All 97 work offline. Matching ornaments fill the open ends of each line. When space runs out, look for miniature charms between items and on the clips.
+- **Materials** now includes 105 designs in 17 collections, plus 16 original styles under **Essentials**. All 121 work offline. Matching ornaments fill the open ends of each line. When space runs out, look for miniature charms between items and on the clips.
 - Open **Seasons** to select a spring, summer, autumn or winter scene. **Auto seasons** switches in March, June, September and December using the local clock. The option is off by default. Selecting a card manually turns it off.
 - Open **Games** and select **Pixel Quest** to hang a little fox, coins, pipes, bricks and a finish flag along the line.
-- Open a collection, hover over a card to preview it, then click to apply it across scenes. Select the current style at the top of the gallery to find it again. Press **Esc** to go back.
+- Open a collection, hover over a card to preview it, then click to apply it to the rack. Scenes can have independent settings. Select the current style at the top of the gallery to find it again. Press **Esc** to go back.
 - **Link panel** matches the sidebar, buttons and toolbox to your rack. Turn it off to restore your previous accent. Dark mode and light mode remain independent. The app keeps a manual accent on upgrade.
 
 ![Theme collections in the native Windows panel](docs/images/en-materials.png)

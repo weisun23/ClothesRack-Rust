@@ -10,6 +10,38 @@ const PAPER: [(u32, u32, &str); 5] = [
 ];
 const ALARM: usize = 39;
 
+/// 桌面便签和附注用同一组相对时间和本地日历校验，取消时不改原提醒。
+pub(super) fn pick_alarm(h: HWND, current: u64) -> io::Result<Option<u64>> {
+    let t = match popup(
+        h,
+        &[
+            (1, "5 分钟后", false),
+            (2, "30 分钟后", false),
+            (3, "1 小时后", false),
+            (4, "指定日期与时间…", current > 0),
+            (5, "取消提醒", false),
+        ],
+    ) {
+        n @ 1..=3 => now() + [5, 30, 60][n as usize - 1] * 60000,
+        4 => {
+            let at = if current > now() { current } else { now() + 3600000 };
+            let s = local_time(at);
+            let value = format!("{} {:02}:{:02}", date(at), s.wHour, s.wMinute);
+            let Some(text) = input("提醒时间 · 本机时间 yyyy-MM-dd HH:mm", &value, false) else {
+                return Ok(None);
+            };
+            let time = tools::convert::date_ms(text.trim(), true)?;
+            if time <= now() as i64 {
+                return Err(io::Error::other("请设置未来的时间"));
+            }
+            time as u64
+        }
+        5 => 0,
+        _ => return Ok(None),
+    };
+    Ok(Some(t))
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Layout {
     pub id: String,
@@ -343,35 +375,10 @@ impl App {
             4 => {
                 if view.due {
                     view.due = false
+                } else if let Some(value) = pick_alarm(self.h, view.alarm)? {
+                    view.alarm = value;
                 } else {
-                    match popup(
-                        self.h,
-                        &[
-                            (1, "5 分钟后", false),
-                            (2, "30 分钟后", false),
-                            (3, "1 小时后", false),
-                            (4, "指定日期与时间…", false),
-                            (5, "取消提醒", false),
-                        ],
-                    ) {
-                        n @ 1..=3 => view.alarm = now() + [5, 30, 60][n as usize - 1] * 60_000,
-                        4 => {
-                            let at = now() + 3600000;
-                            let s = local_time(at);
-                            let value = format!("{} {:02}:{:02}", date(at), s.wHour, s.wMinute);
-                            let Some(text) = input("提醒时间 · 本机时间 yyyy-MM-dd HH:mm", &value, false)
-                            else {
-                                return Ok(());
-                            };
-                            let time = tools::convert::date_ms(text.trim(), true)?;
-                            if time <= now() as i64 {
-                                return Err(io::Error::other("请设置未来的时间"));
-                            }
-                            view.alarm = time as u64
-                        }
-                        5 => view.alarm = 0,
-                        _ => return Ok(()),
-                    }
+                    return Ok(());
                 }
             }
             5 => return self.desktop_note(None),
@@ -407,7 +414,7 @@ impl App {
             return Err(io::Error::other("合并内容过长，请分开保留"));
         }
         let before = self.s.clone();
-        self.s.texts.iter_mut().find(|n| n.id == dst).unwrap().content = text;
+        self.s.write_note(Some(dst), text)?;
         self.s.stickies.retain(|v| v.id != src);
         if let Some(v) = self.s.stickies.iter_mut().find(|v| v.id == dst) {
             v.folded = false
@@ -988,6 +995,12 @@ impl QuickNote {
         c.stroke(&[(w - 37, 31), (w - 27, 21)], 1.7, MUTED);
         self.hits.push((close, Act::Close));
         c.fill(rect(18, 49, w - 36, 1), HAIR);
+        if s.linked() && s.theme >= model::SPRING && !s.minimal_rack {
+            let m = MATERIALS[s.theme];
+            c.rounded(rect(18, 48, 44, 3), 1, m.cord);
+            c.rounded(rect(66, 48, 13, 3), 1, m.trim);
+            c.rounded(rect(83, 48, 4, 3), 1, m.cord);
+        }
         let dest = rect(65, y, (w - 195).min(252), 32);
         c.text("挂到", rect(20, y, 43, 32), 13, MUTED, false, false);
         c.rounded(dest, 8, if self.hot == Act::Target { PALE } else { 0xfff2f6fb });

@@ -1,7 +1,7 @@
 //! 屏幕录制与裁剪。只有用户确认范围并按下开始后，才允许工作线程采集指定画面。
 use super::*;
-mod media;
-mod trim;
+pub(super) mod media;
+pub(super) mod trim;
 const ABORT: u8 = 3;
 fn fail(s: &str) -> io::Error {
     io::Error::other(s)

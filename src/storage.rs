@@ -18,6 +18,8 @@ struct Removed {
     note: Option<model::Note>,
     title: Option<String>,
     tags: Option<String>,
+    #[serde(default)]
+    annotation: Option<model::Annotation>,
     star: bool,
     screenshot: bool,
 }
@@ -76,6 +78,7 @@ pub(crate) fn remember_removed(root: &Path, s: &State, items: &[Item]) -> io::Re
             note,
             title: s.labels.get(item.path()).cloned(),
             tags: s.tags.get(item.path()).cloned(),
+            annotation: s.annotations.get(item.path()).cloned(),
             star: s.favorites.contains(item),
             screenshot: s.screenshots.contains(item.path()),
         });
@@ -512,6 +515,12 @@ impl App {
                 }
                 if let Some(v) = entry.title {
                     s.labels.insert(path.clone(), v);
+                }
+                if let Some(mut a) = entry.annotation {
+                    a.alarm = 0;
+                    if a.active() {
+                        s.annotations.insert(path.clone(), a);
+                    }
                 }
                 if let Some(v) = entry.tags {
                     s.tags.insert(path.clone(), v);

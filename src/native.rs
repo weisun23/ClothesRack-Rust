@@ -873,6 +873,7 @@ pub fn choose(save: bool, ext: &str) -> Option<String> {
             "zip"=>"ZIP 压缩包\0*.zip\0","gif"=>"GIF 动画\0*.gif\0","svg"=>"SVG 图片\0*.svg\0",
             "ico"=>"Windows 图标\0*.ico\0","mp4"=>"MP4 视频\0*.mp4\0",
             "yaml" => "YAML 文件\0*.yaml;*.yml\0",
+            "racktheme" => "晾衣架静态主题包\0*.racktheme\0",
             "rackshot" => "晾衣架可编辑截图\0*.rackshot\0",
             "rackparts" => "晾衣架分片清单\0*.rackparts\0",
             "video"=>"录制文件\0*.mp4;*.gif\0","pdf"=>"PDF 文档\0*.pdf\0",

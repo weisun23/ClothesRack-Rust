@@ -403,7 +403,10 @@ fn gh(args: &[&str], cancel: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u
     });
     let start = Instant::now();
     loop {
-        if start.elapsed() > Duration::from_secs(25) || active(cancel).is_err() {
+        if start.elapsed()
+            > Duration::from_secs(if args.contains(&"Accept: application/octet-stream") { 100 } else { 25 })
+            || active(cancel).is_err()
+        {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
@@ -461,6 +464,36 @@ fn resource(path: &Path, table: &str, key: &str) -> io::Result<String> {
         Ok(String::from_utf16_lossy(std::slice::from_raw_parts(ptr.cast(), size as usize - 1)))
     }
 }
+/// 只用系统本机信任链，明确区分未签名和签名无效。校验状态无论成败均及时关闭。
+pub fn signing(path: &Path) -> io::Result<bool> {
+    use windows_sys::Win32::{Foundation::TRUST_E_NOSIGNATURE, Security::WinTrust::*};
+    let text = wide(&path.to_string_lossy());
+    unsafe {
+        let mut file = WINTRUST_FILE_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: text.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        let mut check = WINTRUST_DATA {
+            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+            ..std::mem::zeroed()
+        };
+        let mut id = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let result = WinVerifyTrust(null_mut(), &mut id, (&mut check as *mut WINTRUST_DATA).cast());
+        check.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(null_mut(), &mut id, (&mut check as *mut WINTRUST_DATA).cast());
+        match result {
+            0 => Ok(true),
+            TRUST_E_NOSIGNATURE => Ok(false),
+            _ => Err(invalid(&format!("签名或本机信任验证未通过（0x{:08X}）", result as u32))),
+        }
+    }
+}
 pub fn validate(path: &Path, release: &Release) -> io::Result<()> {
     if fs::metadata(path)?.len() != release.size
         || release.size > 67108864
@@ -474,6 +507,7 @@ pub fn validate(path: &Path, release: &Release) -> io::Result<()> {
     {
         return Err(invalid("安装器产品或版本不符"));
     }
+    signing(path)?;
     Ok(())
 }
 
@@ -510,6 +544,13 @@ pub(super) fn from_page(installed: &str, cancel: &std::sync::atomic::AtomicBool)
     if version(tag) <= version(installed) {
         return Ok(ResultItem::Current);
     }
+    release_package(tag, cancel).map(ResultItem::Found)
+}
+/// 回退只从同一公开仓库取精确稳定标签，并沿用正常更新的校验、草稿保护和退出流程。
+fn release_package(tag: &str, cancel: &std::sync::atomic::AtomicBool) -> io::Result<Release> {
+    if !tag.starts_with('v') || version(tag).is_none_or(|v| v.3 != 3) {
+        return Err(invalid("仅支持正式版本"));
+    }
     let download = format!("/{REPO}/releases/download/{tag}/{NAME}");
     let (sum, _) = public_request("github.com", &format!("{download}.sha256"), 512, None, cancel, false, None)?;
     let digest = checksum_text(&sum)?;
@@ -517,7 +558,30 @@ pub(super) fn from_page(installed: &str, cancel: &std::sync::atomic::AtomicBool)
     if !(1..=67108864).contains(&size) {
         return Err(invalid("安装器长度异常"));
     }
-    Ok(ResultItem::Found(Release { tag: tag.into(), digest, size, public: true, asset_id: 0, notes: String::new() }))
+    Ok(Release { tag: tag.into(), digest, size, public: true, asset_id: 0, notes: String::new() })
+}
+pub fn older(tag: &str) -> bool {
+    version(tag).is_some_and(|v| Some(v) < version(env!("CARGO_PKG_VERSION")))
+}
+pub fn previous(tag: String) -> io::Result<Job> {
+    if version(&tag).is_none_or(|v| v.3 != 3 || Some(v) >= version(env!("CARGO_PKG_VERSION")) || v < (4, 7, 2, 3, 0))
+        || !tag.starts_with('v')
+    {
+        return Err(invalid("请输入低于当前版本且不低于 4.7.2 的稳定版"));
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Ok(Job {
+        manual: true,
+        cancelled: cancel.clone(),
+        progress: None,
+        retrying: Default::default(),
+        sample: None,
+        task: thread::spawn(move || {
+            let mut release = release_package(&tag, &cancel)?;
+            release.notes = "正在请求旧版，安装后仅保留该版本支持的功能。请先备份资料。".into();
+            Ok(ResultItem::Found(release))
+        }),
+    })
 }
 
 /// 仅获取版本和校验信息。用户确认下载前不创建安装包。
@@ -713,7 +777,10 @@ fn chunk(
             )
             .map(|v| v.0);
         }
-        let route = if attempt % 2 == 1 && version(&release.tag).is_some_and(|v| v.3 == 3) {
+        let route = if attempt % 2 == 1
+            && version(&release.tag).is_some_and(|v| v.3 == 3)
+            && version(&release.tag) >= version(env!("CARGO_PKG_VERSION"))
+        {
             format!("/{REPO}/releases/latest/download/{NAME}")
         } else {
             format!("/{REPO}/releases/download/{}/{NAME}", release.tag)
@@ -805,7 +872,9 @@ pub fn download(root: PathBuf, release: Release) -> Job {
                 // 首选上一次可用的通道，避免每一段都先等待已知不通的入口。
                 let mut channel = 0;
                 while start < release.size {
-                    let end = (start + 4 * 1024 * 1024).min(release.size) - 1;
+                    // CLI 通道必须等整段返回；限速网络用短分段，避免每次超时都从 4 MiB 的起点重试。
+                    let block = if release.public { 4 * 1024 * 1024 } else { 1024 * 1024 };
+                    let end = (start + block).min(release.size) - 1;
                     active(&cancel)?;
                     let next = retry(&cancel, &retrying, |n| {
                         if n > 0 {

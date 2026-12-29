@@ -2,7 +2,9 @@
 use super::*;
 use regex::RegexBuilder;
 mod extra;
+pub(crate) use extra::decode_file;
 mod formats;
+pub(crate) use formats::sheet_preview;
 mod graphics;
 use serde_json::Value;
 use std::{
@@ -400,7 +402,7 @@ fn uuid() -> io::Result<String> {
     ))
 }
 
-fn encode_bytes(bytes: &[u8]) -> io::Result<String> {
+pub(crate) fn encode_bytes(bytes: &[u8]) -> io::Result<String> {
     let mut len = 0;
     let call = |p, n| unsafe {
         CryptBinaryToStringW(bytes.as_ptr(), bytes.len() as u32, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, p, n)
@@ -413,34 +415,37 @@ fn encode_bytes(bytes: &[u8]) -> io::Result<String> {
     }
     Err(invalid("无法进行 Base64 编码"))
 }
-fn base64(s: &str, inverse: bool) -> io::Result<String> {
+pub(crate) fn decode_bytes(s: &str) -> io::Result<Vec<u8>> {
     let mut len = 0;
     unsafe {
-        if inverse {
-            let src = wide(s);
-            let call = |p, n| {
-                CryptStringToBinaryW(
-                    src.as_ptr(),
-                    (src.len() - 1) as u32,
-                    CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,
-                    p,
-                    n,
-                    null_mut(),
-                    null_mut(),
-                )
-            };
-            if call(null_mut(), &mut len) != 0 {
-                let mut buf = vec![0u8; len as usize];
-                if call(buf.as_mut_ptr(), &mut len) != 0 {
-                    buf.truncate(len as usize);
-                    return String::from_utf8(buf).map_err(|_| io::Error::other("解码结果不是 UTF-8 文本"));
-                }
+        let src = wide(s);
+        let call = |p, n| {
+            CryptStringToBinaryW(
+                src.as_ptr(),
+                (src.len() - 1) as u32,
+                CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,
+                p,
+                n,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if call(null_mut(), &mut len) != 0 {
+            let mut buf = vec![0u8; len as usize];
+            if call(buf.as_mut_ptr(), &mut len) != 0 {
+                buf.truncate(len as usize);
+                return Ok(buf);
             }
-        } else {
-            return encode_bytes(s.as_bytes());
         }
     }
     Err(io::Error::other("请检查 Base64 格式"))
+}
+fn base64(s: &str, inverse: bool) -> io::Result<String> {
+    if inverse {
+        String::from_utf8(decode_bytes(s)?).map_err(|_| io::Error::other("解码结果不是 UTF-8 文本"))
+    } else {
+        encode_bytes(s.as_bytes())
+    }
 }
 
 fn url(s: &str, inverse: bool) -> io::Result<String> {

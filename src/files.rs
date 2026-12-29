@@ -10,6 +10,309 @@ use std::{
 };
 use windows_sys::Win32::Security::Cryptography::*;
 
+/// 每个文件预览只保留当前页的像素。格式化切换、翻页和视频定位都复用悬停解码队列。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct FilePage {
+    pub index: usize,
+    pub pages: usize,
+    pub json: bool,
+    pub folded: bool,
+    /// 视频使用十分之一秒为步长，不播放声音。
+    pub video: bool,
+}
+
+/// 由 Windows PDF 引擎在工作线程中读取指定页面，使用内存流，绝不在原文件旁创建副本。
+fn pdf_preview(path: &str, index: usize) -> io::Result<(Canvas, usize)> {
+    use windows::{
+        core::HSTRING,
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::{
+            StorageFile,
+            Streams::{DataReader, InMemoryRandomAccessStream},
+        },
+        Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    };
+    let run = || -> windows::core::Result<(Vec<u8>, usize)> {
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.replace('/', "\\")))?.join()?;
+        let pdf = PdfDocument::LoadFromFileAsync(&file)?.join()?;
+        let pages = pdf.PageCount()? as usize;
+        let page = pdf.GetPage(index.min(pages.saturating_sub(1)) as u32)?;
+        let size = page.Size()?;
+        let config = PdfPageRenderOptions::new()?;
+        let scale = (1024. / size.Width).min(1240. / size.Height);
+        config.SetDestinationWidth((size.Width * scale).clamp(1., 1024.) as u32)?;
+        config.SetDestinationHeight((size.Height * scale).clamp(1., 1240.) as u32)?;
+        let out = InMemoryRandomAccessStream::new()?;
+        page.RenderWithOptionsToStreamAsync(&out, &config)?.join()?;
+        page.Close()?;
+        let reader = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
+        let bytes = out.Size()?.min(12 * 1024 * 1024) as u32;
+        let received = reader.LoadAsync(bytes)?.join()?;
+        let mut data = vec![0u8; received as usize];
+        reader.ReadBytes(&mut data)?;
+        Ok((data, pages))
+    };
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| io::Error::other("系统无法初始化 PDF 预览"))?;
+    let result = run();
+    unsafe {
+        RoUninitialize();
+    }
+    let (bytes, pages) = result.map_err(|_| io::Error::other("PDF 已加密、损坏或系统组件不可用"))?;
+    Ok((Canvas::memory(&bytes, 1240)?, pages))
+}
+
+/// 按盘符、父目录、目标的顺序检查。先检查叶子可能已经穿过目录联接，触发远程或云端读取。
+pub(super) fn local_entry(path: &Path) -> io::Result<fs::Metadata> {
+    use std::os::windows::fs::MetadataExt;
+    let name = path.to_str().unwrap_or_default();
+    if !path.is_absolute()
+        || name.as_bytes().get(1) != Some(&b':')
+        || name.get(2..).is_none_or(|v| v.contains(':'))
+        || path.components().any(|v| matches!(v, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::other("请使用普通本机路径"));
+    }
+    let root = wide(&format!("{}:\\", name.as_bytes()[0] as char));
+    let drive = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+    if !matches!(drive, 2 | 3 | 6) {
+        return Err(io::Error::other("请先将文件保存到本机"));
+    }
+    let mut meta = None;
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let info = fs::symlink_metadata(part)?;
+        if info.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0 {
+            return Err(io::Error::other("请先将云端文件下载到本机"));
+        }
+        if info.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("请使用本机普通路径，避开链接和联接"));
+        }
+        meta = Some(info);
+    }
+    meta.ok_or_else(|| io::Error::other("请使用普通本机路径"))
+}
+
+/// 不解包、不执行、不请求网页。大文件、远程共享和联接只提示手动打开。
+pub(super) fn file_preview(item: &Item, mut page: FilePage, dark: bool) -> io::Result<(Thumb, FilePage)> {
+    let name = item.path();
+    let path = Path::new(name);
+    let mut table = Vec::<Vec<String>>::new();
+    let mut picture = None;
+    let mut body = Vec::new();
+    let title;
+    let mut kind = String::new();
+    page.pages = 1;
+    if let Item::Link(url) = item {
+        title = model::website(url);
+        kind.push_str("URL");
+        body.push(format!("{}://{title}", url.split(':').next().unwrap_or_default()));
+        body.push("本地网址预览 · 不访问网站，隐藏账号、路径与参数。".into());
+    } else {
+        let info = local_entry(path)?;
+        title = path.file_name().and_then(|s| s.to_str()).unwrap_or("文件");
+        let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if info.is_dir() {
+            kind.push_str("文件夹");
+            for f in fs::read_dir(path)?.take(300) {
+                let f = f?;
+                body.push(format!(
+                    "{}  {}",
+                    if f.file_type()?.is_dir() { "▸" } else { "·" },
+                    f.file_name().to_string_lossy()
+                ));
+            }
+            body.sort();
+            if body.len() == 300 {
+                body.push("仅列出前 300 项".into())
+            }
+        } else if !info.is_file() {
+            return Err(io::Error::other("请选择普通文件"));
+        } else {
+            kind = ext.to_uppercase();
+            match ext.as_str() {
+                "pdf" if info.len() <= 96 * 1024 * 1024 => {
+                    let (frame, count) = pdf_preview(name, page.index)?;
+                    picture = Some(frame);
+                    page.pages = count;
+                }
+                "mp4" | "m4v" | "mov" | "avi" | "wmv" | "mkv" | "webm" => {
+                    let frame = record::media::still(path, page.index.min(864000) as i64 * 1_000_000)?;
+                    let mut c = Canvas::new(frame.w, frame.h)?;
+                    c.data().copy_from_slice(&frame.pixels);
+                    picture = Some(c);
+                    page.pages = ((frame.duration + 999999) / 1_000_000).max(1) as usize;
+                    page.video = true;
+                }
+                "zip" if info.len() <= 256 * 1024 * 1024 => {
+                    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(fs::File::open(path)?))
+                        .map_err(|_| io::Error::other("无法读取 ZIP 目录"))?;
+                    for i in 0..zip.len().min(300) {
+                        let f = zip.by_index_raw(i)?;
+                        body.push(format!(
+                            "{}   ·   {} KB",
+                            f.name()?.chars().take(120).collect::<String>(),
+                            f.size().div_ceil(1024)
+                        ));
+                    }
+                    if zip.len() > 300 {
+                        body.push(format!("显示前 300 项，共 {} 项", zip.len()))
+                    }
+                }
+                "xlsx" | "xlsm" => table = tools::convert::sheet_preview(name)?,
+                "xls" if info.len() <= 4_000_000 => {
+                    use calamine::{Reader, Xls};
+                    let mut book: Xls<_> =
+                        calamine::open_workbook(path).map_err(|_| io::Error::other("无法读取 XLS 文件"))?;
+                    let sheet = book
+                        .worksheet_range_at(0)
+                        .and_then(Result::ok)
+                        .ok_or_else(|| io::Error::other("没有可用工作表"))?;
+                    table = sheet
+                        .rows()
+                        .take(120)
+                        .map(|r| r.iter().take(8).map(|v| v.to_string().chars().take(80).collect()).collect())
+                        .collect();
+                }
+                "txt" | "md" | "markdown" | "json" | "log" | "rs" | "java" | "js" | "ts" | "html" | "xml" | "yml"
+                | "yaml" | "sql" | "ini" | "toml" | "py" | "css" | "csv" | "tsv" => {
+                    let text = tools::convert::decode_file(name, 0)?;
+                    let raw = text.split_once("\n\n").map_or(text.as_str(), |(_, v)| v);
+                    match ext.as_str() {
+                        "csv" | "tsv" => {
+                            let mut reader = csv::ReaderBuilder::new()
+                                .has_headers(false)
+                                .flexible(true)
+                                .delimiter(if ext == "csv" { b',' } else { b'\t' })
+                                .from_reader(raw.as_bytes());
+                            for row in reader.records().take(120) {
+                                table.push(row?.iter().take(8).map(|c| c.chars().take(80).collect()).collect())
+                            }
+                        }
+                        "json" => {
+                            let mut v: serde_json::Value = serde_json::from_str(raw)?;
+                            page.json = true;
+                            if page.folded {
+                                let fold = |value: &mut serde_json::Value| {
+                                    let label = match value {
+                                        serde_json::Value::Object(m) => format!("{{…}}  {} 项", m.len()),
+                                        serde_json::Value::Array(a) => format!("[…]  {} 项", a.len()),
+                                        _ => return,
+                                    };
+                                    *value = serde_json::Value::String(label);
+                                };
+                                match &mut v {
+                                    serde_json::Value::Object(m) => m.values_mut().for_each(fold),
+                                    serde_json::Value::Array(a) => a.iter_mut().for_each(fold),
+                                    _ => (),
+                                }
+                            }
+                            // 深层大数组的缩进比源文件大得多。直接写入有上限的缓冲区，避免悬停耗尽内存。
+                            let mut buffer = vec![0u8; (raw.len() * 16).clamp(64 * 1024, 8 * 1024 * 1024)];
+                            let mut cursor = io::Cursor::new(&mut buffer[..]);
+                            serde_json::to_writer_pretty(&mut cursor, &v)
+                                .map_err(|_| io::Error::other("JSON 展开内容过长，请在工具箱打开"))?;
+                            let written = cursor.position() as usize;
+                            body = String::from_utf8_lossy(&buffer[..written])
+                                .lines()
+                                .take(1200)
+                                .map(|line| line.chars().take(512).collect())
+                                .collect()
+                        }
+                        _ => {
+                            for line in raw.lines().take(1200) {
+                                if body.len() >= 1200 {
+                                    break;
+                                }
+                                let mut s = String::new();
+                                let mut width = 0;
+                                for ch in line.chars().take(4096) {
+                                    width += if ch.is_ascii() { 1 } else { 2 };
+                                    if width > 68 {
+                                        body.push(std::mem::take(&mut s));
+                                        width = if ch.is_ascii() { 1 } else { 2 };
+                                    }
+                                    s.push(ch)
+                                }
+                                body.push(s)
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    body.push(format!("{} KB", info.len().div_ceil(1024)));
+                    body.push("当前格式或文件大小不支持内容预览，可单击原挂件打开。".into());
+                }
+            }
+        }
+    }
+    let img = if let Some(frame) = picture {
+        frame
+    } else {
+        if table.is_empty() && body.is_empty() {
+            body.push("没有可预览的内容".into())
+        }
+        let per = 12;
+        page.pages = table.len().max(body.len()).div_ceil(per).max(1);
+        let start = page.index.min(page.pages - 1) * per;
+        let count = table.len().max(body.len()).saturating_sub(start).min(per);
+        let mut c = Canvas::new(880, 118 + count.max(2) as i32 * 43)?;
+        c.dark = dark;
+        c.clear(WHITE);
+        c.rounded(rect(19, 16, 112, 44), 10, paint::PALE);
+        c.text(&kind, rect(20, 16, 110, 44), 18, paint::BLUE, true, true);
+        c.literal(title, rect(148, 13, 704, 50), 24, INK, true, false);
+        c.fill(rect(21, 74, 838, 2), paint::HAIR);
+        if !table.is_empty() {
+            let cols = table.iter().map(Vec::len).max().unwrap_or(1).clamp(1, 8) as i32;
+            let w = 838 / cols;
+            for (i, row) in table.iter().skip(start).take(per).enumerate() {
+                for j in 0..cols {
+                    let b = rect(20 + w * j, 87 + i as i32 * 43, w - 1, 42);
+                    c.fill(
+                        b,
+                        if i + start == 0 {
+                            0xffcee3ff
+                        } else if i % 2 == 0 {
+                            paint::PALE
+                        } else {
+                            WHITE
+                        },
+                    );
+                    if let Some(value) = row.get(j as usize) {
+                        c.literal(value, b.inset(6), 19, INK, start + i == 0, false);
+                    }
+                }
+            }
+        } else {
+            for (i, line) in body.iter().skip(start).take(per).enumerate() {
+                let y = 86 + i as i32 * 43;
+                let head = line.starts_with('#') && (kind == "MD" || kind == "MARKDOWN");
+                c.literal(&format!("{:02}", i + start + 1), rect(14, y, 58, 41), 17, paint::MUTED, false, true);
+                c.literal(
+                    line,
+                    rect(78, y, 776, 41),
+                    if head { 24 } else { 21 },
+                    if head { paint::BLUE } else { INK },
+                    head,
+                    false,
+                );
+            }
+        }
+        c
+    };
+    page.index = page.index.min(page.pages.saturating_sub(1));
+    Ok((
+        Thumb {
+            modified: None,
+            path: name.into(),
+            width: img.w,
+            height: img.h,
+            pixels: img.pixels().to_vec(),
+            info: (img.w as u32, img.h as u32, 0, String::new()),
+        },
+        page,
+    ))
+}
+
 /// 不让后台线程持有窗口指针。已经显示的预览只通过来源、原始尺寸和修改时间校验。
 #[derive(Clone, Copy)]
 pub(super) enum Photo {
@@ -49,6 +352,7 @@ enum Output {
 }
 
 pub(super) struct Job {
+    label: &'static str,
     done: Arc<AtomicUsize>,
     total: usize,
     worker: std::thread::JoinHandle<io::Result<Output>>,
@@ -206,7 +510,7 @@ fn render_sheet(paths: &[String], vertical: bool, done: &AtomicUsize) -> io::Res
 }
 
 /// PDF 每页只持有一张照片。交叉引用偏移来自文件实际位置，失败时仅清理本次新建的中间文件。
-fn pdf(dir: &Path, paths: &[String], done: &AtomicUsize) -> io::Result<()> {
+pub(super) fn pdf(dir: &Path, paths: &[String], done: &AtomicUsize) -> io::Result<()> {
     let tmp = dir.join("合并.pdf.part");
     let mut out = fs::File::create_new(&tmp)?;
     let mut offsets = vec![0];
@@ -801,6 +1105,16 @@ impl App {
             // 选择输出位置之后才离开编辑器；取消选择仍可接着编辑。
             self.open(Page::Images)?;
         }
+        let label = match &task {
+            Task::Convert(..) => "转换图片",
+            Task::Rename(_) => "批量改名",
+            Task::Stamp(_) => "批量标注",
+            Task::Montage(_) => "拼接图片",
+            Task::Pdf => "生成 PDF",
+            Task::Archive(..) => "创建迁移包",
+            Task::RackCopy(_) => "导出挂件",
+            _ => "生成副本",
+        };
         let quick = matches!(task, Task::Photo(..) | Task::Scan(..));
         if !matches!(task, Task::Photo(Photo::Promote(..), ..)) {
             self.stop_hover()
@@ -809,7 +1123,7 @@ impl App {
         let counter = done.clone();
         let worker =
             std::thread::Builder::new().name("image-export".into()).spawn(move || run(task, paths, dir, &counter))?;
-        self.file_job = Some(Job { done, total, worker });
+        self.file_job = Some(Job { done, total, worker, label });
         if !quick {
             self.ui.file_progress = Some((0, total));
         }
@@ -946,6 +1260,7 @@ impl App {
                 }
             }
             Output::Directory(path) => {
+                self.log_activity(format!("{} · {} 项", job.label, job.total), Some(path.clone()));
                 if !shell(&path.to_string_lossy(), None) {
                     self.flash("已生成副本，请到所选目录查看")
                 }
@@ -1468,6 +1783,7 @@ fn stage_archive(folder: &Path, root: &Path, done: &AtomicUsize) -> io::Result<O
                 .iter_mut()
                 .flat_map(|r| &mut r.items)
                 .chain(scene.bundles.iter_mut().flatten())
+                .chain(scene.covers.iter_mut().map(|v| &mut v.item))
                 .chain(&mut scene.locked)
                 .chain(scene.temporary.iter_mut().map(|t| &mut t.item))
             {
@@ -1490,6 +1806,9 @@ fn stage_archive(folder: &Path, root: &Path, done: &AtomicUsize) -> io::Result<O
             }
             if let Some(v) = state.labels.remove(old) {
                 state.labels.insert(new.clone(), v);
+            }
+            if let Some(v) = state.annotations.remove(old) {
+                state.annotations.insert(new.clone(), v);
             }
             if let Some(v) = state.tags.remove(old) {
                 state.tags.insert(new.clone(), v);
@@ -1815,6 +2134,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_preview_skips_remote_paths_and_oversized_expansion() {
+        for path in [r"\\server\share\sample.md", r"relative.json", r"C:\a\..\b", r"C:\sample.txt:extra"] {
+            assert!(local_entry(Path::new(path)).is_err());
+        }
+        let file = std::env::temp_dir().join(format!("rack-preview-{}-{}.json", std::process::id(), now()));
+        let text = format!("{}[{}0]{}", "[".repeat(80), "0,".repeat(30000), "]".repeat(80));
+        fs::write(&file, text).unwrap();
+        let item = Item::File(file.to_string_lossy().into_owned());
+        let err = file_preview(&item, FilePage::default(), false).err().unwrap();
+        fs::remove_file(file).unwrap();
+        assert!(err.to_string().contains("JSON 展开内容过长"), "{err}");
+    }
     #[test]
     fn archive_roundtrip_avoids_external_files_and_detects_corruption() {
         let _runtime = paint::Runtime::start().unwrap();

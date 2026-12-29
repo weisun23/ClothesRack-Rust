@@ -99,15 +99,20 @@ if ($SigningThumbprint -or $TimestampServer) {
 foreach ($part in @('program','setup')) {
     & ./target/release/pack.exe "--$part"
     if ($LASTEXITCODE -ne 0) { throw "版本和图标嵌入失败 $part" }
+    $name = if ($part -eq 'program') { 'ClothesRack' } else { 'ClothesRackSetup' }
+    $path = Join-Path $PSScriptRoot "releases/$name.exe"
     if ($SigningThumbprint) {
-        $name = if ($part -eq 'program') { 'ClothesRack' } else { 'ClothesRackSetup' }
-        $path = Join-Path $PSScriptRoot "releases/$name.exe"
         $signed = Set-AuthenticodeSignature -LiteralPath $path -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $TimestampServer
         $check = Get-AuthenticodeSignature -LiteralPath $path
         if ($signed.Status -ne 'Valid' -or $check.Status -ne 'Valid' -or !$check.TimeStamperCertificate -or $check.SignerCertificate.Thumbprint -ne $SigningThumbprint) {
             throw "$name 签名或时间戳校验失败"
         }
         Write-Output "$name 已完成签名和时间戳验证"
+    } else {
+        # 常规开源包明确标记未签名。存在异常签名时停止，防止把校验错误当作普通未签名。
+        $check = Get-AuthenticodeSignature -LiteralPath $path
+        if ($check.Status -ne 'NotSigned') { throw "$name 的签名状态与未签名构建不符，实际为 $($check.Status)" }
+        Write-Output "$name 未签名，请同时提供 SHA-256 文件和来源说明"
     }
 }
 $dir = Join-Path $PSScriptRoot ('previews/verify-' + [Guid]::NewGuid().ToString('N'))

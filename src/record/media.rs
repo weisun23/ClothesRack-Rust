@@ -560,7 +560,7 @@ pub(super) fn save_cover(path: &Path, dest: &Path, at: i64, plan: &trim::Plan) -
     cropped.save_copy(dest, path.to_str())
 }
 
-pub(super) fn still(path: &Path, at: i64) -> io::Result<trim::View> {
+pub(crate) fn still(path: &Path, at: i64) -> io::Result<trim::View> {
     let (frame, duration) = decode_at(path, at)?;
     let size = (frame.w, frame.h);
     let preview = Canvas::thumbnail(frame.pixels(), frame.w as usize, frame.area(), rect(0, 0, 1200, 680))?;

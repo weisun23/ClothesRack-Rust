@@ -528,7 +528,11 @@ pub fn save_picture(root: &Path, img: &Canvas) -> io::Result<String> {
 pub fn store_png(root: &Path, png: &[u8]) -> io::Result<String> {
     let dir = root.join("Captures");
     fs::create_dir_all(&dir)?;
-    if is_link(&dir)? {
+    store_png_in(&dir, png)
+}
+/// 场景目录由本机显式选择。丢失时保留选区并允许另存，不暗中改写其他位置。
+pub fn store_png_in(dir: &Path, png: &[u8]) -> io::Result<String> {
+    if is_link(dir)? {
         return Err(io::Error::other("截图保存目录不能是链接"));
     }
     let mut id = now();
@@ -543,7 +547,20 @@ pub fn store_png(root: &Path, png: &[u8]) -> io::Result<String> {
     let mut f = fs::File::create_new(&temp)?;
     let result = f.write_all(png).and_then(|_| f.flush());
     drop(f);
-    if let Err(e) = result.and_then(|_| fs::rename(&temp, &p)) {
+    // Windows 用不覆盖的移动提交；外部目录中重名时不能替换用户原件。
+    if let Err(e) = result.and_then(|_| {
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileW(
+                crate::model::wide(&temp.to_string_lossy()).as_ptr(),
+                crate::model::wide(&p.to_string_lossy()).as_ptr(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }) {
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
@@ -669,6 +686,12 @@ pub fn restore_records(current: &mut State, old: State) -> (usize, usize, usize)
         }
         if let Some(title) = old.labels.get(&path) {
             current.labels.insert(path.clone(), title.clone());
+        }
+        if let Some(mut a) = old.annotations.get(&path).cloned() {
+            a.alarm = 0;
+            if a.active() {
+                current.annotations.insert(path.clone(), a);
+            }
         }
         if let Some(tag) = old.tags.get(&path) {
             current.tags.insert(path.clone(), tag.clone());
@@ -858,7 +881,8 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let mut state = State::default();
         assert!(!state.daily_backup);
-        state.add_text("原文".into());
+        state.add_text("原文 {{编号}}".into()).unwrap();
+        state.texts[0].template_number = Some(12);
         let file = root.join("example.png");
         fs::write(&file, b"sample").unwrap();
         state.collect(file.to_string_lossy().into_owned(), true, false);
@@ -879,9 +903,12 @@ mod tests {
         let mut live = State::default();
         assert_eq!(restore_records(&mut live, state.clone()), (1, 1, 1));
         assert!(live.owned.is_empty());
+        assert_eq!(live.texts[0].template_number, Some(12));
+        live.texts[0].template_number = Some(14);
         live.texts[0].content = "后来编辑".into();
         assert_eq!(restore_records(&mut live, state.clone()), (0, 0, 1));
         assert_eq!(live.texts[0].content, "后来编辑");
+        assert_eq!(live.texts[0].template_number, Some(14));
         for p in ["state.json", "state.backup", "Backups/daily-2026-12-09.json"] {
             fs::write(root.join(p), b"{").unwrap();
         }

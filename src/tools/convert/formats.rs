@@ -423,9 +423,9 @@ fn active(stop: &AtomicUsize) -> io::Result<()> {
     }
 }
 
-/// 只读本地 XLSX 的单个工作表。逐个单元格处理，稀疏表不会按声明的最大行列分配内存。
-fn xlsx_read(path: &str, sheet: &str, grid: &mut Grid, stop: &AtomicUsize) -> io::Result<String> {
-    use calamine::{Data, Reader, Xlsx};
+/// 悬停与工具箱共用解压上限和工作簿打开校验，预览只走顺序读取，不构造整个矩形表格。
+fn open_xlsx(path: &str, stop: &AtomicUsize) -> io::Result<calamine::Xlsx<std::io::BufReader<fs::File>>> {
+    use calamine::{Reader, Xlsx};
     let f = fs::File::open(path)?;
     if !f.metadata()?.is_file() || f.metadata()?.len() > 32 * 1024 * 1024 {
         return Err(invalid("请选择 32 MB 以内的 XLSX 文件"));
@@ -442,7 +442,34 @@ fn xlsx_read(path: &str, sheet: &str, grid: &mut Grid, stop: &AtomicUsize) -> io
             return Err(invalid("工作簿展开后过大，请拆分工作表"));
         }
     }
-    let mut book = Xlsx::new(z.into_inner()).map_err(|e| invalid(format!("读取工作簿失败 {e}")))?;
+    Xlsx::new(z.into_inner()).map_err(|_| invalid("无法读取工作簿"))
+}
+pub(crate) fn sheet_preview(path: &str) -> io::Result<Vec<Vec<String>>> {
+    use calamine::{Data, Reader};
+    let mut book = open_xlsx(path, &AtomicUsize::new(0))?;
+    let name = book.sheet_names().into_iter().next().ok_or_else(|| invalid("缺少工作表"))?;
+    let mut cells = book.worksheet_cells_reader(&name).map_err(|_| invalid("无法读取工作表"))?;
+    let mut rows = Vec::new();
+    for _ in 0..4096 {
+        let Some(cell) = cells.next_cell().map_err(|_| invalid("读取工作表失败"))? else { break };
+        let (y, x) = cell.get_position();
+        if y >= 120 {
+            break;
+        }
+        if x >= 8 {
+            continue;
+        }
+        rows.resize_with(rows.len().max(y as usize + 1), Vec::new);
+        let row = &mut rows[y as usize];
+        row.resize(row.len().max(x as usize + 1), String::new());
+        row[x as usize] = Data::from(cell.get_value().clone()).to_string().chars().take(80).collect();
+    }
+    Ok(rows)
+}
+/// 只读本地 XLSX 的单个工作表。逐个单元格处理，稀疏表不会按声明的最大行列分配内存。
+fn xlsx_read(path: &str, sheet: &str, grid: &mut Grid, stop: &AtomicUsize) -> io::Result<String> {
+    use calamine::{Data, Reader};
+    let mut book = open_xlsx(path, stop)?;
     let names = book.sheet_names();
     let sheet =
         if sheet.is_empty() { names.first().ok_or_else(|| invalid("工作簿没有可读的表"))? } else { sheet };

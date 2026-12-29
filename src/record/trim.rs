@@ -2,7 +2,7 @@
 use super::*;
 pub(super) const LOADING: usize = 52;
 const TRACK: Area = Area { x: 44, y: 438, w: 712, h: 30 };
-pub(super) struct View {
+pub(crate) struct View {
     pub at: i64,
     pub size: (i32, i32),
     pub duration: i64,
