@@ -290,7 +290,7 @@ pub const FLAGS: [(&str, &str, usize); 32] = [
     ("首页常用文字", "显示三条收藏文字的标题或首行。", 8),
     ("贴图边缘吸附", "靠近屏幕或贴图自动对齐，Alt 暂停。", 3),
     ("点击别处关闭通知", "点击卡片以外的位置立即关闭。", 2),
-    ("单击立即复制", "开启后双击也会先复制一次。", 9),
+    ("单击立即复制", "图片和列表生效，挂架便签单击编辑。", 9),
     ("显示工具箱", "在默认杆右侧常驻工具箱入口。", 1),
 ];
 pub const NUMBERS: [(&str, &str); 8] = [
@@ -571,6 +571,7 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::Exclude => "黑名单 进程 排除应用 不收集 剪贴板",
             Act::Sensitive => "密码 验证码 剪贴板",
             Act::Switch(2 | 3) => "自动采集 剪切板 历史记录 隐私",
+            Act::Binding(24) => "热键 快速便签 新建便签 写便签 quick note",
             Act::Binding(_) => "热键",
             Act::Usage => "磁盘 空间 清理 缓存 上限 数据占用 统计 相似 重复",
             Act::Retention(_) => {
@@ -670,6 +671,8 @@ pub struct Ui {
     pub recent_actions: std::collections::VecDeque<&'static str>,
     pub offline: bool,
     pub hot: Act,
+    /// 只标记有未保存的草稿，不在挂架上暴露草稿正文。
+    pub note_draft: bool,
     pub row: usize,
     pub offset: i32,
     pub offsets: HashMap<(u64, usize), i32>,
@@ -748,7 +751,7 @@ pub struct Ui {
     pub unreadable: HashSet<String>,
     pub burst: Vec<(Canvas, Area)>,
     pub age: f32,
-    pub arrival: Option<(Item, std::time::Instant)>,
+    pub arrival: Option<(Item, std::time::Instant, Option<Area>)>,
     // 下拉清空时立即隐藏排队回收的截图，原记录保留到操作系统确认成功。
     pub clearing: HashSet<String>,
     pub startup: bool,
@@ -2432,9 +2435,14 @@ impl Ui {
         let target = hit(&self.hits, x, y);
         match target {
             Act::Row(i) | Act::Remove(i, _) => return Some(i),
-            Act::Go(_) | Act::Add | Act::Newest | Act::Focus | Act::File | Act::RackPick(_) | Act::Fan(..) => {
-                return None
-            }
+            Act::Go(_)
+            | Act::Add
+            | Act::Note
+            | Act::Newest
+            | Act::Focus
+            | Act::File
+            | Act::RackPick(_)
+            | Act::Fan(..) => return None,
             _ => {}
         }
         let f = x as f32 / w.max(1) as f32;
@@ -2515,14 +2523,16 @@ impl Ui {
                         false,
                     )
                 }
-                c.literal(
-                    text.lines().next().unwrap_or(""),
-                    r.inset(4).shifted(0, if r.h > 45 { 9 } else { 3 }),
-                    13,
-                    INK,
-                    false,
-                    true,
-                )
+                // 便签有别名时仍只展示别名。两行短文给「最近」和倒计时留出底部空间。
+                let mut lines = text.lines();
+                let first = lines.next().unwrap_or("");
+                if let Some(second) = lines.next().filter(|_| self.page == Page::Rack && r.h >= 77 && r.w >= 90) {
+                    let top = r.y + 23 + (r.h - 77) / 2;
+                    c.literal(first, rect(r.x + 8, top, r.w - 16, 17), 13, INK, true, false);
+                    c.literal(second, rect(r.x + 8, top + 18, r.w - 16, 17), 12, INK, false, false);
+                } else {
+                    c.literal(first, r.inset(4).shifted(0, if r.h > 45 { 9 } else { 3 }), 13, INK, false, true)
+                }
             }
             Item::File(p) | Item::Image(p) => {
                 let file = matches!(it, Item::File(_));
@@ -2885,7 +2895,8 @@ impl Ui {
                 }
                 // 只有照片占满时才使用徽章，避免空闲位置已有大型挂饰时重复。
                 let stamp = !compact && id > SPRING && room < 125 && i % 3 == 0;
-                let arriving = self.arrival.as_ref().filter(|(item, _)| item == it).map(|(_, t)| *t);
+                let arriving =
+                    self.arrival.as_ref().filter(|(item, ..)| item == it).map(|(_, at, source)| (*at, *source));
                 if self.pull != 0.
                     || self.arrival.is_some()
                     || self.motion.is_some()
@@ -2913,20 +2924,37 @@ impl Ui {
                         }
                     }
                     if let Some(tile) = self.sprites.get(&key) {
-                        // 新图滑入实际挂点，末段短促回摆。邻图与命中区保持原位。
-                        let (dx, dy) = if let Some(at) = arriving {
+                        // 随手记缩小到实际挂点，最后轻摆一下。邻项与排序命中区不跟着移动。
+                        if let Some((at, Some(origin))) = arriving {
                             let t = (at.elapsed().as_secs_f32() * s.motion_speed as f32 / 38.).min(1.);
                             let left = (1. - t).powi(3);
-                            ((w as f32 * 0.42 - x as f32) * left, 128. * left - 15. * (t * 9.).sin() * (1. - t))
+                            let width = (cw + 18) as f32;
+                            let size = 1. + (origin.w as f32 / width - 1.).clamp(0., 0.70) * left;
+                            let tw = (width * size).round() as i32;
+                            let th = ((ch + 30) as f32 * size).round() as i32;
+                            let start = (origin.x + origin.w / 2).clamp(0, w);
+                            let dx = (start - x) as f32 * left + 5. * (t * 10.).sin() * (1. - t);
+                            let dy = ((origin.y + origin.h / 2 - y) as f32).clamp(-110., 142.) * left
+                                - 16. * (t * 9.).sin() * (1. - t);
+                            let tx = (x + dx.round() as i32 - tw / 2).clamp(0, (w - tw).max(0));
+                            let ty = (r.y - 20 + dy.round() as i32).min(h - th);
+                            c.blit(tile, rect(tx, ty, tw, th));
                         } else {
-                            (0., 0.)
-                        };
-                        c.overlay(
-                            tile,
-                            (((r.x - 9) as f32 + dx + self.insert_shift.get(&(ri, i)).copied().unwrap_or_default()) * k)
-                                .round() as i32,
-                            (((r.y - 20) as f32 + dy) * k).round() as i32,
-                        )
+                            let (dx, dy) = if let Some((at, _)) = arriving {
+                                let t = (at.elapsed().as_secs_f32() * s.motion_speed as f32 / 38.).min(1.);
+                                let left = (1. - t).powi(3);
+                                ((w as f32 * 0.42 - x as f32) * left, 128. * left - 15. * (t * 9.).sin() * (1. - t))
+                            } else {
+                                (0., 0.)
+                            };
+                            c.overlay(
+                                tile,
+                                (((r.x - 9) as f32 + dx + self.insert_shift.get(&(ri, i)).copied().unwrap_or_default())
+                                    * k)
+                                    .round() as i32,
+                                (((r.y - 20) as f32 + dy) * k).round() as i32,
+                            )
+                        }
                     }
                 } else {
                     let hot = !compact && hover == Some(i);
@@ -2982,6 +3010,7 @@ impl Ui {
                 }
                 if !compact
                     && counts[i] < 2
+                    && !matches!(arriving, Some((_, Some(_))))
                     && !rack.temporary.iter().any(|t| t.item == *it)
                     && self.last_used.as_ref().is_some_and(|(last, at)| it == last && at.elapsed().as_secs() < 180)
                 {
@@ -3081,6 +3110,7 @@ impl Ui {
             c.text("＋  添加挂件", r, 15, accent, true, true);
             self.hits.push((r, Act::File));
         }
+        let mut pencil = None;
         let mut dock_x = w - 37;
         for (n, (on, count, act)) in [
             (s.basket, s.images.len(), Act::Go(Page::Images)),
@@ -3103,6 +3133,10 @@ impl Ui {
                 if rack.default == active { self.pull } else { 0. },
                 spacing,
             ) as i32;
+            if n == 1 && self.page == Page::Rack {
+                // 与文字信封共用一个槽位，按钮不随信封悬停偏移，也不遮住下方计数。
+                pencil = Some(rect(x + 6, (y - 7).max(2), 24, 24));
+            }
             if minimal {
                 let ink = rack.rods[rack.default].marker.unwrap_or(accent);
                 let hot = self.hot == act;
@@ -3210,7 +3244,10 @@ impl Ui {
                 }
             }
             let hot = self.hot == act
-                || self.arrival.as_ref().is_some_and(|(item, _)| n == 0 && matches!(item, Item::Image(_)));
+                || self
+                    .arrival
+                    .as_ref()
+                    .is_some_and(|(item, ..)| matches!((n, item), (0, Item::Image(_)) | (1, Item::Note(_))));
             let r = if hot { rect(x - 31, y - 7, 62, 75) } else { rect(x - 29, y - 7, 58, 70) };
             c.rounded(rect(x - 21, y + 16, 44, 33), 8, 0x19263548);
             if hot {
@@ -3270,6 +3307,45 @@ impl Ui {
                 c.text(&label, badge, 11, WHITE, true, true)
             }
             self.hits.push((r, act));
+        }
+        if let Some(b) = pencil {
+            let hot = self.hot == Act::Note;
+            let (x, y) = (b.x, b.y);
+            let pen = if hot { WHITE } else { accent };
+            c.rounded(b.shifted(0, 2), 12, 0x30203547);
+            c.rounded(b, 12, WHITE);
+            c.rounded(b.inset(1), 11, if hot { accent } else { tint(accent, 21) });
+            c.stroke(
+                &[
+                    (x + 6, y + 17),
+                    (x + 7, y + 13),
+                    (x + 15, y + 5),
+                    (x + 18, y + 8),
+                    (x + 10, y + 16),
+                    (x + 6, y + 17),
+                ],
+                1.65,
+                pen,
+            );
+            c.stroke(&[(x + 13, y + 7), (x + 16, y + 10)], 1.5, pen);
+            c.stroke(&[(x + 13, y + 18), (x + 18, y + 18)], 1.6, pen);
+            if self.note_draft {
+                c.rounded(rect(x + 16, y - 1, 9, 9), 5, WHITE);
+                c.rounded(rect(x + 17, y, 7, 7), 4, 0xffe98b20);
+            }
+            self.hits.push((b, Act::Note));
+            if hot && self.motion.is_none() && self.pull == 0. {
+                let mut label =
+                    crate::lang::label(if self.note_draft { "随手记 · 有草稿" } else { "随手记" }).into_owned();
+                if s.shortcuts && s.quick_note_key.0 != 0 && self.conflicts & (1 << 24) == 0 {
+                    label.push_str("   ");
+                    label.push_str(&key_label(s.quick_note_key.0, s.quick_note_key.1));
+                }
+                let width = (label.chars().map(|c| if c.is_ascii() { 7 } else { 13 }).sum::<i32>() + 22).clamp(77, 238);
+                let hint = rect((x + 12 - width / 2).min(w - width - 8), y + 77, width, 25);
+                c.rounded(hint, 7, INK);
+                c.literal(&label, hint, 12, WHITE, true, true);
+            }
         }
         if self.limit > 0 {
             let y = height(id, active, 0.5, self.anchor, self.pull, spacing) as i32 + 34;
@@ -3356,8 +3432,18 @@ impl Ui {
             if let Some((row, index)) = self.hovered.filter(|(row, _)| *row == active) {
                 if let Some(it) = rack.rods[row].items.get(index).filter(|item| !matches!(item, Item::Image(_))) {
                     if let Some((r, _)) = self.hits.iter().find(|(r, a)| *a == Act::Card(row, index) && r.h > 0) {
-                        let name = it.label(s).lines().next().unwrap_or("");
-                        let width = (name.chars().take(24).count() as i32 * 13 + 20).clamp(102, 326);
+                        let name = if matches!(it, Item::Note(_)) && self.hot == Act::Card(row, index) {
+                            if crate::lang::english() {
+                                "Click to edit · Right-click for options"
+                            } else {
+                                "单击编辑 · 右键可复制"
+                            }
+                        } else {
+                            it.label(s).lines().next().unwrap_or("")
+                        };
+                        let width = (name.chars().take(42).map(|c| if c.is_ascii() { 7 } else { 13 }).sum::<i32>()
+                            + 20)
+                            .clamp(102, 326);
                         let tip = rect(
                             (r.x + r.w / 2 - width / 2).clamp(4, (w - width - 4).max(4)),
                             r.y + r.h + 4,
@@ -5596,12 +5682,12 @@ impl Ui {
                     }
                     for (i, &(name, _)) in SHORTCUTS.iter().enumerate() {
                         let x = 205 + (i % 2) as i32 * 298;
-                        let y = 176 + (i / 2) as i32 * 25;
+                        let y = 174 + (i / 2) as i32 * 23;
                         let (key, mods) = s.hotkey(i);
                         let a = Act::Binding(i);
                         let bad = self.conflicts & (1 << i) != 0;
-                        let r = rect(x + 99, y, 161, 24);
-                        c.text(name, rect(x, y, 98, 24), 13, if bad { RED } else { INK }, false, false);
+                        let r = rect(x + 99, y, 161, 22);
+                        c.text(name, rect(x, y, 98, 22), 13, if bad { RED } else { INK }, false, false);
                         c.rounded(
                             r,
                             6,
@@ -5631,7 +5717,7 @@ impl Ui {
                         self.hits.push((r, a));
                         if key != 0 {
                             let clear = Act::ClearKey(i);
-                            let b = rect(x + 261, y, 26, 24);
+                            let b = rect(x + 261, y, 26, 22);
                             c.text("×", b, 16, if hot == clear { RED } else { MUTED }, false, true);
                             self.hits.push((b, clear));
                             if hot == clear {
@@ -6687,6 +6773,14 @@ mod tests {
                     ui.offset = offset;
                     ui.hovered = Some((0, 3));
                     ui.rack(&mut frame, &s, w, 330).unwrap();
+                    let pencil = ui.hits.iter().find(|(_, act)| *act == Act::Note);
+                    assert_eq!(pencil.is_some(), s.envelope);
+                    if let Some(&(b, _)) = pencil {
+                        assert!(b.x >= 0 && b.x + b.w <= w && b.y >= 0);
+                        let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
+                        assert_eq!(hit(&ui.hits, x, y), Act::Note);
+                        assert_eq!(ui.row_at(&s, x, y, w), None);
+                    }
                     for (on, page) in [(s.basket, Page::Images), (s.envelope, Page::Texts), (s.toolbox, Page::Tools)] {
                         let a = Act::Go(page);
                         let icons: Vec<_> = ui.hits.iter().filter(|(_, act)| *act == a).collect();

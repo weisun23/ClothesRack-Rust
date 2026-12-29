@@ -1,6 +1,6 @@
 [package]
 name = "clothesrack"
-version = "4.6.0"
+version = "4.7.0"
 edition = "2021"
 description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
 repository = "https://github.com/weisun23/ClothesRack-Rust"

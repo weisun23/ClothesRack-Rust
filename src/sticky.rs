@@ -522,6 +522,823 @@ impl App {
     }
 }
 
+/// 草稿只归当前进程。保留原文用于并发修改核对，挂点不依赖文字信封排序。
+#[derive(Clone, Default)]
+pub(super) struct NoteDraft {
+    id: Option<String>,
+    original: String,
+    // 独立于下拉框选择，便签收起后可能被用户手动移到其他杆。
+    source_row: Option<usize>,
+    text: String,
+    scene: u64,
+    row: usize,
+    rod: String,
+    selection: (u32, u32),
+}
+
+/// 相同文字已挂在另一杆或原文已变化时，普通回车不能代替用户的明确决定。
+#[derive(PartialEq)]
+enum Pending {
+    Move(String, usize),
+    Separate,
+}
+
+/// 挂架随手记使用原生多行控件，让 Windows 处理中文输入、选区、撤销和滚动。
+pub(super) struct QuickNote {
+    pub(super) h: HWND,
+    pub(super) edit: HWND,
+    font: HFONT,
+    pub(super) frame: Option<Canvas>,
+    pub(super) hits: desk::Hits,
+    hot: Act,
+    down: Act,
+    pub(super) k: f32,
+    work: Area,
+    anchor: (i32, i32),
+    draft: NoteDraft,
+    warning: String,
+    confirm: Option<Pending>,
+    body_height: i32,
+    line_height: i32,
+    empty: bool,
+    changed: bool,
+    previous: HWND,
+    has_drafts: bool,
+}
+
+impl Drop for QuickNote {
+    fn drop(&mut self) {
+        unsafe {
+            RemovePropW(self.h, tools::SURFACE);
+            RemovePropW(self.h, tools::DARK);
+            DestroyWindow(self.h);
+            DeleteObject(self.font);
+        }
+    }
+}
+
+impl QuickNote {
+    fn new(icon: HICON, s: &State, anchor: Option<(i32, i32)>) -> io::Result<Self> {
+        let (work, dpi) = anchor.map_or_else(|| monitor(true), |(x, y)| screen(x, y, true));
+        let k = dpi.min(work.w as f32 / 424.).min(work.h as f32 / 292.);
+        let point = anchor.unwrap_or((work.x + work.w / 2, work.y + ((work.h - (280. * k) as i32) / 3).max(0)));
+        let instance = tools::register_editor(icon)?;
+        unsafe {
+            let previous = GetForegroundWindow();
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                tools::WINDOW,
+                wide(&lang::label("随手记")).as_ptr(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                work.x,
+                work.y,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut note = Self {
+                h,
+                edit: null_mut(),
+                font: null_mut(),
+                frame: None,
+                hits: Vec::new(),
+                hot: Act::None,
+                down: Act::None,
+                k,
+                work,
+                anchor: point,
+                draft: NoteDraft::default(),
+                warning: String::new(),
+                confirm: None,
+                body_height: 0,
+                line_height: 0,
+                empty: true,
+                changed: false,
+                previous,
+                has_drafts: false,
+            };
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                null(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_VSCROLL
+                    | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
+                0,
+                0,
+                (378. * k) as i32,
+                (104. * k) as i32,
+                h,
+                1 as HMENU,
+                instance,
+                null(),
+            );
+            if edit.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            note.edit = edit;
+            let size = (17. * k * s.font_scale as f32 / 100.).round() as i32;
+            note.font = CreateFontW(-size, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Microsoft YaHei UI"));
+            if note.font.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            SendMessageW(edit, WM_SETFONT, note.font as usize, 0);
+            let dc = GetDC(edit);
+            if dc.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let old = SelectObject(dc, note.font);
+            let mut metrics: TEXTMETRICW = zeroed();
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, old);
+            ReleaseDC(edit, dc);
+            note.line_height = metrics.tmHeight.max(size);
+            SendMessageW(edit, 0xc5, 4_000_000, 0);
+            SendMessageW(edit, 0xd3, 3, 0);
+            Ok(note)
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        let text = tools::get_text(self.edit);
+        if self.draft.id.is_none() {
+            !text.trim().is_empty()
+        } else {
+            text != self.draft.original
+        }
+    }
+
+    fn target(&mut self, s: &State, row: usize) {
+        self.draft.scene = s.rack().id;
+        self.draft.row = row;
+        self.draft.rod.clone_from(&s.rack().rods[row].name);
+        self.confirm = None;
+        self.warning.clear();
+    }
+
+    /// 失焦后不保留原生控件和位图，正文与光标位置只存在内存里。
+    fn into_draft(mut self) -> NoteDraft {
+        use windows_sys::Win32::UI::Controls::EM_GETSEL;
+        self.draft.text = tools::get_text(self.edit);
+        let (a, b) = &mut self.draft.selection;
+        unsafe {
+            SendMessageW(self.edit, EM_GETSEL, a as *mut u32 as usize, b as *mut u32 as isize);
+        }
+        std::mem::take(&mut self.draft)
+    }
+
+    /// 输入法仍在组词时，把 Enter 与 Esc 还给输入法处理。
+    fn composing(&self) -> bool {
+        use windows_sys::Win32::UI::Input::Ime::*;
+        unsafe {
+            let context = ImmGetContext(self.edit);
+            if context.is_null() {
+                return false;
+            }
+            let active = ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) > 0;
+            ImmReleaseContext(self.edit, context);
+            active
+        }
+    }
+
+    fn resize_text(&mut self, s: &State) -> bool {
+        use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETMODIFY};
+        let lines = unsafe { SendMessageW(self.edit, EM_GETLINECOUNT, 0, 0) as i32 };
+        let empty = unsafe { GetWindowTextLengthW(self.edit) == 0 };
+        let changed = unsafe { SendMessageW(self.edit, EM_GETMODIFY, 0, 0) != 0 };
+        let max = (self.work.h as f32 / self.k) as i32 - 182;
+        let height = ((lines.clamp(4, 16) * self.line_height) as f32 / self.k).ceil() as i32 + 12;
+        let height = height.clamp(s.font_scale.min(max), max.min(318));
+        let over = lines.saturating_mul(self.line_height)
+            > ((height - if self.warning.is_empty() { 4 } else { 30 }) as f32 * self.k).round() as i32;
+        let shown = unsafe { GetWindowLongW(self.edit, GWL_STYLE) as u32 & WS_VSCROLL != 0 };
+        let repaint = over != shown || (height, empty, changed) != (self.body_height, self.empty, self.changed);
+        (self.body_height, self.empty, self.changed) = (height, empty, changed);
+        repaint
+    }
+
+    /// 同一组逻辑矩形负责绘制与点击，按锚点所在屏幕限制尺寸和位置。
+    fn draw(&mut self, s: &State) -> io::Result<()> {
+        use paint::{BLUE, HAIR, MUTED, PALE, RED};
+        let row = self.draft.row;
+        let rod = s.rack().rods.get(row);
+        let editing = self.draft.id.is_some();
+        let full = rod.is_some_and(|r| {
+            r.items.len() >= CAPACITY
+                && !r.items.iter().any(|item| matches!(item, Item::Note(id) if Some(id) == self.draft.id.as_ref()))
+        });
+        let warning = if !self.warning.is_empty() {
+            self.warning.as_str()
+        } else if full {
+            "目标杆已满，请换一根杆。正文会保留。"
+        } else {
+            ""
+        };
+        let k = self.k;
+        let px = |n: i32| (n as f32 * k).round() as i32;
+        let y = self.body_height + 64;
+        let h = y + 106;
+        let (w_px, h_px) = (px(412), px(h));
+        let margin = px(10).min((self.work.w - w_px) / 2).min((self.work.h - h_px) / 2).max(0);
+        let area = rect(
+            (self.anchor.0 - w_px / 2).clamp(self.work.x + margin, self.work.x + self.work.w - w_px - margin),
+            self.anchor.1.clamp(self.work.y + margin, self.work.y + self.work.h - h_px - margin),
+            w_px,
+            h_px,
+        );
+        let resized = self.frame.as_ref().is_none_or(|c| (c.w, c.h) != (w_px, h_px));
+        if resized {
+            let next = Canvas::new(w_px, h_px)?;
+            unsafe {
+                RemovePropW(self.h, tools::SURFACE);
+            }
+            self.frame = Some(next);
+        }
+        let c = self.frame.as_mut().unwrap();
+        c.scale(k);
+        c.dark = dark_mode(s.appearance);
+        c.style(s.panel_ink(s.theme), s.font_scale);
+        c.clear(if c.dark { 0xff3c5066 } else { HAIR });
+        c.rounded(rect(1, 1, 410, h - 2), 14, WHITE);
+        c.rounded(rect(17, 13, 28, 28), 8, PALE);
+        let glyph = if c.dark { 0xffadcdff } else { BLUE };
+        c.stroke(&[(24, 20), (38, 20), (38, 29), (33, 34), (24, 34), (24, 20)], 1.6, glyph);
+        c.stroke(&[(33, 34), (33, 29), (38, 29)], 1.6, glyph);
+        c.stroke(&[(27, 24), (34, 24)], 1.4, glyph);
+        c.text(if editing { "编辑便签" } else { "写便签" }, rect(54, 11, 179, 32), 16, INK, true, false);
+        self.hits.clear();
+        if self.has_drafts {
+            let drafts = rect(178, 13, 80, 28);
+            c.rounded(drafts, 8, if self.hot == Act::More { PALE } else { 0xfff2f6fb });
+            c.text("草稿 ▾", drafts, 12, INK, true, true);
+            self.hits.push((drafts, Act::More));
+        }
+        c.text("Esc 收起", rect(266, 11, 89, 32), 12, MUTED, false, true);
+        let close = rect(363, 10, 34, 32);
+        if self.hot == Act::Close {
+            c.rounded(close, 7, PALE)
+        }
+        c.stroke(&[(375, 21), (385, 31)], 1.7, MUTED);
+        c.stroke(&[(375, 31), (385, 21)], 1.7, MUTED);
+        self.hits.push((close, Act::Close));
+        c.fill(rect(18, 49, 376, 1), HAIR);
+        let dest = rect(65, y, 178, 32);
+        c.text("挂到", rect(20, y, 43, 32), 13, MUTED, false, false);
+        c.rounded(dest, 8, if self.hot == Act::Target { PALE } else { 0xfff2f6fb });
+        if let Some(r) = rod {
+            let name = if lang::english() && r.name == "默认绳子" { "Main rod" } else { &r.name };
+            c.literal(name, rect(77, y, 141, 32), 13, INK, true, false);
+            if s.rack().rods.len() > 1 {
+                c.stroke(&[(220, y + 14), (225, y + 19), (230, y + 14)], 1.5, MUTED);
+                self.hits.push((dest, Act::Target));
+            }
+        }
+        c.text("Enter 换行", rect(272, y, 125, 32), 12, MUTED, false, true);
+        c.fill(rect(1, y + 43, 410, 1), HAIR);
+        let cancel = rect(16, y + 56, 123, 35);
+        let save = rect(178, y + 56, 218, 35);
+        let label = if self.confirm == Some(Pending::Separate) {
+            "另存为新便签"
+        } else if self.confirm.is_some() {
+            "移到所选杆"
+        } else if editing && self.draft.source_row.is_some_and(|r| r != row) {
+            "保存并移动"
+        } else if editing {
+            "保存"
+        } else {
+            "挂上去"
+        };
+        if self.hot == Act::Forget {
+            c.rounded(cancel, 8, PALE)
+        }
+        let dismiss = if self.changed {
+            if editing {
+                "放弃修改"
+            } else {
+                "放弃草稿"
+            }
+        } else {
+            "取消"
+        };
+        c.text(dismiss, cancel, 13, MUTED, false, true);
+        self.hits.push((cancel, Act::Forget));
+        let enabled = !self.empty && rod.is_some();
+        let fill = if !enabled {
+            0xffe2eaf2
+        } else if self.hot == Act::Save {
+            0xff1356c1
+        } else {
+            BLUE
+        };
+        c.rounded(save, 8, fill);
+        let ink = if enabled { WHITE } else { MUTED };
+        if self.confirm.is_none() {
+            c.text(label, rect(181, y + 56, 109, 35), 14, ink, true, true);
+            c.text("Ctrl + Enter", rect(290, y + 56, 101, 35), 12, ink, false, true);
+        } else {
+            c.text(label, save, 14, ink, true, true)
+        }
+        if enabled {
+            self.hits.push((save, Act::Save))
+        }
+        if !warning.is_empty() {
+            c.rounded(rect(13, y - 29, 386, 26), 6, 0xffffefec);
+            c.text(warning, rect(19, y - 29, 374, 26), 12, RED, false, true);
+        }
+        unsafe {
+            if c.dark {
+                SetPropW(self.h, tools::DARK, 1usize as HANDLE);
+            } else {
+                RemovePropW(self.h, tools::DARK);
+            }
+            if SetPropW(self.h, tools::SURFACE, c.screen_dc()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if resized || pos(self.h) != area {
+                if SetWindowPos(self.h, HWND_TOPMOST, area.x, area.y, area.w, area.h, SWP_NOACTIVATE) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let region = CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, px(28), px(28));
+                if !region.is_null() && SetWindowRgn(self.h, region, 1) == 0 {
+                    DeleteObject(region);
+                }
+            }
+            let body = rect(px(20), px(60), px(375), px(self.body_height - if warning.is_empty() { 4 } else { 30 }));
+            if pos(self.edit) != body.shifted(area.x, area.y) {
+                MoveWindow(self.edit, body.x, body.y, body.w, body.h, 1);
+                SendMessageW(self.edit, 0xb7, 0, 0);
+            }
+            // 文本短时不占用滚动条，超过可视高度后再交给原生控件滚动。
+            let lines = SendMessageW(self.edit, windows_sys::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0) as i32;
+            let overflow = lines.saturating_mul(self.line_height) > body.h;
+            let shown = GetWindowLongW(self.edit, GWL_STYLE) as u32 & WS_VSCROLL != 0;
+            if shown != overflow {
+                windows_sys::Win32::UI::Controls::ShowScrollBar(self.edit, SB_VERT, overflow as i32);
+            }
+            InvalidateRect(self.h, null(), 0);
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    /// 快捷键、文字信封与挂架共用入口。新建和各条已有记录分别接续内存草稿。
+    pub(super) fn quick_note(&mut self, id: Option<String>, row: usize) -> io::Result<()> {
+        if self.captured
+            || self.s.presenting
+            || self.recorder.as_ref().is_some_and(record::Panel::active)
+            || self.down.is_some()
+            || self.ui.file_progress.is_some()
+            || self.pin_batch.is_some()
+        {
+            return Ok(());
+        }
+        if let Some(q) = &self.composer {
+            if q.draft.id == id {
+                show(q.h, true);
+                unsafe {
+                    SetFocus(q.edit);
+                }
+                return Ok(());
+            }
+        }
+        self.fold_note(true, false);
+        if self.pending_copy.is_some() {
+            self.cancel_copy()
+        }
+        self.stop_hover();
+        self.end_search();
+        let row = row.min(self.s.rack().rods.len() - 1);
+        let pending = self.note_drafts.iter().position(|draft| draft.id == id);
+        let original = if let Some(key) = id.as_ref().filter(|_| pending.is_none()) {
+            let Some(note) = self.s.texts.iter().find(|n| n.id == *key) else {
+                self.flash("原便签已不存在");
+                return Ok(());
+            };
+            if note.content.contains('\0') {
+                return Err(io::Error::other("正文含有空字符，无法安全编辑"));
+            }
+            note.content.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            String::new()
+        };
+        let place = id.as_ref().and_then(|key| self.s.rack().locate(&Item::Note(key.clone())));
+        let row = place.map_or(row, |p| p.0);
+        let anchor = if self.ui.page == Page::Rack {
+            self.ui.row = row;
+            self.ui.target = row;
+            self.ui.hot = Act::None;
+            self.ui.hovered = None;
+            self.away = None;
+            self.slide = None;
+            self.paint()?;
+            let button = place.map_or(Act::Note, |(r, i)| Act::Card(r, i));
+            let (x, y) = self
+                .ui
+                .hits
+                .iter()
+                .find(|(b, a)| *a == button && b.h > 0)
+                .map(|(b, _)| (b.x + b.w / 2, b.y + b.h + 12))
+                .unwrap_or(((self.area.w as f32 / self.dpi) as i32 / 2, 82));
+            let bottom = self
+                .ui
+                .hits
+                .iter()
+                .filter(|(b, a)| b.h > 0 && matches!(a, Act::Card(..) | Act::Go(_) | Act::Row(_)))
+                .map(|(b, _)| b.y + b.h + 10)
+                .max()
+                .unwrap_or(80);
+            let px = |n: i32| (n as f32 * self.dpi).round() as i32;
+            Some((self.area.x + px(x), self.area.y + px(y.max(bottom)).min(self.area.h - 1)))
+        } else {
+            None
+        };
+        let mut q = QuickNote::new(self.ico, &self.s, anchor)?;
+        q.has_drafts = self.note_drafts.len() > usize::from(pending.is_some());
+        q.target(&self.s, row);
+        q.draft.id = id;
+        q.draft.original = original;
+        if let Some(i) = pending {
+            q.draft = self.note_drafts[i].clone();
+            // 杆名可能已变或场景已经切换。显示实际目标，让用户决定是否提交。
+            if q.draft.scene != self.s.rack().id
+                || q.draft.source_row != place.map(|p| p.0)
+                || self.s.rack().rods.get(q.draft.row).is_none_or(|r| r.name != q.draft.rod)
+            {
+                q.target(&self.s, row);
+                q.warning = "已恢复草稿，挂杆有变化，请核对目标".into();
+            }
+            if q.draft.id.as_ref().is_some_and(|key| !self.s.texts.iter().any(|n| n.id == *key)) {
+                q.warning = "原文已改变或已删除，可将草稿另存为新便签".into();
+                q.confirm = Some(Pending::Separate);
+            }
+        } else {
+            q.draft.text.clone_from(&q.draft.original);
+            let len = q.draft.text.encode_utf16().count() as u32 + q.draft.text.matches('\n').count() as u32;
+            q.draft.selection = (len, len);
+        }
+        q.draft.source_row = place.map(|p| p.0);
+        tools::set_text(q.edit, &q.draft.text);
+        if tools::get_text(q.edit) != q.draft.text {
+            return Err(io::Error::other("正文未能完整载入，原记录已保留"));
+        }
+        unsafe {
+            SendMessageW(q.edit, 0xb9, pending.is_some() as usize, 0);
+        }
+        q.resize_text(&self.s);
+        q.draw(&self.s)?;
+        if q.resize_text(&self.s) {
+            q.draw(&self.s)?;
+        }
+        show(q.h, true);
+        unsafe {
+            SetFocus(q.edit);
+            SendMessageW(q.edit, 0xb1, q.draft.selection.0 as usize, q.draft.selection.1 as isize);
+            SendMessageW(q.edit, 0xb7, 0, 0);
+        }
+        if let Some(i) = pending {
+            self.note_drafts.swap_remove(i);
+        }
+        q.draft.text = String::new();
+        self.ui.note_draft = !self.note_drafts.is_empty();
+        records::log(
+            &self.root,
+            &format!("随手记打开 编辑={} 恢复={} 目标杆={}", q.draft.id.is_some(), pending.is_some(), q.draft.row),
+        );
+        self.composer = Some(q);
+        Ok(())
+    }
+
+    /// 退出与安装器接管都要检查收起的草稿，避免静默关闭后丢失输入。
+    pub(super) fn unsaved_notes(&self) -> bool {
+        !self.note_drafts.is_empty() || self.composer.as_ref().is_some_and(QuickNote::dirty)
+    }
+
+    /// 主动保存或收起时才把焦点交回原应用，不能抢走刚被用户点中的窗口。
+    pub(super) fn fold_note(&mut self, retain: bool, restore: bool) {
+        let Some(q) = self.composer.take() else { return };
+        let previous = q.previous;
+        let give_back =
+            restore && unsafe { GetForegroundWindow() == q.h && !previous.is_null() && IsWindowVisible(previous) != 0 };
+        let dirty = retain && q.dirty();
+        if dirty {
+            self.note_drafts.push(q.into_draft());
+        } else {
+            drop(q);
+        }
+        self.ui.note_draft = !self.note_drafts.is_empty();
+        self.away = None;
+        if give_back {
+            unsafe {
+                SetForegroundWindow(previous);
+            }
+        }
+        records::log(&self.root, &format!("随手记收起 保留草稿={dirty}"));
+    }
+
+    /// 写盘前重新按编号查找。首次确认同文跨杆时只提示，不重复创建、不静默移走原挂件。
+    fn commit_note(&mut self, clicked: bool) -> io::Result<()> {
+        let Some(q) = &mut self.composer else { return Ok(()) };
+        let text = tools::get_text(q.edit);
+        let row = q.draft.row;
+        let rack = self.s.rack();
+        if rack.id != q.draft.scene || rack.rods.get(row).is_none_or(|r| r.name != q.draft.rod) {
+            q.target(&self.s, rack.default);
+            q.warning = "已恢复草稿，挂杆有变化，请核对目标".into();
+            return q.draw(&self.s);
+        }
+        // 仅规范化编辑框的换行。避免扫描大段剪贴板记录时为每条分配正文副本。
+        let same = |a: &str, b: &str| {
+            a == b
+                || a.len() >= b.len()
+                    && a.len() <= b.len() * 2
+                    && a.contains('\r')
+                    && a.replace("\r\n", "\n").replace('\r', "\n") == b
+        };
+        let mut id = q.draft.id.clone();
+        let mut separate = false;
+        if let Some(original) = &id {
+            let current = self.s.texts.iter().find(|n| n.id == *original);
+            if !current.is_some_and(|n| same(&n.content, &q.draft.original) || same(&n.content, &text)) {
+                if !clicked || q.confirm != Some(Pending::Separate) {
+                    q.confirm = Some(Pending::Separate);
+                    q.warning = "原文已改变或已删除，可将草稿另存为新便签".into();
+                    return q.draw(&self.s);
+                }
+                separate = true;
+                id = None;
+            }
+        }
+        let editing = id.is_some();
+        if text.trim().is_empty() || text.len() > 4_000_000 {
+            q.warning = if text.trim().is_empty() {
+                "请先输入便签内容"
+            } else {
+                "正文超过 400 万字节，请精简后再保存"
+            }
+            .into();
+            return q.draw(&self.s);
+        }
+        if !editing {
+            id = self
+                .s
+                .texts
+                .iter()
+                .filter(|n| same(&n.content, &text))
+                .min_by_key(|n| {
+                    // 多条历史可有相同正文，优先定位当前杆已经挂出的那条。
+                    rack.locate(&Item::Note(n.id.clone())).map_or(2, |p| u8::from(p.0 != row))
+                })
+                .map(|n| n.id.clone());
+        }
+        if separate && id.is_some() {
+            q.confirm = None;
+            q.warning = "已有同文便签，请修改正文后另存".into();
+            return q.draw(&self.s);
+        }
+        let current = id.as_ref().and_then(|id| rack.locate(&Item::Note(id.clone())));
+        if editing && current.map(|p| p.0) != q.draft.source_row {
+            q.draft.source_row = current.map(|p| p.0);
+            q.target(&self.s, q.draft.source_row.unwrap_or(rack.default));
+            q.warning = "挂杆已变动，请核对后再保存".into();
+            return q.draw(&self.s);
+        }
+        let place = current.is_none_or(|p| p.0 != row);
+        if place && rack.rods[row].items.len() >= CAPACITY {
+            q.warning = "目标杆已满，请换一根杆。正文会保留。".into();
+            return q.draw(&self.s);
+        }
+        if let (Some(key), Some((from, _))) = (&id, current.filter(|_| place && !editing)) {
+            let pending = Pending::Move(key.clone(), from);
+            if !clicked || q.confirm.as_ref() != Some(&pending) {
+                q.confirm = Some(pending);
+                let name = &rack.rods[from].name;
+                q.warning = if lang::english() {
+                    format!("Already on {name}. Click Move to confirm.")
+                } else {
+                    format!("同文已在「{name}」，点击下方按钮才会移动")
+                };
+                return q.draw(&self.s);
+            }
+        }
+        let changed = editing && text != q.draft.original;
+        let expanded = rack.rods[row].collapsed;
+        let origin = pos(q.h);
+        let id = match id {
+            Some(key) if !changed => key,
+            other => match self.s.write_note(other.as_deref(), text) {
+                Ok(key) => key,
+                Err(e) => {
+                    q.warning = e.to_string();
+                    return q.draw(&self.s);
+                }
+            },
+        };
+        let item = Item::Note(id);
+        // 先核对容量再写正文；同杆编辑不调用 place，避免更新后跑到末尾。
+        if place && !self.s.rack_mut().place(item.clone(), row, usize::MAX) {
+            self.s = records::load(&self.root)?;
+            return Err(io::Error::other("挂载失败，草稿已保留"));
+        }
+        self.s.rack_mut().rods[row].collapsed = false;
+        if changed || place || expanded {
+            self.ui.remember_selection();
+            self.invalidate_undo();
+            if let Err(e) = self.save() {
+                records::log(&self.root, &format!("随手记写入失败 类型={:?}", e.kind()));
+                if let Some(q) = &mut self.composer {
+                    q.warning = "保存失败，请检查数据目录。草稿已保留。".into();
+                    q.draw(&self.s)?;
+                }
+                return Ok(());
+            }
+        }
+        self.fold_note(false, true);
+        self.ui.row = row;
+        self.ui.target = row;
+        self.ui.hot = Act::None;
+        self.ui.hovered = None;
+        self.ui.rack_selection.clear();
+        if self.ui.page != Page::Rack {
+            self.open(Page::Rack)?;
+        } else {
+            self.ui.offset = self.ui.offsets.get(&(self.s.rack().id, row)).copied().unwrap_or(0);
+        }
+        self.ui.last_used = Some((item.clone(), Instant::now()));
+        // 滚动只为露出不可见的目标挂点。新挂件从输入位置飞入，普通编辑保持视口。
+        if place {
+            self.ui.offset = CAPACITY as i32 * (self.s.max + 18);
+            if !self.s.reduce_motion && animations() {
+                let logical = |n: i32| (n as f32 / self.dpi).round() as i32;
+                let source = rect(
+                    logical(origin.x - self.area.x),
+                    logical(origin.y - self.area.y),
+                    logical(origin.w),
+                    logical(origin.h),
+                );
+                self.ui.arrival = Some((item, Instant::now(), Some(source)));
+                self.animate();
+            }
+        }
+        self.paint()?;
+        if !place {
+            let width = (self.area.w as f32 / self.dpi) as i32;
+            let (left, right) = desk::rack_margins(&self.s, width);
+            if let Some((_, _, x)) = self.ui.order_x.iter().find(|&&(r, i, _)| Some((r, i)) == current) {
+                if *x < left || *x > width - right {
+                    self.ui.offset = (self.ui.offset + *x - width / 2).clamp(0, self.ui.limit);
+                    self.paint()?;
+                }
+            }
+        }
+        records::log(&self.root, &format!("随手记完成 编辑={editing} 更新正文={changed} 挂载={place} 目标杆={row}"));
+        Ok(())
+    }
+
+    /// 随手记不接管文字信封的列表按键。只有小窗本身或它的编辑框在这里消费消息。
+    pub(super) fn note_event(&mut self, m: &MSG) -> io::Result<bool> {
+        let q = self.composer.as_mut().unwrap();
+        let edit = m.hwnd == q.edit;
+        let mut action = Act::None;
+        let (px, py) = signed(m.lParam);
+        let at = hit(&q.hits, (px as f32 / q.k) as i32, (py as f32 / q.k) as i32);
+        match m.message {
+            WM_KEYDOWN if m.wParam == 27 || m.wParam == 13 && unsafe { GetKeyState(17) < 0 } => {
+                if q.composing() {
+                    return Ok(false);
+                }
+                if m.wParam == 27 {
+                    action = Act::Close
+                } else if m.lParam & (1 << 30) == 0 {
+                    action = Act::Save
+                }
+            }
+            WM_KEYDOWN if edit && m.wParam == 65 && unsafe { GetKeyState(17) < 0 } => unsafe {
+                SendMessageW(q.edit, 0xb1, 0, -1);
+            },
+            WM_KEYDOWN if edit && m.wParam == 9 && !q.composing() => {
+                if self.s.rack().rods.len() > 1 {
+                    let count = self.s.rack().rods.len();
+                    let delta = if unsafe { GetKeyState(16) < 0 } { count - 1 } else { 1 };
+                    q.target(&self.s, (q.draft.row + delta) % count);
+                    q.draw(&self.s)?;
+                }
+            }
+            _ if edit => return Ok(false),
+            tools::EDITED => {
+                if !q.warning.is_empty() || q.confirm.is_some() {
+                    q.confirm = None;
+                    q.warning.clear();
+                    q.resize_text(&self.s);
+                    q.draw(&self.s)?;
+                } else if q.resize_text(&self.s) {
+                    q.draw(&self.s)?
+                }
+            }
+            tools::REDRAW => q.draw(&self.s)?,
+            PANEL_DEACTIVATED if unsafe { GetActiveWindow() != q.h } => {
+                self.fold_note(true, false);
+                self.paint()?;
+            }
+            tools::CLOSE => action = Act::Close,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                q.down = at;
+                if at != Act::None {
+                    unsafe {
+                        SetCapture(q.h);
+                    }
+                } else {
+                    unsafe {
+                        SetFocus(q.edit);
+                    }
+                }
+            }
+            WM_LBUTTONUP => {
+                if std::mem::take(&mut q.down) == at {
+                    action = at
+                }
+                release_mouse();
+            }
+            CANCEL_DRAG => {
+                if unsafe { GetCapture() != q.h } {
+                    q.down = Act::None
+                }
+            }
+            WM_MOUSEMOVE => {
+                if q.hot != at {
+                    q.hot = at;
+                    track_leave(q.h);
+                    q.draw(&self.s)?;
+                }
+            }
+            windows_sys::Win32::UI::Controls::WM_MOUSELEAVE => {
+                if q.hot != Act::None {
+                    q.hot = Act::None;
+                    q.draw(&self.s)?
+                }
+            }
+            _ => return Ok(false),
+        }
+        match action {
+            Act::Close | Act::Forget => {
+                self.fold_note(action == Act::Close, true);
+                self.paint()?;
+            }
+            Act::More => {
+                // 草稿可能指向已取下或删除的便签，仍可在本次运行中找回。仅主动展开时显示首行。
+                let titles: Vec<_> = self
+                    .note_drafts
+                    .iter()
+                    .map(|d| {
+                        d.text.trim().chars().map(|c| if c.is_control() { ' ' } else { c }).take(36).collect::<String>()
+                    })
+                    .collect();
+                let entries: Vec<_> =
+                    titles.iter().enumerate().map(|(i, s)| (i as u32 + 1, s.as_str(), false)).collect();
+                let q = self.composer.as_ref().unwrap();
+                let choice = content_menu(q.h, &entries);
+                if let Some(d) = choice.checked_sub(1).and_then(|i| self.note_drafts.get(i as usize)) {
+                    return self.quick_note(d.id.clone(), self.s.rack().default).map(|_| true);
+                }
+                unsafe {
+                    SetFocus(q.edit);
+                }
+            }
+            Act::Target => {
+                let q = self.composer.as_mut().unwrap();
+                let opts: Vec<_> = self
+                    .s
+                    .rack()
+                    .rods
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (i as u32 + 1, r.name.as_str(), i == q.draft.row))
+                    .collect();
+                let picked = content_menu(q.h, &opts);
+                records::log(&self.root, &format!("随手记选择挂杆 菜单项={picked}"));
+                if let Some(i) = picked.checked_sub(1) {
+                    q.target(&self.s, i as usize);
+                    q.draw(&self.s)?;
+                }
+                unsafe {
+                    SetFocus(q.edit);
+                }
+            }
+            Act::Save => self.commit_note(m.message == WM_LBUTTONUP)?,
+            _ => (),
+        }
+        Ok(true)
+    }
+}
+
 /// 验收从实际便签窗口命中待办，关闭后复查记录，不读取用户剪贴板。
 pub(super) fn verify(app: &mut App, root: &Path) -> io::Result<()> {
     use crate::verify::assert_ok;

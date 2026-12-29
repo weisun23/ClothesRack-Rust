@@ -521,6 +521,9 @@ struct App {
     recorder: Option<record::Panel>,
     overlay: Option<demo::Overlay>,
     stickies: Vec<sticky::Window>,
+    /// 随手记由主消息循环分发，草稿不进入配置、备份或日志。
+    composer: Option<sticky::QuickNote>,
+    note_drafts: Vec<sticky::NoteDraft>,
     recent_changed: bool,
     detached: Vec<tools::Toolbox>,
     ico: HICON,
@@ -637,6 +640,7 @@ impl Drop for App {
         if let Some(job) = self.shot_scan.take() {
             let _ = job.join();
         }
+        self.composer = None;
         self.toolbox = None;
         self.detached.clear();
         self.restoring = None;
@@ -724,6 +728,8 @@ impl App {
             recorder: None,
             overlay: None,
             stickies: vec![],
+            composer: None,
+            note_drafts: Vec::new(),
             recent_changed: false,
             detached: vec![],
             ico,
@@ -1216,6 +1222,7 @@ impl App {
     }
     // 左侧导航只结束原页面的输入和任务，保留主窗及缓冲，避免切换时闪烁。
     fn leave_page(&mut self, keep_panel: bool) {
+        self.fold_note(true, false);
         self.discard_selection = true;
         if let Some(job) = &self.file_job {
             job.stop()
@@ -2133,7 +2140,7 @@ impl App {
         if (want - self.ui.lift).abs() < 0.005 {
             self.ui.lift = want;
         }
-        if self.ui.arrival.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() * speed >= 0.38) {
+        if self.ui.arrival.as_ref().is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() * speed >= 0.38) {
             self.ui.arrival = None
         }
         if spacing
@@ -2242,6 +2249,11 @@ impl App {
             self.shot_held = held;
         }
         self.outside = down;
+        // 写便签期间保持当前挂架，不因悬停、空格或输入法候选框改变挂点。
+        if self.composer.is_some() {
+            self.away = None;
+            return Ok(());
+        }
         if self.ui.page == Page::Hidden {
             if !left_button && (!self.s.trigger || self.s.focused()) {
                 self.trigger_blocked = false;
@@ -2299,6 +2311,10 @@ impl App {
             return Ok(());
         }
         if self.ui.page == Page::Rack {
+            if self.ui.arrival.as_ref().is_some_and(|(_, _, source)| source.is_some()) && !first {
+                self.away = None;
+                return Ok(());
+            }
             if self.down.is_some() && self.ui.motion.is_some() && pressed(27) {
                 self.end_drag();
                 return self.paint();
@@ -2310,7 +2326,7 @@ impl App {
             let (mx, my) = (((x - self.area.x) as f32 / self.dpi) as i32, ((y - self.area.y) as f32 / self.dpi) as i32);
             let w = (self.area.w as f32 / self.dpi) as i32;
             let (left, right) = desk::rack_margins(&self.s, w);
-            let dir = if matches!(hit(&self.ui.hits, mx, my), Act::Go(_) | Act::Add | Act::Row(_)) {
+            let dir = if matches!(hit(&self.ui.hits, mx, my), Act::Go(_) | Act::Add | Act::Note | Act::Row(_)) {
                 0
             } else if mx >= left - 36 && mx <= left + 12 {
                 -1
@@ -2601,6 +2617,7 @@ impl App {
             }
         }
         if hang
+            && self.composer.is_none()
             && !self.s.focused()
             && (external || !auto || self.s.image_feedback)
             && matches!(self.ui.page, Page::Hidden | Page::Rack)
@@ -2610,7 +2627,7 @@ impl App {
             self.open(Page::Rack)?;
             self.ui.offset = CAPACITY as i32 * (self.s.max + 18);
             if !self.s.reduce_motion && animations() {
-                self.ui.arrival = Some((Item::Image(file), Instant::now()));
+                self.ui.arrival = Some((Item::Image(file), Instant::now(), None));
                 self.animate();
             }
             self.paint()?;
@@ -3036,6 +3053,10 @@ impl App {
             _ => None,
         };
         let Some(it) = item else { return false };
+        // 挂架便签抬起左键即编辑，文字列表保留单击复制、双击编辑的系统等待时间。
+        if matches!(a, Act::Card(..)) && matches!(it, Item::Note(_)) {
+            return false;
+        }
         if !(matches!(it, Item::Note(_)) || matches!(it, Item::Image(_)) && self.s.click_copy && self.s.double_open) {
             return false;
         }
@@ -3716,9 +3737,10 @@ impl App {
         let search = key("搜索全部", 2);
         let quick_action = key("快捷操作", 11);
         let flow = key("工具组合…", 22);
+        let new_note = key("随手记", 24);
         let mut organize = vec![
             (2, quick_action.as_str(), false),
-            (10, "新建便签", false),
+            (10, &new_note, false),
             (89, "桌面便签…", false),
             (90, &flow, false),
             (11, "添加图片或文件", false),
@@ -3824,7 +3846,7 @@ impl App {
             7 => Act::Go(Page::Images),
             8 => Act::Go(Page::Texts),
             9 => Act::Go(Page::Search),
-            10 => Act::Note,
+            10 => return self.command(24),
             11 => Act::File,
             12 => Act::Folder,
             13 => Act::Link,
@@ -4126,22 +4148,8 @@ impl App {
         self.save_text(id, text, copy)
     }
     fn save_text(&mut self, id: Option<&str>, text: String, copy: bool) -> io::Result<()> {
-        if id.is_some_and(|id| self.s.stickies.iter().any(|s| s.id == id))
-            && (text.len() > 64000 || text.lines().count() > 3000)
-        {
-            return Err(io::Error::other("桌面便签最多 64 KB、3000 行。可关闭桌面便签后继续编辑原记录。"));
-        }
-        if text.trim().is_empty() || text.len() > 4_000_000 {
-            return Err(io::Error::other("文字不能为空或超过 400 万字节，原记录未修改"));
-        }
         self.ui.remember_selection();
-        if let Some(id) = id {
-            let note =
-                self.s.texts.iter_mut().find(|n| n.id == id).ok_or_else(|| io::Error::other("原便签已不存在"))?;
-            note.content = text.clone();
-        } else {
-            self.s.add_text(text.clone());
-        }
+        self.s.write_note(id, text.clone())?;
         self.invalidate_undo();
         self.save()?;
         let copied = copy && copy_text(self.h, &text);
@@ -4322,6 +4330,9 @@ impl App {
             2 => self.copy(&it)?,
             3 => self.read_image(it)?,
             45 if note => return self.preview_note(it.name(&self.s).to_owned()),
+            4 if note && self.ui.page == Page::Rack => {
+                return self.quick_note(Some(it.path().to_owned()), mounted.map_or(self.ui.row, |p| p.0))
+            }
             4 if note => self.edit_note(&it)?,
             4 => return self.load_photo(it.path(), files::Photo::Edit),
             cmd @ 15..=16 => {
@@ -4696,9 +4707,15 @@ impl App {
                             )));
                         }
                     }
+                    if !all && i == 24 && self.s.scenes.iter().any(|scene| scene.trigger_key == value) {
+                        return Err(io::Error::other("默认按键已分配给工作场景，请先修改场景快捷键"));
+                    }
                     self.s.set_hotkey(i, value);
                     any = true
                 }
+            }
+            if all {
+                self.s.reserve_note_key();
             }
         }
         for &(section, act, _, _) in desk::OPTIONS {
@@ -5162,10 +5179,7 @@ impl App {
         {
             return self.edit_retention(a);
         }
-        if matches!(
-            a,
-            Act::Add | Act::Note | Act::Link | Act::Theme(_) | Act::Switch(_) | Act::Number(_) | Act::Key | Act::Focus
-        ) {
+        if matches!(a, Act::Add | Act::Link | Act::Theme(_) | Act::Switch(_) | Act::Number(_) | Act::Key | Act::Focus) {
             self.invalidate_undo()
         }
         if !self.s.focused() {
@@ -5215,6 +5229,9 @@ impl App {
                 self.flash("请先结束录制或裁剪")
             }
             Act::Quit => {
+                if self.unsaved_notes() && !confirm("还有未保存的随手记。放弃全部草稿并退出吗？") {
+                    return Ok(());
+                }
                 let writing = self.file_job.is_some()
                     || self.toolbox.iter().chain(self.detached.iter()).any(tools::Toolbox::writing_files);
                 if !writing || confirm("局域网连接或文件写入尚未结束。停止任务并退出晾衣架吗？已生成的文件会保留。")
@@ -5341,23 +5358,23 @@ impl App {
                     self.flash("当前剪贴板没有可编辑的文字")
                 }
             }
-            Act::Note | Act::Link => {
+            Act::Note => {
+                let row = match p {
+                    Page::Rack => self.ui.row,
+                    Page::Texts => self.ui.target,
+                    _ => self.s.rack().default,
+                };
+                return self.quick_note(None, row);
+            }
+            Act::Link => {
                 let row = self.ui.target;
                 if self.s.rack().rods[row].items.len() >= CAPACITY {
                     self.flash("目标杆已满");
                     return Ok(());
                 }
-                if let Some(v) =
-                    input(if a == Act::Note { "新建便签 · Ctrl+Enter 保存" } else { "挂载网址" }, "", a == Act::Note)
-                {
-                    let item = if a == Act::Note {
-                        self.s.add_text(v).map(Item::Note)
-                    } else if model::web(v.trim()) {
-                        Some(Item::Link(v.trim().into()))
-                    } else {
-                        None
-                    };
-                    if let Some(item) = item {
+                if let Some(v) = input("挂载网址", "", false) {
+                    if model::web(v.trim()) {
+                        let item = Item::Link(v.trim().into());
                         self.s.rack_mut().place(item, row, usize::MAX);
                         self.ui.row = row;
                         self.save()?;
@@ -6164,6 +6181,7 @@ impl App {
                     for i in 0..SHORTCUTS.len() {
                         self.s.set_hotkey(i, defaults.hotkey(i))
                     }
+                    self.s.reserve_note_key();
                 } else {
                     return Ok(());
                 }
@@ -6187,6 +6205,9 @@ impl App {
             Act::Clip(r, i) => self.pin_item(self.s.rack().rods[r].items[i].clone(), false)?,
             Act::Remove(r, i) => self.remove(vec![self.s.rack().rods[r].items[i].clone()])?,
             Act::Card(r, i) => {
+                if let Some(Item::Note(id)) = self.s.rack().rods.get(r).and_then(|rod| rod.items.get(i)) {
+                    return self.quick_note(Some(id.clone()), r);
+                }
                 if r != self.ui.row {
                     return self.action(Act::Row(r));
                 }
@@ -7240,6 +7261,11 @@ impl App {
                     self.pending_update = Some((path, release));
                     self.flash("已安排退出时安装，可在检查更新中取消");
                 } else if choice == IDYES {
+                    if self.unsaved_notes() {
+                        self.ui.update_status = "请先保存或放弃随手记草稿，再安装更新".into();
+                        self.paint()?;
+                        return Ok(());
+                    }
                     if self.toolbox.as_ref().is_some_and(|w| w.has_input())
                         || self.detached.iter().any(tools::Toolbox::has_input)
                     {
@@ -7326,6 +7352,10 @@ impl App {
             21 => self.launcher()?,
             22 => self.flow_menu()?,
             23 => self.open_recorder(false)?,
+            24 => {
+                let row = if self.ui.page == Page::Rack { self.ui.row } else { self.s.rack().default };
+                self.quick_note(None, row)?;
+            }
             _ => self.open(Page::Home)?,
         }
         Ok(())
@@ -9721,6 +9751,8 @@ impl App {
         if !outside {
             match hit(&self.ui.hits, x, y) {
                 Act::Go(target @ (Page::Images | Page::Texts)) => return self.unmount_set(&items, Some(target)),
+                // 铅笔仍属于信封。拖到按钮边缘松手时仍走放回信封，不触发编辑。
+                Act::Note => return self.unmount_set(&items, Some(Page::Texts)),
                 Act::Go(Page::Tools) => return self.send_items(items),
                 _ => {}
             }
@@ -10387,8 +10419,9 @@ impl App {
                     let Some(it) = self.s.rack().rods.get(r).and_then(|rod| rod.items.get(i)).cloned() else {
                         return Ok(());
                     };
-                    if matches!(it, Item::Note(_)) {
-                        self.edit_note(&it)?
+                    // 便签在首次抬键时已打开，快速再点只恢复焦点，不重置草稿。
+                    if let Item::Note(id) = it {
+                        return self.quick_note(Some(id), r);
                     } else if matches!(it, Item::Image(_)) && self.s.double_open && shell(it.path(), None) {
                         self.used(&it)?
                     }
@@ -10772,6 +10805,13 @@ impl App {
     fn event(&mut self, m: &MSG) -> io::Result<bool> {
         let (x, y) = signed(m.lParam);
         let msg = m.message;
+        if m.hwnd == self.h
+            && !self.captured
+            && self.composer.is_some()
+            && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+        {
+            self.fold_note(true, false);
+        }
         if m.hwnd == self.h && self.pending_shot.is_some() {
             if msg == WM_TIMER && m.wParam == SHOT_SAVED {
                 return self.finish_shot().map(|_| true);
@@ -10822,6 +10862,9 @@ impl App {
         }
         if self.shot.as_ref().is_some_and(|card| card.hwnd == m.hwnd) {
             return self.card_event(m, x, y);
+        }
+        if self.composer.as_ref().is_some_and(|q| m.hwnd == q.h || m.hwnd == q.edit) {
+            return self.note_event(m);
         }
         if !self.stickies.is_empty() && self.sticky_event(m)? {
             return Ok(true);
@@ -11221,8 +11264,8 @@ impl App {
                 } else if self.long.is_some() {
                     // 用户将 F7/F8 绑定到其他入口时，长图会话仍然接收暂停和完成。
                     let id = match (m.wParam, m.lParam as u32 & 15, (m.lParam as u32) >> 16) {
-                        (8..=31 | 40..=47, 0, 118) => 7,
-                        (8..=31 | 40..=47, 0, 119) => 6,
+                        (8..=32 | 40..=47, 0, 118) => 7,
+                        (8..=32 | 40..=47, 0, 119) => 6,
                         _ => m.wParam,
                     };
                     if self.ed.is_some() {
@@ -11408,6 +11451,10 @@ impl App {
                     self.ui.hot = Act::None;
                     self.stop_hover();
                 }
+                if m.wParam as u32 == WM_DISPLAYCHANGE {
+                    // 显示器断开时先收起小窗，下次按热键会在当前工作区恢复。
+                    self.fold_note(true, false);
+                }
                 if matches!(m.wParam as u32, WM_THEMECHANGED | WM_SETTINGCHANGE) {
                     if self.ui.page == Page::Settings {
                         self.ui.startup = startup(None)?;
@@ -11477,6 +11524,7 @@ impl App {
                     && self.recycling.is_none()
                     && self.file_job.is_none()
                     && self.paste_job.is_none()
+                    && !self.unsaved_notes()
                     && !self.toolbox.as_ref().is_some_and(|w| w.has_input())
                     && !self.detached.iter().any(tools::Toolbox::has_input)
                 {

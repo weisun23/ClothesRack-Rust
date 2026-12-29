@@ -115,6 +115,498 @@ fn rack_gallery(app: &mut App) -> io::Result<()> {
     Ok(())
 }
 
+/// 原生菜单运行嵌套消息循环。只向隔离线程的焦点控件投递按键，超时取消。
+pub(super) fn choose_first(h: HWND, open: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    thread_local! {
+        static ROUND:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+        static SELECTED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    }
+    unsafe extern "system" fn selection(h: HWND, m: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+        if m == WM_MENUSELECT && l != 0 {
+            SELECTED.set(w & 0xffff);
+        }
+        windows_sys::Win32::UI::Shell::DefSubclassProc(h, m, w, l)
+    }
+    unsafe extern "system" fn select(_: HWND, _: u32, id: usize, _: u32) {
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..zeroed() };
+        let ready = GetGUIThreadInfo(GetCurrentThreadId(), &mut gui) != 0;
+        let h = gui.hwndMenuOwner;
+        let step = ROUND.get();
+        ROUND.set(step + 1);
+        if step >= 2 || !ready || h.is_null() || GetWindowThreadProcessId(h, null_mut()) != GetCurrentThreadId() {
+            KillTimer(null_mut(), id);
+            EndMenu();
+        } else {
+            let code = if step == 0 { VK_DOWN } else { VK_RETURN };
+            let field = GetFocus();
+            let info = 1 | ((MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC) as isize) << 16);
+            PostMessageW(field, WM_KEYDOWN, code as usize, info);
+            PostMessageW(field, WM_KEYUP, code as usize, info | 0xc0000000u32 as isize);
+        }
+    }
+    ROUND.set(0);
+    SELECTED.set(0);
+    assert_ok(
+        unsafe { windows_sys::Win32::UI::Shell::SetWindowSubclass(h, Some(selection), 1, 0) != 0 },
+        "菜单选择监听失败",
+    )?;
+    let timer = unsafe { SetTimer(null_mut(), 0, 110, Some(select)) };
+    assert_ok(timer != 0, "无法启动菜单验证")?;
+    let result = open();
+    unsafe {
+        KillTimer(null_mut(), timer);
+    }
+    unsafe {
+        windows_sys::Win32::UI::Shell::RemoveWindowSubclass(h, Some(selection), 1);
+    }
+    let steps = ROUND.get();
+    let selected = SELECTED.get();
+    assert_ok(steps == 2 && selected == 1, &format!("原生菜单未处理定位和确认 步数 {steps} 选择 {selected}"))?;
+    result
+}
+
+/// 原生编辑框、鼠标和键盘共用正式消息路径，避免把点击编辑退化成延迟复制。
+pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()> {
+    let rack_click = |app: &mut App, a: Act| -> io::Result<()> {
+        let b = bounds(app, a)?;
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            mouse(app, msg, false, b.x + b.w / 2, b.y + b.h / 2)?;
+        }
+        Ok(())
+    };
+    let input = |app: &mut App, text: &str| -> io::Result<()> {
+        let q = app.composer.as_ref().ok_or_else(|| io::Error::other("随手记未打开"))?;
+        unsafe {
+            SendMessageW(q.edit, 0xb1, 0, -1);
+            SendMessageW(q.edit, 0xc2, 1, wide(&text.replace('\n', "\r\n")).as_ptr() as isize);
+        }
+        pump(app, 45)
+    };
+    let key = |app: &mut App, vk: usize, ctrl: bool| -> io::Result<()> {
+        let edit = app.composer.as_ref().ok_or_else(|| io::Error::other("按键前便签已关闭"))?.edit;
+        let mut keys = [0u8; 256];
+        keys[17] = if ctrl { 128 } else { 0 };
+        unsafe {
+            assert_ok(SetKeyboardState(keys.as_ptr()) != 0, "按键模拟失败")?;
+            assert_ok(PostMessageW(edit, WM_KEYDOWN, vk, 1) != 0, "便签按键投递失败")?;
+        }
+        pump(app, 45)?;
+        unsafe {
+            SetKeyboardState([0u8; 256].as_ptr());
+        }
+        Ok(())
+    };
+    let button = |app: &mut App, act: Act| -> io::Result<()> {
+        let q = app.composer.as_ref().ok_or_else(|| io::Error::other("便签未显示"))?;
+        let b =
+            q.hits.iter().find(|(_, a)| *a == act).ok_or_else(|| io::Error::other(format!("便签缺少按钮 {act:?}")))?.0;
+        let px = |v: i32| (v as f32 * q.k).round() as i32;
+        let h = q.h;
+        let lp = (px(b.x + b.w / 2) | (px(b.y + b.h / 2) << 16)) as isize;
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            app.event(&MSG { hwnd: h, message: msg, lParam: lp, ..unsafe { zeroed() } })?;
+        }
+        Ok(())
+    };
+    let save_view = |app: &App, name: &str| -> io::Result<()> {
+        let q = app.composer.as_ref().ok_or_else(|| io::Error::other("缺少便签窗口"))?;
+        let frame = q.frame.as_ref().unwrap();
+        let file = app.root.join(format!("{name}.png"));
+        tools::snapshot_edits(q.h, frame, &[q.edit], &file)?;
+        let h = pos(q.h);
+        let e = pos(q.edit);
+        let work = screen(h.x, h.y, true).0;
+        assert_ok(
+            work.hit(h.x, h.y)
+                && work.hit(h.x + h.w - 1, h.y + h.h - 1)
+                && h.hit(e.x, e.y)
+                && h.hit(e.x + e.w - 1, e.y + e.h - 1),
+            "便签窗口越界",
+        )?;
+        if app.ui.page == Page::Rack {
+            let a = app.frame.as_ref().unwrap();
+            let mut composite = Canvas::new(a.w, a.h.max(h.y + h.h - app.area.y + 20))?;
+            composite.clear(if dark_mode(app.s.appearance) { 0xff202d43 } else { 0xfffcf4eb });
+            composite.overlay(a, 0, 0);
+            composite.overlay(&Canvas::load(&file.to_string_lossy(), 4096)?, h.x - app.area.x, h.y - app.area.y);
+            composite.save(&app.root.join(format!("{name}-挂架.png")))?;
+        }
+        Ok(())
+    };
+
+    let hotkey = |app: &mut App| -> io::Result<()> {
+        app.event(&MSG { hwnd: app.h, message: WM_HOTKEY, wParam: 32, ..unsafe { zeroed() } })?;
+        pump(app, 35)
+    };
+    let saved = app.s.clone();
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    app.s.theme = model::SPRING;
+    app.s.reduce_motion = true;
+    app.ui.row = 1;
+    app.open(Page::Rack)?;
+    app.timer(PULSE, 0);
+    settle_thumbs(app)?;
+    let old_len = app.s.texts.len();
+    let sample = "周五下午三点\n确认春季活动海报";
+    let pencil = bounds(app, Act::Note)?;
+    mouse(app, WM_MOUSEMOVE, false, pencil.x + 12, pencil.y + 12)?;
+    app.paint()?;
+    snap(app, "铅笔入口")?;
+    rack_click(app, Act::Note)?;
+    pump(app, 55)?;
+    let q = app.composer.as_ref().ok_or_else(|| io::Error::other("点击铅笔未打开"))?;
+    let edit = q.edit;
+    let initial = pos(q.h).h;
+    assert_ok(unsafe { GetFocus() == edit } && tools::get_text(edit).is_empty(), "随手记没有直接聚焦空编辑框")?;
+    let context = unsafe { windows_sys::Win32::UI::Input::Ime::ImmGetContext(edit) };
+    if !context.is_null() {
+        unsafe {
+            windows_sys::Win32::UI::Input::Ime::ImmReleaseContext(edit, context);
+        }
+    }
+    writeln!(report, "通过 信封铅笔实际命中并聚焦原生 EDIT，输入法上下文可用={}", !context.is_null())?;
+    input(app, "周五下午三点")?;
+    key(app, 13, false)?;
+    assert_ok(tools::get_text(edit) == "周五下午三点\n" && app.s.texts.len() == old_len, "Enter 未换行或误提交")?;
+    input(app, sample)?;
+    save_view(app, "随手记")?;
+    input(app, &"换行和滚动验收\n".repeat(120))?;
+    assert_ok(
+        pos(app.composer.as_ref().unwrap().h).h > initial && tools::get_text(edit).lines().count() == 120,
+        "便签未增高或长文被截断",
+    )?;
+    save_view(app, "长便签")?;
+    input(app, sample)?;
+    assert_ok(pos(app.composer.as_ref().unwrap().h).h == initial, "便签缩短后没有恢复高度")?;
+    unsafe {
+        SendMessageW(edit, 0xb1, 2, 5);
+    }
+    key(app, 27, false)?;
+    assert_ok(
+        app.composer.is_none()
+            && app.ui.note_draft
+            && app.unsaved_notes()
+            && records::load(&app.root)?.texts.len() == old_len,
+        "收起便签未保留内存草稿或提前写入",
+    )?;
+    snap(app, "草稿提示")?;
+    hotkey(app)?;
+    assert_ok(tools::get_text(app.composer.as_ref().unwrap().edit) == sample, "热键未恢复新建草稿")?;
+    let q = app.composer.as_ref().unwrap();
+    let field = q.edit;
+    assert_ok(unsafe { SendMessageW(field, 0xb0, 0, 0) } == (5 << 16) + 2, "恢复时文字选区丢失")?;
+    hotkey(app)?;
+    assert_ok(app.composer.as_ref().is_some_and(|q| q.edit == field), "热键重复创建便签窗口")?;
+    key(app, 13, true)?;
+    let item = Item::Note(app.s.texts[0].id.clone());
+    let location = app.s.rack().locate(&item);
+    assert_ok(
+        app.composer.is_none()
+            && location == Some((1, 3))
+            && item.name(&app.s) == sample
+            && app.s.texts.len() == old_len + 1
+            && !app.unsaved_notes(),
+        "新建未送到活动杆或保存不完整",
+    )?;
+    snap(app, "随手记挂上")?;
+    let b = bounds(app, Act::Card(1, 3))?;
+    mouse(app, WM_MOUSEMOVE, false, b.x + 35, b.y + 25)?;
+    app.paint()?;
+    snap(app, "便签悬停")?;
+    writeln!(report, "通过 多行输入、长文增高和收缩、Esc、内存草稿、热键恢复、重复热键聚焦和 Ctrl+Enter 挂到活动杆")?;
+    let id = item.path().to_owned();
+    app.s.texts[0].title = "联调".into();
+    app.s.texts[0].category = "测试".into();
+    app.s.texts[0].pinned = true;
+    app.s.favorites.insert(item.clone());
+    app.s.rack_mut().locked.push(item.clone());
+    app.s.rack_mut().place(Item::Link("https://example.invalid/last".into()), 1, usize::MAX);
+    app.change()?;
+    let original = app.s.texts[0].clone();
+    let cards = app.s.rack().clone();
+    for instant in [false, true] {
+        app.s.instant_copy = instant;
+        rack_click(app, Act::Card(1, 3))?;
+        assert_ok(app.pending_copy.is_none() && app.composer.is_some(), "挂架便签单击进入复制队列或未打开编辑")?;
+        let edit = app.composer.as_ref().unwrap().edit;
+        assert_ok(tools::get_text(edit) == sample && unsafe { GetFocus() == edit }, "编辑框回填了名称或未聚焦")?;
+        let b = bounds(app, Act::Card(1, 3))?;
+        mouse(app, WM_LBUTTONDBLCLK, false, b.x + b.w / 2, b.y + b.h / 2)?;
+        assert_ok(app.composer.as_ref().is_some_and(|q| q.edit == edit), "双击重复打开便签")?;
+        if !instant {
+            input(app, "放弃本条修改")?;
+            button(app, Act::Forget)?;
+            assert_ok(item.name(&app.s) == sample && !app.unsaved_notes(), "放弃编辑修改了原文")?;
+        }
+    }
+    let updated = "周五下午四点\n确认印刷稿并归档";
+    input(app, updated)?;
+    save_view(app, "单击编辑")?;
+    button(app, Act::Save)?;
+    let persisted = records::load(&app.root)?;
+    let mut expected = original;
+    expected.content = updated.into();
+    assert_ok(
+        persisted.texts[0] == expected && persisted.rack() == &cards && persisted.favorites.contains(&item),
+        "编辑改变位置、元数据、常驻或收藏",
+    )?;
+    writeln!(report, "通过 两档单击复制偏好、挂架便签单击立即编辑、连续双击只打开一次、放弃修改、原位保存和重读")?;
+    // 写到一半离开后仍可单击另一条，两份草稿不能互相覆盖。
+    rack_click(app, Act::Note)?;
+    input(app, "未挂出的新便签")?;
+    unsafe {
+        SetForegroundWindow(app.h);
+        SetFocus(app.h);
+    }
+    pump(app, 90)?;
+    assert_ok(app.composer.is_none() && app.ui.note_draft, "外部窗口激活后未保留草稿")?;
+    rack_click(app, Act::Card(1, 3))?;
+    input(app, "另一份修改")?;
+    key(app, 27, false)?;
+    hotkey(app)?;
+    assert_ok(tools::get_text(app.composer.as_ref().unwrap().edit) == "未挂出的新便签", "编辑覆盖了新建草稿")?;
+    button(app, Act::Forget)?;
+    rack_click(app, Act::Card(1, 3))?;
+    assert_ok(tools::get_text(app.composer.as_ref().unwrap().edit) == "另一份修改", "没有按编号恢复编辑")?;
+    app.save_text(Some(&id), "另一窗口已修改".into(), false)?;
+    key(app, 13, true)?;
+    assert_ok(app.composer.is_some() && item.name(&app.s) == "另一窗口已修改", "并发编辑覆盖了新原文")?;
+    button(app, Act::Save)?;
+    assert_ok(
+        app.s.texts.len() == old_len + 2
+            && item.name(&app.s) == "另一窗口已修改"
+            && app.s.texts[0].content == "另一份修改",
+        "冲突另存失败",
+    )?;
+    writeln!(report, "通过 点击其他窗口收起、不同草稿互不覆盖、共享原文更新保护和另存新便签")?;
+    app.s.instant_copy = false;
+    app.s.rack_mut().default = 2; // 用非首杆区分上次活动杆和默认接收杆。
+    app.close();
+    hotkey(app)?;
+    input(app, "热键默认杆")?;
+    key(app, 13, true)?;
+    app.timer(PULSE, 0);
+    assert_ok(app.s.rack().locate(&Item::Note(app.s.texts[0].id.clone())) == Some((2, 3)), "全局快捷键未选默认接收杆")?;
+    let count = app.s.texts.len();
+    let same = "另一窗口已修改";
+    rack_click(app, Act::Note)?;
+    input(app, same)?;
+    key(app, 13, true)?;
+    assert_ok(
+        app.composer.is_some() && app.s.rack().locate(&item) == location && app.s.texts.len() == count,
+        "重复便签擅自跨杆",
+    )?;
+    save_view(app, "同文确认")?;
+    button(app, Act::Save)?;
+    let moved = app.s.rack().locate(&item);
+    assert_ok(moved == Some((2, 4)) && app.s.texts.len() == count, "重复便签确认后未移到目标")?;
+    rack_click(app, Act::Note)?;
+    input(app, same)?;
+    key(app, 13, true)?;
+    assert_ok(
+        !app.unsaved_notes() && app.s.rack().locate(&item) == moved && app.s.texts.len() == count,
+        "同杆重复挂出",
+    )?;
+    let b = bounds(app, Act::Card(2, 4))?;
+    mouse(app, WM_LBUTTONDOWN, true, b.x + b.w / 2, b.y + b.h / 2)?;
+    mouse(app, WM_LBUTTONUP, true, b.x + b.w / 2, b.y + b.h / 2)?;
+    assert_ok(app.composer.is_none() && app.ui.rack_selection.contains(&item), "Ctrl 多选误开编辑框")?;
+    app.key(27)?;
+    let b = bounds(app, Act::Card(2, 4))?;
+    let a = bounds(app, Act::Card(2, 0))?;
+    let x = a.x + 1;
+    let y = model::height(app.s.theme, 2, x as f32 * app.dpi / app.area.w as f32, 0.5, 0., app.s.spacing()) as i32;
+    mouse(app, WM_LBUTTONDOWN, false, b.x + b.w / 2, b.y + b.h / 2)?;
+    mouse(app, WM_MOUSEMOVE, false, x, y)?;
+    mouse(app, WM_LBUTTONUP, false, x, y)?;
+    assert_ok(app.composer.is_none() && app.s.rack().locate(&item) == Some((2, 0)), "左键拖动未排序或误开编辑")?;
+    let b = bounds(app, Act::Card(2, 0))?;
+    mouse(app, WM_RBUTTONDOWN, false, b.x + 20, b.y + 26)?;
+    mouse(app, WM_MOUSEMOVE, false, b.x + 45, b.y + 26)?;
+    mouse(app, WM_RBUTTONUP, false, b.x + 45, b.y + 26)?;
+    assert_ok(app.composer.is_none() && app.s.rack().locate(&item) == Some((2, 0)), "右键拖动误开编辑或改序")?;
+    writeln!(report, "通过 收起时默认接收杆、重复定位、跨杆明确确认、Ctrl 多选、左键排序和右键拖回")?;
+    for n in app.s.rack().rods[2].items.len()..CAPACITY {
+        app.s.rack_mut().rods[2].items.push(Item::Link(format!("https://example.invalid/item/{n}")));
+    }
+    app.s.appearance = 1;
+    app.s.theme = model::SEASONS[3];
+    app.s.font_scale = 115;
+    app.change()?;
+    let count = app.s.texts.len();
+    rack_click(app, Act::Note)?;
+    input(app, "记录下午的评审意见")?;
+    key(app, 13, true)?;
+    assert_ok(app.composer.is_some() && app.s.texts.len() == count, "满杆意外丢稿或创建孤立记录")?;
+    save_view(app, "满杆换杆")?;
+    choose_first(app.composer.as_ref().unwrap().h, || button(app, Act::Target))?;
+    pump(app, 55)?;
+    save_view(app, "原生菜单选杆")?;
+    for _ in 0..3 {
+        key(app, 9, false)?;
+    }
+    assert_ok(tools::get_text(app.composer.as_ref().unwrap().edit) == "记录下午的评审意见", "切换目标丢失正文")?;
+    save_view(app, "深色随手记")?;
+    key(app, 13, true)?;
+    assert_ok(app.s.rack().locate(&Item::Note(app.s.texts[0].id.clone())) == Some((0, 3)), "切杆后未挂到新目标")?;
+    app.action(Act::Row(2))?;
+    rack_click(app, Act::Card(2, 0))?;
+    input(app, "满杆允许修改原便签")?;
+    key(app, 13, true)?;
+    assert_ok(
+        item.name(&app.s) == "满杆允许修改原便签" && app.s.rack().rods[2].items.len() == CAPACITY,
+        "满杆编辑失败",
+    )?;
+    app.s.language = 1;
+    app.s.appearance = 0;
+    app.s.theme = model::SEASONS[0];
+    app.action(Act::Row(0))?;
+    rack_click(app, Act::Note)?;
+    input(app, "Review the spring artwork\nFriday, 3 PM")?;
+    save_view(app, "en-quick-note")?;
+    button(app, Act::Forget)?;
+    app.s.language = 0;
+    app.s.font_scale = 100;
+    app.s.theme = model::SPRING;
+    app.open(Page::Settings)?;
+    app.action(Act::Preferences(4))?;
+    snap(app, "随手记快捷键")?;
+    app.open(Page::Texts)?;
+    rack_click(app, Act::Note)?;
+    input(app, "演示前暂存的文字")?;
+    app.present_mode()?;
+    assert_ok(app.composer.is_none() && app.unsaved_notes(), "演示时输入框未隐藏或未保留草稿")?;
+    hotkey(app)?;
+    assert_ok(app.composer.is_none(), "演示期间热键打开了便签")?;
+    app.present_mode()?;
+    app.event(&MSG { hwnd: app.h, message: WM_APP + 13, ..unsafe { zeroed() } })?;
+    pump(app, 35)?;
+    hotkey(app)?;
+    assert_ok(
+        tools::get_text(app.composer.as_ref().unwrap().edit) == "演示前暂存的文字",
+        "演示结束或安装请求后草稿丢失",
+    )?;
+    button(app, Act::Forget)?;
+    assert_ok(!app.unsaved_notes() && unsafe { GetClipboardSequenceNumber() } == seq, "随手记改变了剪贴板或残留草稿")?;
+    let log = fs::read_to_string(app.root.join("runtime.log"))?;
+    assert_ok(!log.contains("确认春季活动海报") && !log.contains("未挂出的新便签"), "日志出现便签正文")?;
+    writeln!(report, "通过 满杆编辑、换杆保存、深色与英文、115% 字号、演示显隐、安装请求保护、剪贴板序号与日志检查")?;
+    // 在独立资料目录中占住备份临时路径，实际触发保存失败；解除后允许重试。
+    app.s.rack_mut().default = 0;
+    app.open(Page::Rack)?;
+    app.timer(PULSE, 0);
+    app.action(Act::Row(0))?;
+    app.save()?;
+    let old = records::load(&app.root)?;
+    let locked = app.root.join("state.backup.tmp");
+    let sample = "写盘失败后仍可继续修改";
+    rack_click(app, Act::Note)?;
+    input(app, sample)?;
+    fs::create_dir(&locked)?;
+    let failed = key(app, 13, true);
+    fs::remove_dir(locked)?;
+    failed?;
+    assert_ok(app.unsaved_notes() && app.s == old && records::load(&app.root)? == old, "保存失败后污染配置或清空草稿")?;
+    assert_ok(tools::get_text(app.composer.as_ref().unwrap().edit) == sample, "保存失败丢失正文")?;
+    key(app, 13, true)?;
+    assert_ok(!app.unsaved_notes() && records::load(&app.root)?.texts[0].content == sample, "保存重试未完成")?;
+    let gone = Item::Note(app.s.texts[0].id.clone());
+    let no_change = app.s.clone();
+    rack_click(app, Act::Note)?;
+    input(app, "   \n  ")?;
+    key(app, 13, true)?;
+    assert_ok(app.composer.is_some() && app.s == no_change, "空白输入错误地创建记录")?;
+    button(app, Act::Forget)?;
+    let (mounted, slot) = app.s.rack().locate(&gone).unwrap();
+    let clip = bounds(app, Act::Clip(mounted, slot))?;
+    mouse(app, WM_LBUTTONDOWN, false, clip.x + 10, clip.y + 10)?;
+    mouse(app, WM_LBUTTONUP, false, clip.x + 10, clip.y + 10)?;
+    assert_ok(
+        app.composer.is_none() && app.pins.iter().any(|p| p.item.as_ref() == Some(&gone)),
+        "点击夹子未贴出原便签",
+    )?;
+    app.pins.clear();
+    app.save_pins();
+    writeln!(report, "通过 空白拒绝保存、单击夹子贴出文字和单击正文编辑分离")?;
+    let (r, i) = app.s.rack().locate(&gone).unwrap();
+    rack_click(app, Act::Card(r, i))?;
+    input(app, "收起后跨杆")?;
+    key(app, 27, false)?;
+    app.move_cards(std::slice::from_ref(&gone), 1, None)?;
+    let (r, i) = app.s.rack().locate(&gone).unwrap();
+    assert_ok(r == 1, "测试挂件未移动")?;
+    rack_click(app, Act::Card(r, i))?;
+    key(app, 13, true)?;
+    assert_ok(
+        app.s.rack().locate(&gone) == Some((r, i)) && gone.name(&app.s) == "收起后跨杆",
+        "恢复编辑把便签移回原杆",
+    )?;
+    writeln!(report, "通过 草稿恢复文字选区、收起后移动挂件再原位编辑")?;
+    rack_click(app, Act::Card(r, i))?;
+    input(app, "保留的编辑副本")?;
+    key(app, 27, false)?;
+    app.s.forget(std::slice::from_ref(&gone));
+    app.change()?;
+    rack_click(app, Act::Note)?;
+    assert_ok(app.composer.as_ref().unwrap().hits.iter().any(|(_, a)| *a == Act::More), "缺少草稿入口")?;
+    choose_first(app.composer.as_ref().unwrap().h, || button(app, Act::More))?;
+    pump(app, 55)?;
+    assert_ok(tools::get_text(app.composer.as_ref().unwrap().edit) == "保留的编辑副本", "记录删除后无法取回草稿")?;
+    button(app, Act::Save)?;
+    assert_ok(
+        app.s.texts[0].content == "保留的编辑副本" && app.s.rack().locate(&gone).is_none(),
+        "原文删除后草稿未能独立另存",
+    )?;
+    writeln!(report, "通过 挂杆与草稿原生菜单、真实写盘失败、原记录回读、草稿重试、原文删除后手动另存")?;
+    app.close();
+    app.s.reduce_motion = false;
+    app.s.theme = model::SEASONS[1];
+    app.s.envelope = false;
+    app.s.minimal_rack = true;
+    hotkey(app)?;
+    input(app, "隐藏信封时仍能使用快捷键")?;
+    button(app, Act::Save)?;
+    app.timer(PULSE, 0);
+    assert_ok(
+        app.ui.arrival.is_some() == animations() && bounds(app, Act::Note).is_err(),
+        "动画或隐藏信封入口未跟随设置",
+    )?;
+    pump(app, 650)?;
+    assert_ok(app.ui.arrival.is_none() && !app.frame_pending, "便签保存后动画未能停止")?;
+    app.s.envelope = true;
+    app.paint()?;
+    rack_click(app, Act::Note)?;
+    input(app, "此处只做草稿压力测试")?;
+    key(app, 27, false)?;
+    app.close();
+    let mut base = [0; 3];
+    for n in 0..=54 {
+        app.command(24)?;
+        let q = app.composer.as_ref().ok_or_else(|| io::Error::other("反复打开失败"))?;
+        assert_ok(tools::get_text(q.edit) == "此处只做草稿压力测试", "快速开关草稿丢失")?;
+        app.fold_note(true, true);
+        pump(app, 4)?;
+        if n == 6 {
+            base = resources()?;
+        }
+    }
+    let end = resources()?;
+    assert_ok(end.iter().zip(base).all(|(v, b)| *v <= b + 5), "随手记重复开关资源持续增长")?;
+    hotkey(app)?;
+    button(app, Act::Forget)?;
+    assert_ok(!app.unsaved_notes(), "放弃后残留草稿")?;
+    writeln!(
+        report,
+        "通过 隐藏信封与极简、动画收尾及 48 轮草稿恢复和窗口销毁，GDI、USER、进程句柄 {base:?} → {end:?}"
+    )?;
+    app.close();
+    app.s = saved;
+    app.ui.row = 0;
+    app.invalidate_undo();
+    app.save()?;
+    Ok(())
+}
+
 fn rack_actions(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     app.s.theme = 12;
     app.s.rack_focus = true;

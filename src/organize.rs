@@ -216,6 +216,7 @@ impl App {
         if self.s.focused()
             || self.file_job.is_some()
             || self.ui.page != Page::Hidden
+            || self.composer.is_some()
             || self.s.scenes.iter().all(|s| s.foreground.is_empty())
         {
             return Ok(());

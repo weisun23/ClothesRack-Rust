@@ -433,6 +433,49 @@ fn verify_color() -> io::Result<()> {
             paste() == "#118844" && Item::Note(id.clone()).name(&app.s) == "仅保存样本",
             "仅保存修改了剪贴板或丢失原记录",
         )?;
+        // 独立窗口站复核两种单击偏好下的实际正文和剪贴板序号，不触碰用户桌面。
+        for immediate in [false, true] {
+            app.s.instant_copy = immediate;
+            app.open(Page::Rack)?;
+            app.timer(PULSE, 0);
+            app.slide = None;
+            app.paint()?;
+            let b = app.ui.hits.iter().find(|(_, a)| *a == Act::Card(0, 0)).unwrap().0;
+            let seq = GetClipboardSequenceNumber();
+            let before = paste();
+            for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                app.mouse(&MSG { hwnd: app.h, message, ..zeroed() }, b.x + b.w / 2, b.y + b.h / 2)?;
+            }
+            assert_ok(app.composer.is_some() && app.pending_copy.is_none(), "点击便签未直接编辑")?;
+            let e = app.composer.as_ref().unwrap().edit;
+            let body = if immediate { "单击编辑原文" } else { "临时更新一行" };
+            SendMessageW(e, 0xb1, 0, -1);
+            SendMessageW(e, 0xc2, 1, wide(body).as_ptr() as isize);
+            let mut keys = [0u8; 256];
+            keys[17] = 128;
+            SetKeyboardState(keys.as_ptr());
+            PostMessageW(e, WM_KEYDOWN, 13, 1);
+            pump(&mut app, GetDoubleClickTime() as u64 + 75)?;
+            SetKeyboardState([0u8; 256].as_ptr());
+            assert_ok(
+                app.composer.is_none()
+                    && app.s.texts[0].content == body
+                    && paste() == before
+                    && seq == GetClipboardSequenceNumber(),
+                "保存或等待后剪贴板内容变化",
+            )?;
+        }
+        app.s.instant_copy = false;
+        let b = app.ui.hits.iter().find(|(_, a)| *a == Act::Card(0, 0)).unwrap().0;
+        plus::choose_first(app.h, || {
+            for message in [WM_RBUTTONDOWN, WM_RBUTTONUP] {
+                app.mouse(&MSG { hwnd: app.h, message, ..zeroed() }, b.x + b.w / 2, b.y + b.h / 2)?;
+            }
+            Ok(())
+        })?;
+        assert_ok(paste() == "单击编辑原文", "复制正文失败")?;
+        app.open(Page::Texts)?;
+        writeln!(report, "通过 隔离剪贴板单击编辑、两档立即复制偏好、Ctrl+Enter、等待双击间隔和主动复制正文")?;
         app.save_text(Some(&id), "两行文字\r\n剪贴板编辑".into(), true)?;
         assert_ok(app.s.rack().locate(&Item::Note(id)).is_some(), "编辑后挂架引用丢失")?;
         assert_ok(paste() == "两行文字\r\n剪贴板编辑", "保存并复制后多行文本不匹配")?;
@@ -920,7 +963,10 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         assert_ok(app.ocr_task.is_none() && app.s.texts.is_empty(), "单图取消改变了历史")?;
         return writeln!(report, "通过 本机 OCR 中文、数字、多行文字、带空格路径、双关键词检索和单图取消");
     }
-    if let Some(path) = std::env::args_os().nth(2).filter(|v| !stress && v != "--panel-test" && v != "--plus-test") {
+    if let Some(path) = std::env::args_os()
+        .nth(2)
+        .filter(|v| !stress && v != "--panel-test" && v != "--plus-test" && v != "--note-test")
+    {
         if path == "--upgrade-test" {
             // 测试子进程只接收自己隐藏窗口的消息。安装器异常退出时也能超时结束。
             fs::write(root.join("window-id"), (app.h as usize).to_string())?;
@@ -1015,6 +1061,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     app.save()?;
     if stress {
         return stability(&mut app, &mut report);
+    }
+    if std::env::args_os().nth(2).is_some_and(|v| v == "--note-test") {
+        return plus::quick_notes(&mut app, &mut report);
     }
     if std::env::args_os().nth(2).is_some_and(|v| v == "--plus-test") {
         return plus::run(&mut app, &mut report);
@@ -2954,21 +3003,21 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
         "通过 行内中文搜索、收藏置顶与筛选、Shift 区间多选、预览过期结果保护、滚轮换图、操作栏显隐和截图操作卡"
     )
 }
+fn resources() -> io::Result<[u32; 3]> {
+    unsafe {
+        let proc = GetCurrentProcess();
+        let mut handles = 0;
+        if GetProcessHandleCount(proc, &mut handles) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let gdi = GetGuiResources(proc, GR_GDIOBJECTS);
+        let user = GetGuiResources(proc, GR_USEROBJECTS);
+        assert_ok(gdi > 0 && user > 0, "图形资源采样失败")?;
+        Ok([gdi, user, handles])
+    }
+}
 /// 在隔离桌面反复创建和销毁贴图窗口，系统第一次加载字体等资源计入预热。
 fn stability(app: &mut App, report: &mut fs::File) -> io::Result<()> {
-    fn resources() -> io::Result<[u32; 3]> {
-        unsafe {
-            let proc = GetCurrentProcess();
-            let mut handles = 0;
-            if GetProcessHandleCount(proc, &mut handles) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let gdi = GetGuiResources(proc, GR_GDIOBJECTS);
-            let user = GetGuiResources(proc, GR_USEROBJECTS);
-            assert_ok(gdi > 0 && user > 0, "图形资源采样失败")?;
-            Ok([gdi, user, handles])
-        }
-    }
     let start = Instant::now();
     let mut baseline = [0; 3];
     let mut committed = 0;

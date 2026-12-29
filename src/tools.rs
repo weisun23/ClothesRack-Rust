@@ -443,9 +443,9 @@ impl App {
     }
 }
 // 独立普通窗口承载原生编辑框。窗口过程只管理绘制资源与系统消息，不直接借用 App。
-const REDRAW: u32 = WM_APP + 101;
-const EDITED: u32 = WM_APP + 102;
-const CLOSE: u32 = WM_APP + 103;
+pub(super) const REDRAW: u32 = WM_APP + 101;
+pub(super) const EDITED: u32 = WM_APP + 102;
+pub(super) const CLOSE: u32 = WM_APP + 103;
 const RUN: usize = 101;
 const DONE: usize = 102;
 const TICK: usize = 103;
@@ -459,9 +459,9 @@ const REPLACE: usize = 5;
 const FIND: usize = 6;
 const NUMBER: usize = 7;
 const COUNT: usize = 8;
-const SURFACE: *const u16 = w!("ClothesRack.Tools.Bitmap");
-const DARK: *const u16 = w!("ClothesRack.Tools.Dark");
-const WINDOW: *const u16 = w!("ClothesRack.Tools.Native");
+pub(super) const SURFACE: *const u16 = w!("ClothesRack.Tools.Bitmap");
+pub(super) const DARK: *const u16 = w!("ClothesRack.Tools.Dark");
+pub(super) const WINDOW: *const u16 = w!("ClothesRack.Tools.Native");
 const WM_PRINTCLIENT_LOCAL: u32 = 0x0318;
 const EM_SEL: u32 = 0xb1;
 const EM_LIMIT: u32 = 0xc5;
@@ -469,6 +469,13 @@ const EM_CUE: u32 = 0x1501;
 
 unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
+        // 随手记与工具箱共用普通窗口的绘制和原生输入，只有随手记在失焦时收起。
+        WM_ACTIVATE
+            if wp as u16 == WA_INACTIVE as u16 && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0 =>
+        {
+            PostMessageW(h, PANEL_DEACTIVATED, 0, lp);
+            DefWindowProcW(h, msg, wp, lp)
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT | WM_PRINTCLIENT_LOCAL => {
             let mut paint: PAINTSTRUCT = zeroed();
@@ -513,7 +520,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: usize, lp: isize) -> 
             PostMessageW(h, REDRAW, 0, 0);
             0
         }
-        WM_GETMINMAXINFO => {
+        WM_GETMINMAXINFO if GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0 => {
             let min = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(h).max(96) as f32 / 96.;
             let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..zeroed() };
@@ -845,14 +852,14 @@ fn manual(id: usize) -> bool {
     matches!(id, 2..=4 | 27 | 30 | 52 | 53 | 55 | 56 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 91..=100 | 104..=114 | 117 | 119..=121 | 128)
 }
 
-fn get_text(h: HWND) -> String {
+pub(super) fn get_text(h: HWND) -> String {
     unsafe {
         let mut data = vec![0u16; GetWindowTextLengthW(h).max(0) as usize + 1];
         let len = GetWindowTextW(h, data.as_mut_ptr(), data.len() as i32);
         String::from_utf16_lossy(&data[..len.max(0) as usize]).replace("\r\n", "\n").replace('\r', "\n")
     }
 }
-fn set_text(h: HWND, text: &str) {
+pub(super) fn set_text(h: HWND, text: &str) {
     let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
     unsafe {
         SetWindowTextW(h, wide(&text).as_ptr());
@@ -904,25 +911,33 @@ fn saved_bounds([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
     Some(RECT { left, top, right: left + width, bottom: top + height })
 }
 
+/// 便签和工具窗都用这套消息过程承载多行输入框，复用字号、深色和输入事件。
+pub(super) fn register_editor(icon: HICON) -> io::Result<HINSTANCE> {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let app_icon = LoadIconW(instance, 1 as _);
+        let class = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: if app_icon.is_null() { icon } else { app_icon },
+            lpszClassName: WINDOW,
+            ..zeroed()
+        };
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(instance)
+    }
+}
+
 impl Toolbox {
     fn new(icon: HICON, s: &State, separate: bool) -> io::Result<Self> {
         let (work, dpi) = monitor(true);
         let (width, height) = (work.w * 9 / 10, work.h * 9 / 10);
         unsafe {
-            let instance = GetModuleHandleW(null());
-            let app_icon = LoadIconW(instance, 1 as _);
-            let class = WNDCLASSW {
-                style: CS_DBLCLKS,
-                lpfnWndProc: Some(procedure),
-                hInstance: instance,
-                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hIcon: if app_icon.is_null() { icon } else { app_icon },
-                lpszClassName: WINDOW,
-                ..zeroed()
-            };
-            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                return Err(io::Error::last_os_error());
-            }
+            let instance = register_editor(icon)?;
             let h = CreateWindowExW(
                 WS_EX_APPWINDOW | WS_EX_ACCEPTFILES,
                 WINDOW,
@@ -5085,33 +5100,37 @@ impl Toolbox {
     }
 }
 
-/// 在隔离桌面直接打印窗体和可见原生编辑框，导出的是工具箱实际客户区，未采集用户桌面。
+/// 隔离桌面直接打印客户区及原生输入框，始终不采集用户桌面。
+pub(super) fn snapshot_edits(h: HWND, frame: &Canvas, fields: &[HWND], path: &Path) -> io::Result<()> {
+    let mut shot = Canvas::new(frame.w, frame.h)?;
+    let dc = shot.screen_dc();
+    unsafe {
+        SendMessageW(h, WM_PRINTCLIENT_LOCAL, dc as usize, 4);
+        let mut origin = POINT { x: 0, y: 0 };
+        ClientToScreen(h, &mut origin);
+        for &edit in fields {
+            if IsWindowVisible(edit) == 0 {
+                continue;
+            }
+            let r = pos(edit).shifted(-origin.x, -origin.y);
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h);
+            SetViewportOrgEx(dc, r.x, r.y, null_mut());
+            SendMessageW(edit, WM_PRINT, dc as usize, 2 | 4 | 8 | 16);
+            RestoreDC(dc, saved);
+        }
+        GdiFlush();
+    }
+    for p in shot.data() {
+        *p |= 0xff000000
+    }
+    shot.save(path)
+}
+
 impl Toolbox {
     pub(super) fn snapshot(&self, path: &Path) -> io::Result<()> {
         let frame = self.frame.as_ref().ok_or_else(|| io::Error::other("工具箱尚未绘制"))?;
-        let mut shot = Canvas::new(frame.w, frame.h)?;
-        let dc = shot.screen_dc();
-        unsafe {
-            SendMessageW(self.h, WM_PRINTCLIENT_LOCAL, dc as usize, 4);
-            let mut origin = POINT { x: 0, y: 0 };
-            ClientToScreen(self.h, &mut origin);
-            for &edit in &self.edit {
-                if IsWindowVisible(edit) == 0 {
-                    continue;
-                }
-                let r = pos(edit).shifted(-origin.x, -origin.y);
-                let saved = SaveDC(dc);
-                IntersectClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h);
-                SetViewportOrgEx(dc, r.x, r.y, null_mut());
-                SendMessageW(edit, WM_PRINT, dc as usize, 2 | 4 | 8 | 16);
-                RestoreDC(dc, saved);
-            }
-            GdiFlush();
-        }
-        for p in shot.data() {
-            *p |= 0xff000000
-        }
-        shot.save(path)
+        snapshot_edits(self.h, frame, &self.edit, path)
     }
     pub(super) fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.h) != 0 }

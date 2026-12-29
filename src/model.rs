@@ -624,6 +624,8 @@ pub struct State {
     pub launcher_key: (u32, u32),
     pub flow_key: (u32, u32),
     pub recording_key: (u32, u32),
+    /// 单独存放，避免扩展旧版快捷键定长数组后无法读取原有配置。
+    pub quick_note_key: (u32, u32),
     /// 主动保存的工具组合只记录名称和步骤，不携带当次处理的文件与正文。
     pub recipes: Vec<(String, String)>,
     /// 图片筛选、分月与列表统一使用加入日期，允许改回文件修改日期。
@@ -787,6 +789,7 @@ impl Default for State {
             launcher_key: (0, 0),
             flow_key: (0, 0),
             recording_key: (0, 0),
+            quick_note_key: (78, 3),
             recipes: vec![],
             use_file_date: false,
             tool_recovery: false,
@@ -827,7 +830,7 @@ impl Default for State {
         }
     }
 }
-pub const SHORTCUTS: [(&str, usize); 24] = [
+pub const SHORTCUTS: [(&str, usize); 25] = [
     ("展开挂架", 14),
     ("区域截图", 1),
     ("搜索全部", 13),
@@ -852,6 +855,7 @@ pub const SHORTCUTS: [(&str, usize); 24] = [
     ("快捷启动", 21),
     ("工具组合", 22),
     ("屏幕录制", 23),
+    ("随手记", 24),
 ];
 impl State {
     /// 冬季跨年，无效月份不改变当前外观。
@@ -972,6 +976,7 @@ impl State {
             21 => self.launcher_key,
             22 => self.flow_key,
             23 => self.recording_key,
+            24 => self.quick_note_key,
             _ => self.extra_keys[index - 2],
         }
     }
@@ -987,7 +992,17 @@ impl State {
             21 => self.launcher_key = binding,
             22 => self.flow_key = binding,
             23 => self.recording_key = binding,
+            24 => self.quick_note_key = binding,
             _ => self.extra_keys[index - 2] = binding,
+        }
+    }
+    /// 旧版可能已经把 Ctrl+Alt+N 分给其他操作或场景，新增入口不得抢占。
+    pub fn reserve_note_key(&mut self) {
+        let binding = self.quick_note_key;
+        if binding.0 != 0
+            && ((0..24).any(|i| self.hotkey(i) == binding) || self.scenes.iter().any(|s| s.trigger_key == binding))
+        {
+            self.quick_note_key = (0, 0);
         }
     }
     pub fn spacing(&self) -> (i32, i32) {
@@ -1015,6 +1030,21 @@ impl State {
         } else {
             format!("专注剩余 {} 分钟", remaining.div_ceil(60000))
         }
+    }
+    /// 编辑器和随手记共同校验正文。修改已有内容保留编号、创建时间和所有挂载引用。
+    pub fn write_note(&mut self, id: Option<&str>, text: String) -> io::Result<String> {
+        if text.trim().is_empty() || text.len() > 4_000_000 {
+            return Err(io::Error::other("文字不能为空或超过 400 万字节，原记录未修改"));
+        }
+        let Some(id) = id else {
+            return self.add_text(text).ok_or_else(|| io::Error::other("无法新建便签"));
+        };
+        if self.stickies.iter().any(|s| s.id == id) && (text.len() > 64000 || text.lines().count() > 3000) {
+            return Err(io::Error::other("桌面便签最多 64 KB、3000 行。可关闭桌面便签后继续编辑原记录。"));
+        }
+        let note = self.texts.iter_mut().find(|n| n.id == id).ok_or_else(|| io::Error::other("原便签已不存在"))?;
+        note.content = text;
+        Ok(note.id.clone())
     }
     pub fn add_text(&mut self, s: String) -> Option<String> {
         if s.trim().is_empty() || s.len() > 4_000_000 {
@@ -1567,6 +1597,7 @@ impl State {
         }
         let body = fs::read_to_string(path)?;
         let json: serde_json::Value = serde_json::from_str(body.trim_start_matches('\u{feff}'))?;
+        let legacy_keys = json.get("quick_note_key").is_none();
         let mut state = if import && json["Ropes"].is_array() {
             Self::legacy(&json)?
         } else {
@@ -1622,6 +1653,9 @@ impl State {
             for (i, scene) in state.scenes.iter_mut().enumerate() {
                 scene.id = base + i as u64
             }
+        }
+        if legacy_keys {
+            state.reserve_note_key();
         }
         state.validate()?;
         Ok(state)
@@ -1995,6 +2029,7 @@ impl State {
             launcher_key,
             flow_key,
             recording_key,
+            quick_note_key,
             use_file_date,
             accent,
             theme_link,
@@ -2030,6 +2065,9 @@ impl State {
             }
         }
         let mut next: Self = serde_json::from_value(config)?;
+        if !input.contains_key("quick_note_key") && next.quick_note_key == (78, 3) {
+            next.reserve_note_key();
+        }
         next.validate()?;
         let mut assigned = HashSet::new();
         for i in 0..SHORTCUTS.len() {
@@ -2253,6 +2291,34 @@ mod tests {
         assert!(s.rack().bundles.is_empty() && s.rack().locate(&b).is_some());
         fs::remove_file(file).unwrap()
     }
+    #[test]
+    fn quick_note_key_keeps_legacy_bindings_and_explicit_clear() {
+        let mut s = State::default();
+        assert_eq!(SHORTCUTS.last(), Some(&("随手记", 24)));
+        assert_eq!(s.hotkey(24), (78, 3));
+        let mut old = s.preferences();
+        old.as_object_mut().unwrap().remove("quick_note_key");
+        old["find_key"] = serde_json::json!([78, 3]);
+        let restored = s.with_preferences(old).unwrap();
+        assert_eq!(restored.hotkey(19), (78, 3));
+        assert_eq!(restored.hotkey(24), (0, 0));
+        s.set_hotkey(24, (0, 0));
+        let cleared = State::default().with_preferences(s.preferences()).unwrap();
+        assert_eq!(cleared.hotkey(24), (0, 0));
+        s.rack_mut().trigger_key = (78, 3);
+        let mut previous = serde_json::to_value(&s).unwrap();
+        previous.as_object_mut().unwrap().remove("quick_note_key");
+        let file = std::env::temp_dir().join(format!("ClothesRack-old-keys-{}-{}.json", std::process::id(), now()));
+        fs::write(&file, serde_json::to_vec(&previous).unwrap()).unwrap();
+        let restored = State::read(&file, false).unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(restored.rack().trigger_key, (78, 3));
+        assert_eq!(restored.hotkey(24), (0, 0));
+        let mut conflict = s.preferences();
+        conflict["quick_note_key"] = serde_json::json!([78, 3]);
+        assert!(s.with_preferences(conflict).is_err());
+    }
+
     #[test]
     fn migrate_toolbar_only_once_and_restore_all_bindings() {
         let mut state = State { toolbar: (0..13).collect(), ..State::default() };
