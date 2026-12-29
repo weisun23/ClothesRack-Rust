@@ -311,25 +311,13 @@ CRBytes cr_pdf(const char *s, size_t page, size_t *count) {
         return bytes;
     }
 }
-// NSWorkspace 返回的 NSImage 可能懒加载系统图标及外观。只在主线程访问它，交给后台的只有独立像素数据。
-static NSData *CRFileIcon(NSString *name) {
-    NSImage *image = [NSWorkspace.sharedWorkspace iconForFile:name];
-    NSRect r = NSMakeRect(0, 0, 128, 128);
-    return CRImageData([image CGImageForProposedRect:&r context:nil hints:nil], 0, 100);
-}
+// NSWorkspace 支持在后台查询文件图标。只把此线程持有的副本转成像素，不占用主队列。
 CRBytes cr_icon(const char *path) {
     @autoreleasepool {
-        NSString *name = CRString(path);
-        if (NSThread.isMainThread) return CRData(CRFileIcon(name));
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block NSData *data;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            data = CRFileIcon(name);
-            dispatch_semaphore_signal(done);
-        });
-        // 弹出模态框及应用退出时主循环可能暂停，绝不让图标任务无限等主线程。
-        if (!CRCallOnMainAndWait(done, 2)) return (CRBytes){0};
-        return CRData(data);
+        NSImage *image = [[NSWorkspace.sharedWorkspace iconForFile:CRString(path)] copy];
+        NSRect r = NSMakeRect(0, 0, 128, 128);
+        CGImageRef cg = [image CGImageForProposedRect:&r context:nil hints:nil];
+        return CRData(CRImageData(cg, 0, 100));
     }
 }
 CRBytes cr_cursor(int32_t *x, int32_t *y) {

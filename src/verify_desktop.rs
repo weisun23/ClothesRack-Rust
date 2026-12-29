@@ -270,14 +270,22 @@ fn verify_organize(app: &mut App, root: &Path, report: &mut fs::File) -> io::Res
     let state = app.s.clone();
     let row_event =
         |app: &mut App, message, x, y| app.mouse(&MSG { hwnd: app.h, message, ..unsafe { zeroed() } }, x, y);
-    let y = model::height(app.s.theme, 0, 0.5, 0.5, 0., app.s.spacing()) as i32;
-    let center = (app.area.w as f32 / app.dpi / 2.) as i32;
+    // 选择一段没有被夹子和缩略图覆盖的实体绳，避免不同屏幕宽度碰巧命中挂件。
+    let w = (app.area.w as f32 / app.dpi) as i32;
+    let (center, y) = (w / 4..w * 3 / 4)
+        .find_map(|x| {
+            let y = model::height(app.s.theme, 0, x as f32 / w as f32, 0.5, 0., app.s.spacing()) as i32;
+            (hit(&app.ui.hits, x, y) == Act::None && app.ui.row_at(&app.s, x, y, w) == Some(0)).then_some((x, y))
+        })
+        .ok_or_else(|| io::Error::other("缺少可点击的锁定杆线"))?;
     row_event(app, WM_LBUTTONDOWN, center, y)?;
     assert_ok(!app.pulling, "已锁定杆仍在下拉")?;
     row_event(app, WM_LBUTTONUP, center, y + 202)?;
+    assert_ok(app.ui.page == Page::Rack && app.s == state, "锁定杆拖回导致挂架收起或内容变化")?;
     let target_y = 15 + 2 * app.s.rod_gap;
     row_event(app, WM_LBUTTONDOWN, 45, 15)?;
     row_event(app, WM_MOUSEMOVE, 45, target_y)?;
+    assert_ok(app.ui.row_drag == Some((0, Some(2))), "排序起点或落点未命中")?;
     app.key(27)?;
     assert_ok(app.s == state && app.ui.row_drag.is_none() && app.down.is_none(), "取消排序修改了杆顺序")?;
     row_event(app, WM_LBUTTONDOWN, 45, 15)?;

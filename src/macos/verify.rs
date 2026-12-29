@@ -2,6 +2,7 @@
 use super::*;
 use std::io::Write;
 extern "C" {
+    fn cr_verify_status(click: bool, regular: bool) -> bool;
     fn cr_memory(resident: *mut usize, private: *mut usize);
 }
 pub(super) fn memory() -> (usize, usize) {
@@ -28,7 +29,7 @@ fn settle_thumbs(app: &mut App) -> io::Result<()> {
     settle_dates(app)?;
     let start = Instant::now();
     while app.decoding.is_some() && start.elapsed() < Duration::from_secs(12) {
-        // 文件图标由 AppKit 主队列生成，等待时继续派发窗口消息。
+        // 等待时继续分发事件，覆盖生产窗口切换及后台返回的真实顺序。
         pump(app, 8)?;
         app.accept_thumbs()?
     }
@@ -57,11 +58,19 @@ fn wait_for_panel_state(app: &mut App, minimized: bool) -> io::Result<()> {
         let iconic = unsafe { IsIconic(app.h) } != 0;
         let preview = app.theme_rack.map(|h| unsafe { IsWindowVisible(h) } != 0);
         if app.panel_minimized == minimized && iconic == minimized && preview != Some(minimized) {
-            return Ok(());
+            // 系统动画刚进入目标状态时仍可能有待派发的焦点消息，再验证一次稳定后的实际窗口。
+            pump(app, 160)?;
+            if app.panel_minimized == minimized
+                && (unsafe { IsIconic(app.h) } != 0) == minimized
+                && app.theme_rack.is_none_or(|h| (unsafe { IsWindowVisible(h) } != 0) != minimized)
+            {
+                return Ok(());
+            }
         }
         if Instant::now() >= until {
             return Err(io::Error::other(format!(
-                "面板切换超时 预期最小化={minimized} 系统={iconic} 通知={} 挂架={preview:?} 活动={}",
+                "面板切换超时 页面={:?} 预期最小化={minimized} 系统={iconic} 通知={} 挂架={preview:?} 活动={}",
+                app.ui.page,
                 app.panel_minimized,
                 app.panel_active()
             )));
@@ -116,6 +125,31 @@ pub fn run() -> io::Result<()> {
             release.digest = "0".repeat(64);
             assert_ok(update::validate(&path, &release).is_err(), "更新器未拒绝错误摘要")?;
             return writeln!(report, "通过 磁盘映像离线校验、应用标识、版本、代码签名及错误摘要拦截");
+        }
+        Some("--shell-test") => {
+            // 只操作本进程的菜单栏按钮，禁止真实按键、剪贴板监听、截图及登录项注册。
+            assert_ok(tray(app.h, ico, true), "没有创建菜单栏图标")?;
+            assert_ok(unsafe { cr_verify_status(true, false) }, "后台启动的菜单栏入口或 Dock 状态异常")?;
+            pump(&mut app, 400)?;
+            assert_ok(app.ui.page == Page::Rack && unsafe { IsWindowVisible(app.h) != 0 }, "点击菜单栏未展开挂架")?;
+            let h = app.h;
+            native::verify_menu(h, || app.tray_menu())?;
+            assert_ok(app.ui.page == Page::Hidden, "菜单收起挂架未生效")?;
+            app.command(12)?;
+            pump(&mut app, 500)?;
+            assert_ok(
+                unsafe { cr_verify_status(false, true) } && native::panel_status(app.h, true),
+                "打开设置未进入 Dock",
+            )?;
+            app.open(Page::Tools)?;
+            app.close();
+            pump(&mut app, 300)?;
+            assert_ok(unsafe { cr_verify_status(false, true) }, "工具箱仍在时 Dock 图标消失")?;
+            app.toolbox.take();
+            pump(&mut app, 300)?;
+            assert_ok(unsafe { cr_verify_status(false, false) }, "普通窗口全关后 Dock 图标未收起")?;
+            assert_ok(tray(app.h, ico, false), "菜单栏图标卸载失败")?;
+            return writeln!(report, "通过 菜单栏图标、单击与原生菜单、设置和工具箱共同维护 Dock 入口");
         }
         Some("--clipboard-test") => {
             app.save()?;

@@ -192,6 +192,7 @@ void cr_counts(uint32_t *a, uint32_t *b);
 bool cr_verify_color_key(void *h, bool shift);
 bool cr_verify_key(void *h, size_t key, bool command);
 void cr_select_first(void *h);
+bool cr_verify_status(bool click, bool regular);
 bool cr_verify_cancel(void);
 bool cr_verify_pin_menu(void *menu);
 bool cr_verify_delivery(void *win, const uint8_t *json, size_t n, int32_t x, int32_t y, bool commit);

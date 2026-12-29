@@ -50,6 +50,7 @@ cargo check --locked --no-default-features --bin ClothesRack --tests --target x8
 
 | 组别 | 覆盖内容 |
 | --- | --- |
+| shell | 菜单栏图标与点击、后台启动、设置和工具箱的 Dock 入口 |
 | workspace | 主题、挂点、文件预览、设置、提醒、挂回、导出和迁移 |
 | tools | 工具箱窗口和草稿、目录与模式命中、文本和图片处理、本机回环传输 |
 | record | 桌面便签、演示、合成视频与静音音轨、多段裁剪和遮挡 |

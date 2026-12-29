@@ -755,7 +755,7 @@ impl Drop for App {
             let _ = job.join();
         }
         if let Some(job) = self.decoding.take() {
-            // macOS 文件图标需要由主队列绘制。退出时只读的缩略图任务独立拥有路径和像素，不能互相等待。
+            // Mac 文件图标依赖系统服务。只读任务独立拥有路径和像素，退出时不等待可能延迟返回的服务。
             #[cfg(target_os = "macos")]
             if job.is_finished() {
                 let _ = job.join();
@@ -11586,8 +11586,11 @@ impl App {
                 let w = (self.area.w as f32 / self.dpi) as i32;
                 if page == Page::Rack && a == Act::None {
                     if let Some(i) = self.ui.row_at(&self.s, x, y, w) {
+                        // 锁定的挂杆仍有实体，拖过空白松手不应被当成点击挂架外部。
+                        if self.s.rack().rods[i].pull_locked {
+                            return Ok(());
+                        }
                         if !self.s.rack().rods[i].collapsed
-                            && !self.s.rack().rods[i].pull_locked
                             && !self.s.rack().rods[i].items.is_empty()
                             && self.ui.rack_selection.is_empty()
                             && (!self.s.rack_focus || self.ui.row == i)

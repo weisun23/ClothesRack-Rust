@@ -13,6 +13,8 @@ static void *capture;
 static NSMutableDictionary<NSValue *, id> *handles;
 static NSMutableArray<NSValue *> *pending;
 static NSStatusItem *statusItem;
+// 只在菜单栏专项验收中从后台启动，覆盖首次展开和最后一个普通窗口关闭时的 Dock 切换。
+static BOOL testingShell;
 static id outsideObserver;
 static NSString *lockName;
 static int instanceLock = -1;
@@ -353,8 +355,10 @@ bool cr_start(bool verify) {
     if (!NSThread.isMainThread) return false;
     CRDrainMenuPool();
     CRTesting = verify;
+    testingShell = verify && [NSProcessInfo.processInfo.arguments containsObject:@"--shell-test"];
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:verify ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory];
+    [NSApp setActivationPolicy:verify && !testingShell ? NSApplicationActivationPolicyRegular
+                                                       : NSApplicationActivationPolicyAccessory];
     receiver = [CRDelegate new];
     NSApp.delegate = receiver;
     pending = [NSMutableArray array];
@@ -378,7 +382,7 @@ bool cr_status(void *h, bool add) {
         [NSStatusBar.systemStatusBar removeStatusItem:statusItem];
         statusItem = nil;
     }
-    if (!add || CRTesting) return true;
+    if (!add || (CRTesting && !testingShell)) return true;
     statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     NSImage *image = [NSImage imageWithSystemSymbolName:@"hanger" accessibilityDescription:@"晾衣架"];
     if (!image) image = [NSImage imageWithSystemSymbolName:@"photo.on.rectangle" accessibilityDescription:@"晾衣架"];
@@ -389,7 +393,17 @@ bool cr_status(void *h, bool add) {
     [button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp | NSEventMaskOtherMouseUp];
     button.target = receiver;
     button.action = @selector(statusAction:);
-    return button != nil;
+    return button != nil && image != nil && CRMainWindow == h;
+}
+bool cr_verify_status(bool click, bool regular) {
+    if (!testingShell || !statusItem || !statusItem.button.image || statusItem.button.target != receiver ||
+        statusItem.button.action != @selector(statusAction:))
+        return false;
+    NSApplicationActivationPolicy policy =
+        regular ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
+    if (NSApp.activationPolicy != policy) return false;
+    if (click) [statusItem.button performClick:nil];
+    return true;
 }
 void cr_shot(void *h, bool on) {
     if (outsideObserver) {
@@ -737,7 +751,7 @@ static intptr_t Pack(int x, int y) {
 }
 @end
 static void UpdateDock(void) {
-    BOOL active = CRTesting;
+    BOOL active = CRTesting && !testingShell;
     for (id item in handles.objectEnumerator) {
         if (![item isKindOfClass:CRPanel.class]) continue;
         CRPanel *p = item;
@@ -865,7 +879,7 @@ void cr_show(void *h, int32_t mode) {
         CRActivate(p);
     }
     // 设置和挂架复用一扇无边框主窗，直接 orderFront 也可能结束最小化。
-    if (p.taskbar && !p.miniaturized) cr_send(h, CRSize, 0, 0);
+    if (p.taskbar && !p.miniaturized && !wasMinimized) cr_send(h, CRSize, 0, 0);
     RememberVisible(p);
 }
 

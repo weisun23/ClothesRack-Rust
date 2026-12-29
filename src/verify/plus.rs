@@ -1362,10 +1362,14 @@ fn visuals(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     }
     app.open(Page::Settings)?;
     app.action(Act::Minimize)?;
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, true)?;
     assert_ok(unsafe { IsIconic(app.h) != 0 }, "主面板无法最小化")?;
     unsafe {
         ShowWindow(app.h, SW_RESTORE);
     }
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, false)?;
     for tab in 0..desk::TABS.len() {
         app.preference_page(tab)?;
         assert_ok(app.area == area, "切换设置项后主窗口位置漂移")?;
