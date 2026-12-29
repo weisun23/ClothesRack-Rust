@@ -718,6 +718,10 @@ static intptr_t Pack(int x, int y) {
 - (void)windowDidChangeBackingProperties:(NSNotification *)n {
     if (self.kind) cr_send(CRHandle(self), CRRedraw, 0x2e0, 0);
 }
+- (void)windowWillMiniaturize:(NSNotification *)n {
+    // Dock 动画开始时立即收起材质预览，无需等待动画完成。
+    cr_send(CRHandle(self), CRSize, 1, 0);
+}
 - (void)windowDidMiniaturize:(NSNotification *)n {
     RememberVisible(self);
     cr_send(CRHandle(self), CRSize, 1, 0);

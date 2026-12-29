@@ -11,6 +11,7 @@ def run(app, folder, report):
     with tempfile.TemporaryDirectory(prefix="rack-test-") as temp:
         samples = Path(temp)
         for group in ("workspace", "tools", "record", "note", "plus", "capture", "history", "ocr", "clipboard", "panel"):
+            report.write(f"\n[{group}]\n")
             root = samples / group
             root.mkdir()
             print(f"正在验收 {group}", flush=True)
@@ -25,8 +26,12 @@ def run(app, folder, report):
                                        timeout=12, capture_output=True, check=False)
                         if sample.exists():
                             stack = sample.read_text(encoding="utf8", errors="replace").split("Call graph:")[-1]
-                            for line in stack.splitlines()[:45]:
-                                print(line.split("  [0x")[0][:210], flush=True)
+                            # 最内层才是阻塞调用。保留各线程的栈底，避免长 Rust 符号挡住系统等待点。
+                            stack = stack.split("Total number in stack")[0]
+                            for line in stack.splitlines()[:230]:
+                                frame = line.strip().lstrip("+ :!|").strip().split("  [0x")[0]
+                                if frame and not ("_R" in frame and len(frame) > 150):
+                                    print(frame[:190], flush=True)
                     except (OSError, subprocess.TimeoutExpired) as error:
                         print("采样失败", type(error).__name__, flush=True)
                     task.kill()

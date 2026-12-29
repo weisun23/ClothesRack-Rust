@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 先在宿主 Mac 运行测试与窗口验收，全部通过后才构建另一架构和磁盘映像。
 set -euo pipefail
+export COPYFILE_DISABLE=1
 cd "$(dirname "$0")/.."
 root="$PWD"
 output="$root/macos/out"
@@ -72,6 +73,7 @@ codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict --all-architectures --verbose=2 "$app"
 {
     echo "晾衣架 $version · macOS 14.0+ · 测试包"
+    echo "原生验收平台 $host"
     git rev-parse HEAD
     sw_vers
     xcodebuild -version
@@ -84,6 +86,8 @@ codesign --verify --strict --all-architectures --verbose=2 "$app"
 dmg="$work/out/ClothesRack-macOS.dmg"
 hdiutil create -volname "ClothesRack $version" -srcfolder "$stage" -fs HFS+ -format UDZO "$dmg"
 hdiutil verify "$dmg"
+mkdir "$work/update-test"
+(cd "$work/update-test"; "$bin" --verify --image-test "$dmg"; cat check-*/results.txt >>"$work/out/构建验证.txt")
 mount="$work/mount"
 mkdir "$mount"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg"

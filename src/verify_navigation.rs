@@ -180,7 +180,10 @@ fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> i
         #[cfg(target_os = "macos")]
         ShowWindow(app.h, SW_MINIMIZE);
     }
+    #[cfg(windows)]
     pump(app, 80)?;
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, true)?;
     assert_ok(
         unsafe { IsIconic(app.h) != 0 && IsWindowVisible(app.theme_rack.unwrap()) == 0 },
         "最小化后仍展示挂架预览",
@@ -191,7 +194,10 @@ fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> i
         #[cfg(target_os = "macos")]
         ShowWindow(app.h, SW_RESTORE);
     }
+    #[cfg(windows)]
     pump(app, 100)?;
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, false)?;
     assert_ok(
         pos(app.h) == panel && unsafe { IsWindowVisible(app.theme_rack.unwrap()) != 0 },
         "还原位置或材质预览错误",
@@ -204,7 +210,10 @@ fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> i
         #[cfg(target_os = "macos")]
         ShowWindow(app.h, SW_MINIMIZE);
     }
+    #[cfg(windows)]
     pump(app, 60)?;
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, true)?;
     let sample = Canvas::new(90, 60)?;
     let added = records::save_picture(root, &sample)?;
     app.s.collect(added.clone(), true, false);
@@ -215,7 +224,10 @@ fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> i
         #[cfg(target_os = "macos")]
         ShowWindow(app.h, SW_RESTORE);
     }
+    #[cfg(windows)]
     pump(app, 100)?;
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, false)?;
     settle_thumbs(app)?;
     assert_ok(pos(app.h) == panel && app.ui.visible_images.contains(&added), "最小化期间的新截图未在还原后显示")?;
     unsafe {
@@ -224,7 +236,10 @@ fn verify_search_storage(app: &mut App, root: &Path, report: &mut fs::File) -> i
         #[cfg(target_os = "macos")]
         ShowWindow(app.h, SW_MINIMIZE);
     }
+    #[cfg(windows)]
     pump(app, 60)?;
+    #[cfg(target_os = "macos")]
+    wait_for_panel_state(app, true)?;
     app.open(Page::Rack)?;
     assert_ok(unsafe { IsIconic(app.h) == 0 && IsWindowVisible(app.h) != 0 }, "从最小化窗口切换到挂架后仍最小化")?;
     #[cfg(windows)]

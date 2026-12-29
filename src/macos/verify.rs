@@ -28,7 +28,8 @@ fn settle_thumbs(app: &mut App) -> io::Result<()> {
     settle_dates(app)?;
     let start = Instant::now();
     while app.decoding.is_some() && start.elapsed() < Duration::from_secs(12) {
-        std::thread::sleep(Duration::from_millis(8));
+        // 文件图标由 AppKit 主队列生成，等待时继续派发窗口消息。
+        pump(app, 8)?;
         app.accept_thumbs()?
     }
     assert_ok(app.decoding.is_none() && app.ui.unreadable.is_empty(), "缩略图解码超时或失败")
@@ -49,6 +50,25 @@ fn resources() -> io::Result<[u32; 3]> {
 }
 include!("../verify_workspace.rs");
 include!("../verify_capture.rs");
+/// Dock 动画长度取决于机器和系统设置。必须收到窗口通知并确认原生状态，不能只等固定时长。
+fn wait_for_panel_state(app: &mut App, minimized: bool) -> io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let iconic = unsafe { IsIconic(app.h) } != 0;
+        let preview = app.theme_rack.map(|h| unsafe { IsWindowVisible(h) } != 0);
+        if app.panel_minimized == minimized && iconic == minimized && preview != Some(minimized) {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(io::Error::other(format!(
+                "面板切换超时 预期最小化={minimized} 系统={iconic} 通知={} 挂架={preview:?} 活动={}",
+                app.panel_minimized,
+                app.panel_active()
+            )));
+        }
+        pump(app, 24)?;
+    }
+}
 include!("../verify_navigation.rs");
 pub fn run() -> io::Result<()> {
     let _rt = paint::Runtime::start()?;
@@ -68,6 +88,22 @@ pub fn run() -> io::Result<()> {
     app.s.shortcuts = false;
     writeln!(report, "macOS · {} · 合成数据原生窗口验收", std::env::consts::ARCH)?;
     match std::env::args().nth(2).as_deref() {
+        Some("--image-test") => {
+            // 只检查 CI 刚生成的测试包，不发起网络连接，也不打开 Finder 或安装应用。
+            let path = std::env::args_os().nth(3).map(PathBuf::from).ok_or_else(|| io::Error::other("未指定 DMG"))?;
+            let bytes = fs::read(&path)?;
+            let mut release = update::Release {
+                tag: format!("v{}", env!("CARGO_PKG_VERSION")),
+                size: bytes.len() as u64,
+                digest: update::digest(&bytes)?,
+                notes: String::new(),
+            };
+            drop(bytes);
+            update::validate(&path, &release)?;
+            release.digest = "0".repeat(64);
+            assert_ok(update::validate(&path, &release).is_err(), "更新器未拒绝错误摘要")?;
+            return writeln!(report, "通过 磁盘映像离线校验、应用标识、版本、代码签名及错误摘要拦截");
+        }
         Some("--clipboard-test") => {
             app.save()?;
             let mut source = Canvas::new(800, 600)?;

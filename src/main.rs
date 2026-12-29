@@ -755,6 +755,12 @@ impl Drop for App {
             let _ = job.join();
         }
         if let Some(job) = self.decoding.take() {
+            // macOS 文件图标需要由主队列绘制。退出时只读的缩略图任务独立拥有路径和像素，不能互相等待。
+            #[cfg(target_os = "macos")]
+            if job.is_finished() {
+                let _ = job.join();
+            }
+            #[cfg(windows)]
             let _ = job.join();
         }
         unsafe {
@@ -3372,7 +3378,10 @@ impl App {
     /// 搜索框和挂架参数输入框由主窗拥有，编辑时仍视为面板活动。
     fn panel_active(&self) -> bool {
         let active = unsafe { GetActiveWindow() };
-        unsafe { IsIconic(self.h) == 0 && (active == self.h || self.search_field.is_some_and(|(h, _)| h == active)) }
+        !self.panel_minimized
+            && unsafe {
+                IsIconic(self.h) == 0 && (active == self.h || self.search_field.is_some_and(|(h, _)| h == active))
+            }
     }
     /// 定时器触发时复核实际命中行，避免滚轮或快速经过时弹出前一个目标。
     fn list_hover(&mut self, x: i32, y: i32) -> io::Result<()> {
@@ -8209,9 +8218,13 @@ impl App {
         }
         match result {
             Ok(Current) => {
-                self.ui.update_status = format!("当前已是最新正式版  {}", env!("CARGO_PKG_VERSION"));
+                #[cfg(windows)]
+                let (title, tip) = ("当前已是最新正式版", "已是最新版本");
+                #[cfg(target_os = "macos")]
+                let (title, tip) = ("未发现更新的 Mac 正式包", "暂无更高版本的 Mac 安装包");
+                self.ui.update_status = format!("{title}  {}", env!("CARGO_PKG_VERSION"));
                 if manual {
-                    self.flash("已是最新版本")
+                    self.flash(tip)
                 }
             }
             Ok(Found(r)) => {

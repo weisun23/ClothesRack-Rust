@@ -5787,7 +5787,7 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
     click(app, Action::Back)?;
     writeln!(
         report,
-        "通过 文件读取、HDROP 拖入、限制长边、旋转、无损 WebP 回读、禁止覆盖、摘要校验、抽签结果留存和分栏拖动"
+        "通过 文件读取、窗口接收文件、限制长边、旋转、无损 WebP 回读、禁止覆盖、摘要校验、抽签结果留存和分栏拖动"
     )?;
 
     // 真实窗口、原生编辑框和后台任务联动。仅在临时目录写入显式启用的合成恢复样本。
