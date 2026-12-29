@@ -165,6 +165,15 @@ pub(super) fn choose_first(h: HWND, open: impl FnOnce() -> io::Result<()>) -> io
     result
 }
 
+/// 组合客户区坐标与 MSG.pt 验证随手记的移动与缩放，不移动系统指针。
+pub(super) fn note_mouse(app: &mut App, message: u32, sx: i32, sy: i32) -> io::Result<()> {
+    let q = app.composer.as_ref().ok_or_else(|| io::Error::other("定位期间随手记消失"))?;
+    let frame = pos(q.h);
+    let lp = ((sx - frame.x) as u16 as u32) | (((sy - frame.y) as u16 as u32) << 16);
+    let msg = MSG { hwnd: q.h, message, lParam: lp as isize, pt: POINT { x: sx, y: sy }, ..unsafe { zeroed() } };
+    assert_ok(app.event(&msg)?, "随手记未接收鼠标消息")
+}
+
 /// 原生编辑框、鼠标和键盘共用正式消息路径，避免把点击编辑退化成延迟复制。
 pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     let rack_click = |app: &mut App, a: Act| -> io::Result<()> {
@@ -277,14 +286,6 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     assert_ok(tools::get_text(edit) == "周五下午三点\n" && app.s.texts.len() == old_len, "Enter 未换行或误提交")?;
     input(app, sample)?;
     save_view(app, "随手记")?;
-    // 使用窗口客户区与 MSG.pt 组合模拟真实捕获，不移动桌面上的系统指针。
-    let title_mouse = |app: &mut App, message: u32, sx: i32, sy: i32| -> io::Result<()> {
-        let q = app.composer.as_ref().ok_or_else(|| io::Error::other("定位期间随手记消失"))?;
-        let frame = pos(q.h);
-        let lp = ((sx - frame.x) as u16 as u32) | (((sy - frame.y) as u16 as u32) << 16);
-        let msg = MSG { hwnd: q.h, message, lParam: lp as isize, pt: POINT { x: sx, y: sy }, ..unsafe { zeroed() } };
-        assert_ok(app.event(&msg)?, "标题栏未接收鼠标消息")
-    };
     let q = app.composer.as_ref().unwrap();
     let qh = q.h;
     let origin = pos(q.h);
@@ -296,28 +297,28 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     unsafe {
         SendMessageW(edit, 0xb1, 2, 5);
     }
-    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
-    title_mouse(app, WM_MOUSEMOVE, start.0 + 1, start.1 + 1)?;
-    title_mouse(app, WM_LBUTTONUP, start.0 + 1, start.1 + 1)?;
+    note_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    note_mouse(app, WM_MOUSEMOVE, start.0 + 1, start.1 + 1)?;
+    note_mouse(app, WM_LBUTTONUP, start.0 + 1, start.1 + 1)?;
     assert_ok(pos(qh) == origin && !app.s.positions.contains_key("quick_note"), "点击标题栏意外记住轻微手抖")?;
-    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
-    title_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    note_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
     assert_ok(pos(qh).x == x && pos(qh).y == y && previous == records::load(&app.root)?, "未跟随指针或松手前写盘")?;
     key(app, 27, false)?;
     assert_ok(
         pos(qh) == origin && unsafe { GetCapture().is_null() } && app.composer.is_some(),
         "Esc 未取消移动或误关闭了草稿",
     )?;
-    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
-    title_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    note_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
     unsafe {
         ReleaseCapture();
     }
     pump(app, 35)?;
     assert_ok(pos(qh) == origin && !app.s.positions.contains_key("quick_note"), "捕获中断后保留了错误坐标")?;
-    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
-    title_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
-    title_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    note_mouse(app, WM_MOUSEMOVE, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
     pump(app, 35)?;
     let moved = pos(qh);
     let mut disk = records::load(&app.root)?;
@@ -331,7 +332,7 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
             && tools::get_text(edit) == sample,
         "拖动丢失聚焦、选区或正文",
     )?;
-    title_mouse(app, WM_MOUSEMOVE, moved.x + dx, moved.y + dy)?;
+    note_mouse(app, WM_MOUSEMOVE, moved.x + dx, moved.y + dy)?;
     save_view(app, "移动随手记")?;
     // 跨屏时只更新控件字号，不替换正文或改变选区。用相同工作区模拟四档缩放。
     let q = app.composer.as_mut().unwrap();
@@ -356,10 +357,10 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     let qh = resumed.h;
     let edit = resumed.edit;
     assert_ok(pos(qh) == moved && tools::get_text(edit) == sample, "热键重开未还原拖动位置及正文")?;
-    title_mouse(app, WM_LBUTTONDOWN, x + dx, y + dy)?;
-    title_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
-    title_mouse(app, WM_LBUTTONDBLCLK, x + dx, y + dy)?;
-    title_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONDOWN, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONDBLCLK, x + dx, y + dy)?;
+    note_mouse(app, WM_LBUTTONUP, x + dx, y + dy)?;
     pump(app, 35)?;
     assert_ok(
         centered(pos(qh))
@@ -368,6 +369,185 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
         "双击未恢复居中、失焦或改动了数据",
     )?;
     writeln!(report, "通过 标题栏轻点、拖动、松手才保存、Esc 和捕获中断取消、重读位置、双击恢复居中、正文与选区保留")?;
+    // 缩放使用真实窗口边缘的坐标，只有落点确认后才能记住尺寸。
+    let from = (origin.x + origin.w - 10, origin.y + origin.h - 10);
+    let delta = ((work.w - origin.w) / 3, (work.h - origin.h) / 3);
+    note_mouse(app, WM_LBUTTONDOWN, from.0, from.1)?;
+    note_mouse(app, WM_MOUSEMOVE, from.0 + delta.0, from.1 + delta.1)?;
+    let larger = pos(qh);
+    assert_ok(
+        larger.w > origin.w && larger.h > origin.h && larger.x == origin.x && larger.y == origin.y,
+        "右下角拖动没有独立放大编辑窗口",
+    )?;
+    assert_ok(records::load(&app.root)? == previous, "缩放松手前不应写入配置")?;
+    key(app, 27, false)?;
+    assert_ok(pos(qh) == origin && app.composer.is_some(), "取消缩放没有恢复原窗口")?;
+    // 拖动八个方向时固定对边。使用最终的窗口坐标发送松手，检查布局不会在消息之间漂移。
+    let resize = |app: &mut App, sides: (i32, i32), delta: (i32, i32)| -> io::Result<Area> {
+        let q = app.composer.as_ref().unwrap();
+        let here = pos(q.h);
+        let border = (4. * q.k).round() as i32;
+        let axis = |p: i32, n: i32, d: i32| {
+            p + match d {
+                -1 => border,
+                1 => n - border,
+                _ => n / 2,
+            }
+        };
+        let (x, y) = (axis(here.x, here.w, sides.0), axis(here.y, here.h, sides.1));
+        note_mouse(app, WM_LBUTTONDOWN, x, y)?;
+        note_mouse(app, WM_MOUSEMOVE, x + delta.0, y + delta.1)?;
+        note_mouse(app, WM_LBUTTONUP, x + delta.0, y + delta.1)?;
+        pump(app, 25)?;
+        Ok(pos(app.composer.as_ref().unwrap().h))
+    };
+    let reset_size = |app: &mut App| -> io::Result<()> {
+        let q = app.composer.as_ref().unwrap();
+        let area = pos(q.h);
+        let inset = (11. * q.k) as i32;
+        let (x, y) = (area.x + area.w - inset, area.y + area.h - inset);
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+            note_mouse(app, msg, x, y)?;
+        }
+        pump(app, 35)
+    };
+    let recenter = |app: &mut App| -> io::Result<()> {
+        let q = app.composer.as_ref().unwrap();
+        let area = pos(q.h);
+        let (x, y) = (area.x + (80. * q.k) as i32, area.y + (24. * q.k) as i32);
+        note_mouse(app, WM_LBUTTONDBLCLK, x, y)?;
+        note_mouse(app, WM_LBUTTONUP, x, y)?;
+        pump(app, 25)
+    };
+    let entry = pos(edit);
+    let step = (24. * app.composer.as_ref().unwrap().k).round() as i32;
+    for (horizontal, vertical) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        let drag = resize(app, (horizontal, vertical), (horizontal * step, vertical * step))?;
+        let expected = rect(
+            origin.x + horizontal.min(0) * step,
+            origin.y + vertical.min(0) * step,
+            origin.w + horizontal.abs() * step,
+            origin.h + vertical.abs() * step,
+        );
+        assert_ok(
+            drag == expected,
+            &format!("缩放位置错误 方向 {horizontal} {vertical} 实际 {drag:?} 预期 {expected:?}"),
+        )?;
+        let field = pos(edit);
+        assert_ok(
+            field.w - entry.w == drag.w - origin.w && field.h - entry.h == drag.h - origin.h,
+            "正文区未同步缩放",
+        )?;
+        reset_size(app)?;
+        assert_ok(
+            pos(qh).w == origin.w && pos(qh).h == origin.h && !app.s.positions.contains_key("quick_note_size"),
+            "双击手柄未恢复自动大小",
+        )?;
+        recenter(app)?;
+        assert_ok(pos(qh) == origin && records::load(&app.root)? == previous, "尺寸与位置复位互相覆盖")?;
+    }
+    // 紧贴边界反复拉动，失去捕获时必须退回原尺寸，不能留下配置或未释放的画布。
+    let before_handles = resources()?;
+    note_mouse(app, WM_LBUTTONDOWN, from.0, from.1)?;
+    let mut frames = Vec::new();
+    for n in 1..=48 {
+        let tick = Instant::now();
+        note_mouse(app, WM_MOUSEMOVE, from.0 + delta.0 * n / 48, from.1 + delta.1 * n / 48)?;
+        frames.push(tick.elapsed().as_micros());
+    }
+    unsafe {
+        ReleaseCapture();
+    }
+    pump(app, 90)?;
+    let after_handles = resources()?;
+    assert_ok(
+        before_handles.iter().zip(after_handles).all(|(before, after)| after <= before + 5),
+        "缩放绘制资源持续增长",
+    )?;
+    assert_ok(pos(qh) == origin && app.s == previous && records::load(&app.root)? == previous, "缩放失去捕获后未还原")?;
+    frames.sort_unstable();
+    writeln!(report,
+        "通过 48 次连续缩放预览及捕获中断还原，中位数 {} 微秒，P95 {} 微秒，图形对象、窗口对象和进程句柄 {before_handles:?} → {after_handles:?}",
+        frames[24], frames[45]
+    )?;
+    let large = resize(app, (1, 1), delta)?;
+    assert_ok(large == larger, "缩放预览与松手后的尺寸不符")?;
+    let size = records::load(&app.root)?.positions["quick_note_size"];
+    let can_edit = unsafe { GetFocus() == edit && SendMessageW(edit, 0xb0, 0, 0) == (5 << 16) + 2 };
+    assert_ok(
+        can_edit && tools::get_text(edit) == sample && large.w > origin.w && large.h > origin.h,
+        "缩放后选区或焦点丢失",
+    )?;
+    recenter(app)?;
+    assert_ok(
+        centered(pos(qh))
+            && pos(qh).w == large.w
+            && pos(qh).h == large.h
+            && app.s.positions.get("quick_note_size") == Some(&size),
+        "居中误重置尺寸",
+    )?;
+    let fixed = pos(qh);
+    let body="春季活动准备清单\n\n周五 15:00　与设计组确认海报终稿\n周五 16:30　检查主会场物料和签到处指示牌\n\n现场分工\n· 场地组确认桌椅数量、投影与音响。\n· 设计组准备横版海报和手机端邀请函。\n· 活动结束后，统一整理照片和反馈。";
+    input(app, body)?;
+    assert_ok(pos(qh) == fixed, "固定高度随输入变化")?;
+    let p = pos(qh);
+    note_mouse(app, WM_MOUSEMOVE, p.x + p.w - 13, p.y + p.h - 13)?;
+    save_view(app, "放大随手记")?;
+    let q = app.composer.as_mut().unwrap();
+    let k = q.k;
+    for dpi in [1., 1.25, 1.5, 2., k] {
+        q.place(&app.s, work, dpi, None)?;
+        let b = pos(q.h);
+        assert_ok(
+            centered(b)
+                && b.w <= work.w
+                && b.h <= work.h
+                && tools::get_text(edit) == body
+                && app.s.positions.get("quick_note_size") == Some(&size),
+            "自定义尺寸换屏后意外丢失",
+        )?;
+    }
+    assert_ok(pos(qh) == fixed, "缩放切回后尺寸不一致")?;
+    input(app, &"长文自动换行与滚动验证\n".repeat(130))?;
+    assert_ok(
+        pos(qh) == fixed && unsafe { GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VSCROLL != 0 },
+        "固定大小长文没有滚动",
+    )?;
+    // 光标在末尾，手动滚到正文中部。改变宽度后应继续读到原来的那段。
+    let first_line = || unsafe { SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, 0, 0) };
+    unsafe {
+        SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_LINESCROLL, 0, -60);
+    }
+    let before_scroll = first_line();
+    assert_ok(before_scroll > 0 && before_scroll < 80, "未滚动至正文中部")?;
+    resize(app, (1, 0), (-step, 0))?;
+    assert_ok(first_line() == before_scroll, &format!("缩放后长文跳行 {before_scroll} → {}", first_line()))?;
+    resize(app, (1, 0), (step, 0))?;
+    recenter(app)?;
+    assert_ok(pos(qh) == fixed && first_line() == before_scroll, "还原宽度后丢失阅读位置")?;
+    input(app, sample)?;
+    key(app, 27, false)?;
+    app.s = records::load(&app.root)?;
+    hotkey(app)?;
+    let q = app.composer.as_ref().unwrap();
+    let (qh, edit) = (q.h, q.edit);
+    assert_ok(pos(qh) == fixed && tools::get_text(edit) == sample, "重开后未保留尺寸或内容")?;
+    reset_size(app)?;
+    assert_ok(pos(qh) == origin && app.s == previous, "双击重置后尺寸、位置或其他配置异常")?;
+    resize(app, (1, 1), (1, -1))?;
+    assert_ok(pos(qh) == origin && app.s == previous, "点击手柄时的轻微抖动意外锁定了高度")?;
+    let wide = resize(app, (1, 0), (step, 0))?;
+    input(app, &"只改宽度时仍自动增高\n".repeat(40))?;
+    assert_ok(
+        pos(qh).w == wide.w && pos(qh).h > wide.h && app.s.positions["quick_note_size"][1] == 0,
+        "横向调整导致自动高度失效",
+    )?;
+    input(app, sample)?;
+    reset_size(app)?;
+    recenter(app)?;
+    assert_ok(pos(qh) == origin && app.s == previous, "自动高度未复位")?;
+    writeln!(report, "通过 随手记四边四角缩放、固定对边、正文跟随、Esc 还原、轻微抖动、重开记忆与两种双击复位")?;
+    writeln!(report, "通过 固定高度滚动、保留阅读位置、宽度独立调整")?;
 
     input(app, &"换行和滚动验收\n".repeat(120))?;
     assert_ok(
@@ -440,12 +620,28 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
             assert_ok(item.name(&app.s) == sample && !app.unsaved_notes(), "放弃编辑修改了原文")?;
         }
     }
+    // 已有挂件与新建窗口共用尺寸，编辑、缩放和关窗不能误改正文或挂点。
+    let resized = resize(app, (1, 1), (step, step))?;
+    button(app, Act::Close)?;
+    hotkey(app)?;
+    assert_ok(pos(app.composer.as_ref().unwrap().h) == resized, "编辑窗口缩放后新建没有使用相同大小")?;
+    button(app, Act::Close)?;
+    app.s = records::load(&app.root)?;
+    rack_click(app, Act::Card(1, 3))?;
+    let q = app.composer.as_ref().unwrap();
+    assert_ok(
+        pos(q.h) == resized && tools::get_text(q.edit) == sample && app.s.rack() == &cards,
+        "单击编辑未恢复尺寸或原文",
+    )?;
+    reset_size(app)?;
+    recenter(app)?;
+    writeln!(report, "通过 单击编辑、快捷键新建共享尺寸，恢复默认大小后挂点与正文不变")?;
     // 已有挂件编辑窗也应记住位置，关闭按钮不能当作标题栏拖动。
     let edge_x = work.x + work.w - 2;
     let edge_y = work.y + work.h - 2;
-    title_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
-    title_mouse(app, WM_MOUSEMOVE, edge_x, edge_y)?;
-    title_mouse(app, WM_LBUTTONUP, edge_x, edge_y)?;
+    note_mouse(app, WM_LBUTTONDOWN, start.0, start.1)?;
+    note_mouse(app, WM_MOUSEMOVE, edge_x, edge_y)?;
+    note_mouse(app, WM_LBUTTONUP, edge_x, edge_y)?;
     pump(app, 35)?;
     let corner = pos(app.composer.as_ref().unwrap().h);
     assert_ok(
@@ -457,8 +653,8 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     app.s = records::load(&app.root)?;
     rack_click(app, Act::Card(1, 3))?;
     assert_ok(pos(app.composer.as_ref().unwrap().h) == corner, "单击编辑未恢复上次位置")?;
-    title_mouse(app, WM_LBUTTONDBLCLK, corner.x + dx, corner.y + dy)?;
-    title_mouse(app, WM_LBUTTONUP, corner.x + dx, corner.y + dy)?;
+    note_mouse(app, WM_LBUTTONDBLCLK, corner.x + dx, corner.y + dy)?;
+    note_mouse(app, WM_LBUTTONUP, corner.x + dx, corner.y + dy)?;
     pump(app, 35)?;
     assert_ok(centered(pos(app.composer.as_ref().unwrap().h)) && app.s.rack() == &cards, "编辑复位影响挂件或工作区")?;
     writeln!(report, "通过 模拟四档缩放保留选区、实际右下角约束、关闭按钮避让、重读单击编辑位置与双击复位")?;
@@ -571,6 +767,19 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     key(app, 13, true)?;
     assert_ok(app.composer.is_some() && app.s.texts.len() == count, "满杆意外丢稿或创建孤立记录")?;
     save_view(app, "满杆换杆")?;
+    let minimum = resize(app, (1, 1), (-work.w, -work.h))?;
+    let q = app.composer.as_ref().unwrap();
+    assert_ok(minimum.w == (320. * q.k).round() as i32 && minimum.h == (240. * q.k).round() as i32, "未限制最小尺寸")?;
+    save_view(app, "缩小随手记")?;
+    for action in [Act::Target, Act::Save, Act::Close, Act::Forget] {
+        let rect = q.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+        assert_ok(
+            hit(&q.hits, rect.x + rect.w / 2, rect.y + rect.h / 2) == action
+                && rect.x + rect.w <= 320
+                && rect.y + rect.h <= 240,
+            "小窗点击区重叠",
+        )?;
+    }
     choose_first(app.composer.as_ref().unwrap().h, || button(app, Act::Target))?;
     pump(app, 55)?;
     save_view(app, "原生菜单选杆")?;
@@ -578,6 +787,8 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
         key(app, 9, false)?;
     }
     assert_ok(tools::get_text(app.composer.as_ref().unwrap().edit) == "记录下午的评审意见", "切换目标丢失正文")?;
+    reset_size(app)?;
+    recenter(app)?;
     save_view(app, "深色随手记")?;
     key(app, 13, true)?;
     assert_ok(app.s.rack().locate(&Item::Note(app.s.texts[0].id.clone())) == Some((0, 3)), "切杆后未挂到新目标")?;
@@ -596,6 +807,11 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     rack_click(app, Act::Note)?;
     input(app, "Review the spring artwork\nFriday, 3 PM")?;
     save_view(app, "en-quick-note")?;
+    resize(app, (1, 1), (-work.w, -work.h))?;
+    save_view(app, "en-small-note")?;
+    reset_size(app)?;
+    recenter(app)?;
+    writeln!(report, "通过 尺寸记忆与四档模拟缩放、最小尺寸、深色满杆提示和英文窄窗操作区")?;
     button(app, Act::Forget)?;
     app.s.language = 0;
     app.s.font_scale = 100;
@@ -619,7 +835,9 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
         "演示结束或安装请求后草稿丢失",
     )?;
     button(app, Act::Forget)?;
-    assert_ok(!app.unsaved_notes() && unsafe { GetClipboardSequenceNumber() } == seq, "随手记改变了剪贴板或残留草稿")?;
+    assert_ok(!app.unsaved_notes(), "放弃随手记后仍有未保存的草稿")?;
+    // 本专项使用独立桌面，剪贴板序号仍与同一窗口站共享。实际内容另在非交互窗口站核验。
+    assert_ok(unsafe { GetClipboardSequenceNumber() } == seq, "随手记验收期间窗口站剪贴板序号发生变化")?;
     let log = fs::read_to_string(app.root.join("runtime.log"))?;
     assert_ok(!log.contains("确认春季活动海报") && !log.contains("未挂出的新便签"), "日志出现便签正文")?;
     writeln!(report, "通过 满杆编辑、换杆保存、深色与英文、115% 字号、演示显隐、安装请求保护、剪贴板序号与日志检查")?;
@@ -634,6 +852,18 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     let sample = "写盘失败后仍可继续修改";
     rack_click(app, Act::Note)?;
     input(app, sample)?;
+    let original = pos(app.composer.as_ref().unwrap().h);
+    fs::create_dir(&locked)?;
+    let result = resize(app, (1, 1), (step, step));
+    fs::remove_dir(&locked)?;
+    assert_ok(
+        result? == original
+            && app.s == old
+            && records::load(&app.root)? == old
+            && tools::get_text(app.composer.as_ref().unwrap().edit) == sample,
+        "布局保存失败未还原或干扰草稿",
+    )?;
+    writeln!(report, "通过 缩放写盘失败时回退窗口布局，保留原配置与待保存正文")?;
     fs::create_dir(&locked)?;
     let failed = key(app, 13, true);
     fs::remove_dir(locked)?;

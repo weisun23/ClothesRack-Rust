@@ -545,6 +545,98 @@ enum Pending {
 
 /// 随手记独立于设置面板及桌面便签，共用现有窗口位置表。
 const NOTE_POSITION: &str = "quick_note";
+/// 使用与位置相同的本机配置表。尺寸为逻辑像素，高度为零表示只拉宽、仍随正文增高。
+const NOTE_SIZE: &str = "quick_note_size";
+const NOTE_WIDTH: i32 = 412;
+const MIN_NOTE_WIDTH: i32 = 320;
+const MIN_NOTE_HEIGHT: i32 = 240;
+
+/// 一次缩放始终从按下时的矩形计算，避免拖左边和上边时把位移累加两次。
+struct NoteResize {
+    edge: u32,
+    start: Area,
+    pointer: (i32, i32),
+    preview: Area,
+    /// 以字偏移定位阅读段落。每帧重新取首行会在自动换行时不断向段首漂移。
+    reading: Option<usize>,
+}
+
+impl NoteResize {
+    fn bounds(&self, work: Area, k: f32, x: i32, y: i32) -> Area {
+        let b = self.start;
+        // 轻点或双击时容忍小幅抖动，尤其避免横向拖动误关自动高度。
+        let delta = |n: i32| if n.abs() < (3. * k).round() as i32 { 0 } else { n };
+        let (dx, dy) = (delta(x - self.pointer.0), delta(y - self.pointer.1));
+        let min_w = ((MIN_NOTE_WIDTH as f32 * k).round() as i32).min(b.w);
+        let min_h = ((MIN_NOTE_HEIGHT as f32 * k).round() as i32).min(b.h);
+        let (mut left, mut right, mut top, mut bottom) = (b.x, b.x + b.w, b.y, b.y + b.h);
+        // 预览与保存都以整逻辑像素落点。分数倍缩放下，从左、上拉也能保持对边不动。
+        let snap = |n: i32, min: i32, max: i32| {
+            let v = n.clamp(min, max) as f32 / k;
+            let pixels = (v.round() * k).round() as i32;
+            if pixels > max {
+                (v.floor() * k).round() as i32
+            } else {
+                pixels.max(min)
+            }
+        };
+        match self.edge {
+            HTLEFT | HTTOPLEFT | HTBOTTOMLEFT => left = right - snap(b.w - dx, min_w, right - work.x),
+            HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT => right = left + snap(b.w + dx, min_w, work.x + work.w - left),
+            _ => (),
+        }
+        match self.edge {
+            HTTOP | HTTOPLEFT | HTTOPRIGHT => top = bottom - snap(b.h - dy, min_h, bottom - work.y),
+            HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT => bottom = top + snap(b.h + dy, min_h, work.y + work.h - top),
+            _ => (),
+        }
+        rect(left, top, right - left, bottom - top)
+    }
+}
+
+/// 窗口使用自绘圆角。四个角沿边扩大命中范围，右下角留出看得见的手柄。
+fn note_edge(w: i32, h: i32, x: i32, y: i32) -> u32 {
+    if !rect(0, 0, w, h).hit(x, y) {
+        return HTCLIENT;
+    }
+    let (right, bottom) = (w - 1 - x, h - 1 - y);
+    if right < 22 && bottom < 22 {
+        return HTBOTTOMRIGHT;
+    }
+    if x < 15 && y < 15 {
+        return HTTOPLEFT;
+    }
+    if right < 15 && y < 15 {
+        return HTTOPRIGHT;
+    }
+    if x < 15 && bottom < 15 {
+        return HTBOTTOMLEFT;
+    }
+    if x < 6 {
+        HTLEFT
+    } else if right < 6 {
+        HTRIGHT
+    } else if y < 6 {
+        HTTOP
+    } else if bottom < 6 {
+        HTBOTTOM
+    } else {
+        HTCLIENT
+    }
+}
+
+fn resize_cursor(edge: u32) {
+    let icon = match edge {
+        HTLEFT | HTRIGHT => IDC_SIZEWE,
+        HTTOP | HTBOTTOM => IDC_SIZENS,
+        HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+        HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+        _ => return,
+    };
+    unsafe {
+        SetCursor(LoadCursorW(null_mut(), icon));
+    }
+}
 
 /// 按窗口的实际宽高居中，手动定位时只在超出工作区的方向回收位置。
 fn note_bounds(work: Area, w: i32, h: i32, point: Option<[i32; 2]>) -> Area {
@@ -565,6 +657,9 @@ pub(super) struct QuickNote {
     work: Area,
     /// 输入长文改变高度时保持标题栏稳定，拖动过程中不写配置。
     origin: Option<[i32; 2]>,
+    /// 拖动中仅预览几何变化。松手前保留原位置、宽高和是否随内容自动增高。
+    resize: Option<NoteResize>,
+    manual_size: Option<[i32; 2]>,
     grip: Option<(i32, i32)>,
     dragging: bool,
     draft: NoteDraft,
@@ -626,6 +721,8 @@ impl QuickNote {
                 k,
                 work,
                 origin: saved,
+                resize: None,
+                manual_size: s.positions.get(NOTE_SIZE).copied(),
                 grip: None,
                 dragging: false,
                 draft: NoteDraft::default(),
@@ -649,7 +746,7 @@ impl QuickNote {
                     | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
                 0,
                 0,
-                (378. * k) as i32,
+                ((NOTE_WIDTH - 37) as f32 * k) as i32,
                 (104. * k) as i32,
                 h,
                 1 as HMENU,
@@ -743,6 +840,28 @@ impl QuickNote {
         }
     }
 
+    /// 逻辑尺寸跨屏缩放时保持比例。小工作区只临时收窄，不改写用户记住的尺寸。
+    fn size(&self) -> [i32; 2] {
+        let [w, h] = self.manual_size.unwrap_or([NOTE_WIDTH, 0]);
+        let width = w.clamp(MIN_NOTE_WIDTH, (self.work.w as f32 / self.k).floor() as i32);
+        let height = if h == 0 { 0 } else { h.clamp(MIN_NOTE_HEIGHT, (self.work.h as f32 / self.k).floor() as i32) };
+        [width, height]
+    }
+
+    /// 用户已滚离插入点时保留正在读的段落，否则缩小窗口后继续让光标可见。
+    fn reading_anchor(&self) -> Option<usize> {
+        use windows_sys::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_LINEFROMCHAR, EM_LINEINDEX};
+        unsafe {
+            let first = SendMessageW(self.edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+            let caret = SendMessageW(self.edit, EM_LINEFROMCHAR, usize::MAX, 0);
+            let rows = (pos(self.edit).h / self.line_height.max(1)).max(1) as isize;
+            if (first..first + rows).contains(&caret) {
+                return None;
+            }
+            SendMessageW(self.edit, EM_LINEINDEX, first as usize, 0).try_into().ok()
+        }
+    }
+
     fn resize_text(&mut self, s: &State) -> bool {
         use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETMODIFY};
         let lines = unsafe { SendMessageW(self.edit, EM_GETLINECOUNT, 0, 0) as i32 };
@@ -750,7 +869,8 @@ impl QuickNote {
         let changed = unsafe { SendMessageW(self.edit, EM_GETMODIFY, 0, 0) != 0 };
         let max = (self.work.h as f32 / self.k) as i32 - 182;
         let height = ((lines.clamp(4, 16) * self.line_height) as f32 / self.k).ceil() as i32 + 12;
-        let height = height.clamp(s.font_scale.min(max), max.min(318));
+        let fixed = self.size()[1];
+        let height = if fixed == 0 { height.clamp(s.font_scale.min(max), max.min(318)) } else { fixed - 170 };
         let over = lines.saturating_mul(self.line_height)
             > ((height - if self.warning.is_empty() { 4 } else { 30 }) as f32 * self.k).round() as i32;
         let shown = unsafe { GetWindowLongW(self.edit, GWL_STYLE) as u32 & WS_VSCROLL != 0 };
@@ -797,10 +917,14 @@ impl QuickNote {
         };
         let k = self.k;
         let px = |n: i32| (n as f32 * k).round() as i32;
-        let y = self.body_height + 64;
-        let h = y + 106;
-        let (w_px, h_px) = (px(412), px(h));
-        let area = note_bounds(self.work, w_px, h_px, self.origin);
+        let area = if let Some(drag) = &self.resize {
+            drag.preview
+        } else {
+            note_bounds(self.work, px(self.size()[0]), px(self.body_height + 170), self.origin)
+        };
+        let (w_px, h_px) = (area.w, area.h);
+        let (w, h) = ((w_px as f32 / k).round() as i32, (h_px as f32 / k).round() as i32);
+        let y = h - 106;
         let resized = self.frame.as_ref().is_none_or(|c| (c.w, c.h) != (w_px, h_px));
         if resized {
             let next = Canvas::new(w_px, h_px)?;
@@ -814,61 +938,73 @@ impl QuickNote {
         c.dark = dark_mode(s.appearance);
         c.style(s.panel_ink(s.theme), s.font_scale);
         c.clear(if c.dark { 0xff3c5066 } else { HAIR });
-        c.rounded(rect(1, 1, 410, h - 2), 14, WHITE);
+        c.rounded(rect(1, 1, w - 2, h - 2), 14, WHITE);
         c.rounded(rect(17, 13, 28, 28), 8, PALE);
         let glyph = if c.dark { 0xffadcdff } else { BLUE };
         c.stroke(&[(24, 20), (38, 20), (38, 29), (33, 34), (24, 34), (24, 20)], 1.6, glyph);
         c.stroke(&[(33, 34), (33, 29), (38, 29)], 1.6, glyph);
         c.stroke(&[(27, 24), (34, 24)], 1.4, glyph);
-        c.text(if editing { "编辑便签" } else { "写便签" }, rect(54, 11, 179, 32), 16, INK, true, false);
+        c.text(if editing { "编辑便签" } else { "写便签" }, rect(54, 11, (w - 200).min(164), 32), 16, INK, true, false);
         // 按钮后登记，优先于标题栏；正文由独立的 EDIT 接收鼠标选区。
         self.hits.clear();
-        self.hits.push((rect(0, 0, 412, 49), Act::BarDrag));
+        self.hits.push((rect(0, 0, w, 49), Act::BarDrag));
+        let compact = w < 400;
         if self.has_drafts {
-            let drafts = rect(178, 13, 80, 28);
+            let drafts = rect(if compact { w - 139 } else { w - 234 }, 13, 80, 28);
             c.rounded(drafts, 8, if self.hot == Act::More { PALE } else { 0xfff2f6fb });
             c.text("草稿 ▾", drafts, 12, INK, true, true);
             self.hits.push((drafts, Act::More));
         }
         let moving = self.hot == Act::BarDrag || self.grip.is_some();
-        if !self.has_drafts {
-            for x in [199, 205, 211] {
+        if !self.has_drafts && w >= 374 {
+            for x in [w / 2 - 7, w / 2 - 1, w / 2 + 5] {
                 for y in [23, 29] {
                     c.rounded(rect(x, y, 3, 3), 1, if moving { glyph } else { HAIR });
                 }
             }
         }
-        c.text(
-            if moving { "双击居中" } else { "Esc 收起" },
-            rect(262, 11, 98, 32),
-            12,
-            if moving { glyph } else { MUTED },
-            false,
-            true,
-        );
-        let close = rect(363, 10, 34, 32);
+        if !compact || !self.has_drafts {
+            let tip = if self.hot == Act::ResizePanel {
+                "双击恢复大小"
+            } else if moving {
+                "双击居中"
+            } else {
+                "Esc 收起"
+            };
+            c.text(
+                tip,
+                rect(w - 153, 11, 102, 32),
+                12,
+                if moving || self.hot == Act::ResizePanel { glyph } else { MUTED },
+                false,
+                true,
+            );
+        }
+        let close = rect(w - 49, 10, 34, 32);
         if self.hot == Act::Close {
             c.rounded(close, 7, PALE)
         }
-        c.stroke(&[(375, 21), (385, 31)], 1.7, MUTED);
-        c.stroke(&[(375, 31), (385, 21)], 1.7, MUTED);
+        c.stroke(&[(w - 37, 21), (w - 27, 31)], 1.7, MUTED);
+        c.stroke(&[(w - 37, 31), (w - 27, 21)], 1.7, MUTED);
         self.hits.push((close, Act::Close));
-        c.fill(rect(18, 49, 376, 1), HAIR);
-        let dest = rect(65, y, 178, 32);
+        c.fill(rect(18, 49, w - 36, 1), HAIR);
+        let dest = rect(65, y, (w - 195).min(252), 32);
         c.text("挂到", rect(20, y, 43, 32), 13, MUTED, false, false);
         c.rounded(dest, 8, if self.hot == Act::Target { PALE } else { 0xfff2f6fb });
         if let Some(r) = rod {
             let name = if lang::english() && r.name == "默认绳子" { "Main rod" } else { &r.name };
-            c.literal(name, rect(77, y, 141, 32), 13, INK, true, false);
+            c.literal(name, rect(77, y, dest.w - 37, 32), 13, INK, true, false);
             if s.rack().rods.len() > 1 {
-                c.stroke(&[(220, y + 14), (225, y + 19), (230, y + 14)], 1.5, MUTED);
+                let arrow = dest.x + dest.w - 17;
+                c.stroke(&[(arrow - 5, y + 14), (arrow, y + 19), (arrow + 5, y + 14)], 1.5, MUTED);
                 self.hits.push((dest, Act::Target));
             }
         }
-        c.text("Enter 换行", rect(272, y, 125, 32), 12, MUTED, false, true);
-        c.fill(rect(1, y + 43, 410, 1), HAIR);
-        let cancel = rect(16, y + 56, 123, 35);
-        let save = rect(178, y + 56, 218, 35);
+        c.text("Enter 换行", rect(w - 122, y, 106, 32), 12, MUTED, false, true);
+        c.fill(rect(1, y + 43, w - 2, 1), HAIR);
+        let cancel = rect(12, y + 56, 123, 35);
+        let sw = (w - 171).min(218);
+        let save = rect(w - sw - 23, y + 56, sw, 35);
         let label = if self.confirm == Some(Pending::Separate) {
             "另存为新便签"
         } else if self.confirm.is_some() {
@@ -904,9 +1040,9 @@ impl QuickNote {
         };
         c.rounded(save, 8, fill);
         let ink = if enabled { WHITE } else { MUTED };
-        if self.confirm.is_none() {
-            c.text(label, rect(181, y + 56, 109, 35), 14, ink, true, true);
-            c.text("Ctrl + Enter", rect(290, y + 56, 101, 35), 12, ink, false, true);
+        if self.confirm.is_none() && !compact {
+            c.text(label, rect(save.x + 3, y + 56, 109, 35), 14, ink, true, true);
+            c.text("Ctrl + Enter", rect(save.x + 112, y + 56, 101, 35), 12, ink, false, true);
         } else {
             c.text(label, save, 14, ink, true, true)
         }
@@ -914,9 +1050,17 @@ impl QuickNote {
             self.hits.push((save, Act::Save))
         }
         if !warning.is_empty() {
-            c.rounded(rect(13, y - 29, 386, 26), 6, 0xffffefec);
-            c.text(warning, rect(19, y - 29, 374, 26), 12, RED, false, true);
+            c.rounded(rect(13, y - 29, w - 26, 26), 6, 0xffffefec);
+            c.text(warning, rect(19, y - 29, w - 38, 26), 12, RED, false, true);
         }
+        // 沿用主面板的点阵手柄，按钮右侧与底边各留出独立的触控区域。
+        let grip = if self.hot == Act::ResizePanel { glyph } else { MUTED };
+        for i in 0..3 {
+            for j in 0..3 - i {
+                c.rounded(rect(w - 11 - i * 4, h - 11 - j * 4, 2, 2), 1, grip);
+            }
+        }
+        self.hits.push((rect(w - 22, h - 22, 22, 22), Act::ResizePanel));
         unsafe {
             if c.dark {
                 SetPropW(self.h, tools::DARK, 1usize as HANDLE);
@@ -935,17 +1079,35 @@ impl QuickNote {
                     DeleteObject(region);
                 }
             }
-            let body = rect(px(20), px(60), px(375), px(self.body_height - if warning.is_empty() { 4 } else { 30 }));
-            if pos(self.edit) != body.shifted(area.x, area.y) {
-                MoveWindow(self.edit, body.x, body.y, body.w, body.h, 1);
-                SendMessageW(self.edit, 0xb7, 0, 0);
-            }
+            let body = rect(px(20), px(60), w_px - px(37), h_px - px(if warning.is_empty() { 174 } else { 200 }));
+            use windows_sys::Win32::UI::Controls::{
+                EM_GETFIRSTVISIBLELINE, EM_LINEFROMCHAR, EM_LINESCROLL, EM_SCROLLCARET,
+            };
+            let moved = pos(self.edit) != body.shifted(area.x, area.y);
+            let anchor = if moved {
+                let reading = self.resize.as_ref().map_or_else(|| self.reading_anchor(), |drag| drag.reading);
+                if MoveWindow(self.edit, body.x, body.y, body.w, body.h, 1) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                reading
+            } else {
+                None
+            };
             // 文本短时不占用滚动条，超过可视高度后再交给原生控件滚动。
             let lines = SendMessageW(self.edit, windows_sys::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0) as i32;
             let overflow = lines.saturating_mul(self.line_height) > body.h;
             let shown = GetWindowLongW(self.edit, GWL_STYLE) as u32 & WS_VSCROLL != 0;
             if shown != overflow {
                 windows_sys::Win32::UI::Controls::ShowScrollBar(self.edit, SB_VERT, overflow as i32);
+            }
+            if let Some(index) = anchor {
+                let line = SendMessageW(self.edit, EM_LINEFROMCHAR, index, 0);
+                let first = SendMessageW(self.edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+                if line != first {
+                    SendMessageW(self.edit, EM_LINESCROLL, 0, line - first);
+                }
+            } else if moved {
+                SendMessageW(self.edit, EM_SCROLLCARET, 0, 0);
             }
             InvalidateRect(self.h, null(), 0);
         }
@@ -1246,30 +1408,36 @@ impl App {
         Ok(())
     }
 
-    /// 仅在松手或双击时保存位置，正文、挂杆、主面板坐标及撤销记录都不变。
+    /// 松手或双击才保存。位置和尺寸一次写入，正文仍在原生控件中，失败时撤回本次配置变动。
     fn position_note(&mut self, point: Option<[i32; 2]>, display: (Area, f32)) -> io::Result<()> {
         let q = self.composer.as_mut().unwrap();
         let actual = q.place(&self.s, display.0, display.1, point)?;
-        let next = point.map(|_| actual);
-        let before = self.s.positions.get(NOTE_POSITION).copied();
-        if before == next {
+        let position = point.map(|_| actual);
+        let old = [self.s.positions.get(NOTE_POSITION).copied(), self.s.positions.get(NOTE_SIZE).copied()];
+        if old == [position, q.manual_size] {
             return Ok(());
         }
-        if let Some(p) = next {
-            self.s.positions.insert(NOTE_POSITION.into(), p);
-        } else {
-            self.s.positions.remove(NOTE_POSITION);
-        }
-        if let Err(e) = records::save(&self.root, &self.s) {
-            if let Some(p) = before {
-                self.s.positions.insert(NOTE_POSITION.into(), p);
-            } else {
-                self.s.positions.remove(NOTE_POSITION);
+        let set = |s: &mut State, values| {
+            for (key, value) in [NOTE_POSITION, NOTE_SIZE].into_iter().zip(values) {
+                if let Some(pair) = value {
+                    s.positions.insert(key.into(), pair);
+                } else {
+                    s.positions.remove(key);
+                }
             }
-            records::log(&self.root, &format!("随手记位置保存失败 类型={:?}", e.kind()));
-            self.flash("便签位置未保存，正文未受影响");
+        };
+        set(&mut self.s, [position, q.manual_size]);
+        if let Err(e) = records::save(&self.root, &self.s) {
+            set(&mut self.s, old);
+            records::log(&self.root, &format!("随手记布局保存失败 类型={:?}", e.kind()));
+            q.manual_size = old[1];
+            q.place(&self.s, q.work, q.k, old[0])?;
+            self.flash("便签布局未保存，正文未受影响");
         } else {
-            records::log(&self.root, &format!("随手记定位 居中={}", point.is_none()));
+            records::log(
+                &self.root,
+                &format!("随手记布局 居中={} 自定义尺寸={}", position.is_none(), q.manual_size.is_some()),
+            );
         }
         Ok(())
     }
@@ -1281,6 +1449,91 @@ impl App {
         let mut action = Act::None;
         let (px, py) = signed(m.lParam);
         let at = hit(&q.hits, (px as f32 / q.k) as i32, (py as f32 / q.k) as i32);
+        // 始终按按下时的矩形和屏幕坐标算位移，实时预览不写配置，取消后恢复原布局。
+        if let Some(drag) = &mut q.resize {
+            match m.message {
+                WM_MOUSEMOVE | WM_LBUTTONUP if !edit && unsafe { GetCapture() == q.h } => {
+                    let next = drag.bounds(q.work, q.k, m.pt.x, m.pt.y);
+                    if m.message == WM_MOUSEMOVE {
+                        resize_cursor(drag.edge);
+                        if drag.preview != next {
+                            drag.preview = next;
+                            q.draw(&self.s)?;
+                        }
+                    } else {
+                        let start = drag.start;
+                        q.resize = None;
+                        release_mouse();
+                        if next != start {
+                            // 只更新实际拖动的方向，避免小屏幕上的临时限制覆盖另一方向的偏好。
+                            let mut size = q.manual_size.unwrap_or([NOTE_WIDTH, 0]);
+                            if next.w != start.w {
+                                size[0] = (next.w as f32 / q.k).round() as i32;
+                            }
+                            if next.h != start.h {
+                                size[1] = (next.h as f32 / q.k).round() as i32;
+                            }
+                            q.manual_size = Some(size);
+                            let display = (q.work, q.k);
+                            self.position_note(Some([next.x, next.y]), display)?;
+                        } else {
+                            q.draw(&self.s)?;
+                        }
+                    }
+                    return Ok(true);
+                }
+                WM_KEYDOWN if m.wParam == 27 => {
+                    q.resize = None;
+                    release_mouse();
+                    q.draw(&self.s)?;
+                    return Ok(true);
+                }
+                CANCEL_DRAG if unsafe { GetCapture() != q.h } => {
+                    q.resize = None;
+                    q.draw(&self.s)?;
+                    return Ok(true);
+                }
+                tools::REDRAW | windows_sys::Win32::UI::Controls::WM_MOUSELEAVE => return Ok(true),
+                _ => (),
+            }
+        }
+        if !edit && q.grip.is_none() && matches!(m.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE) {
+            let here = pos(q.h);
+            let logical = |v: i32| (v as f32 / q.k).floor() as i32;
+            let edge = note_edge(logical(here.w - 1) + 1, logical(here.h - 1) + 1, logical(px), logical(py));
+            if edge != HTCLIENT && q.down == Act::None {
+                resize_cursor(edge);
+                if m.message == WM_LBUTTONDBLCLK && edge == HTBOTTOMRIGHT {
+                    let point = self.s.positions.get(NOTE_POSITION).copied();
+                    q.hot = Act::None;
+                    q.manual_size = None;
+                    let display = (q.work, q.k);
+                    self.position_note(point, display)?;
+                } else if m.message == WM_LBUTTONDOWN {
+                    unsafe {
+                        SetFocus(q.edit);
+                        SetCapture(q.h);
+                        if GetCapture() == q.h {
+                            q.resize = Some(NoteResize {
+                                edge,
+                                start: here,
+                                pointer: (m.pt.x, m.pt.y),
+                                preview: here,
+                                reading: q.reading_anchor(),
+                            });
+                        }
+                    }
+                } else if m.message == WM_MOUSEMOVE {
+                    let hot = if edge == HTBOTTOMRIGHT { Act::ResizePanel } else { Act::None };
+                    if q.hot != hot {
+                        q.hot = hot;
+                        track_leave(q.h);
+                        q.draw(&self.s)?;
+                    }
+                }
+                return Ok(true);
+            }
+        }
         // 标题栏按下后使用消息中的屏幕坐标，重绘和鼠标移动不能重复叠加位移。
         if let Some((dx, dy)) = q.grip {
             match m.message {
@@ -1552,6 +1805,53 @@ pub(super) fn verify(app: &mut App, root: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod note_position_tests {
     use super::*;
+
+    #[test]
+    fn resize_handles_leave_title_and_footer_buttons_clickable() {
+        for w in [MIN_NOTE_WIDTH, NOTE_WIDTH, 720] {
+            let h = MIN_NOTE_HEIGHT;
+            for (x, y, edge) in [
+                (3, 7, HTTOPLEFT),
+                (w - 9, 9, HTTOPRIGHT),
+                (8, h - 9, HTBOTTOMLEFT),
+                (w - 18, h - 18, HTBOTTOMRIGHT),
+                (3, 70, HTLEFT),
+                (w - 2, 70, HTRIGHT),
+                (60, 1, HTTOP),
+                (60, h - 1, HTBOTTOM),
+                (w - 32, 24, HTCLIENT),
+                (w - 24, h - 17, HTCLIENT),
+                (80, 20, HTCLIENT),
+            ] {
+                assert_eq!(note_edge(w, h, x, y), edge);
+            }
+        }
+    }
+
+    #[test]
+    fn snap_resized_note_to_negative_work_area_and_dpi() {
+        let work = rect(-1919, -864, 1891, 1183);
+        for k in [1., 1.25, 1.5, 1.75, 2.] {
+            let px = |v: i32| (v as f32 * k).round() as i32;
+            let b = rect(-1400, -680, px(NOTE_WIDTH), px(280));
+            let mut d = NoteResize { edge: HTTOPLEFT, start: b, pointer: (0, 0), preview: b, reading: None };
+            assert_eq!(d.bounds(work, k, 1, -1), b);
+            for n in [-8000, -33, -5, 0, 11, 29, 5000] {
+                let v = d.bounds(work, k, n, n);
+                assert_eq!((v.x + v.w, v.y + v.h), (b.x + b.w, b.y + b.h));
+                assert!(work.hit(v.x, v.y) && v.w >= px(MIN_NOTE_WIDTH) && v.h >= px(MIN_NOTE_HEIGHT));
+                for size in [v.w, v.h] {
+                    assert_eq!(px((size as f32 / k).round() as i32), size);
+                }
+            }
+            d.edge = HTBOTTOMRIGHT;
+            let small = d.bounds(work, k, -5000, -5000);
+            assert_eq!(small, rect(b.x, b.y, px(MIN_NOTE_WIDTH), px(MIN_NOTE_HEIGHT)));
+            let large = d.bounds(work, k, 9999, 9999);
+            assert!(work.hit(large.x + large.w - 1, large.y + large.h - 1));
+            assert!(large.x + large.w >= work.x + work.w - 2 && large.y + large.h >= work.y + work.h - 2);
+        }
+    }
 
     #[test]
     fn center_and_fit_work_area_at_each_scale() {

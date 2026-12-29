@@ -15,11 +15,13 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
-## What's new in [4.7.1](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.7.1)
+## What's new in [4.7.2](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v4.7.2)
 
 Upgrade through Settings or run the installer above. Your records, shortcuts and startup preference carry over.
 
-- Quick note opens in the center of the screen’s work area. Drag the title bar to move it. The app remembers the position across restarts. Double-click the title bar to center it again, or press **Esc** during a drag to cancel the move.
+- Drag any edge or corner to resize Quick note. Adjust the width alone to keep automatic height. Once you set the height, long notes scroll inside the window.
+- Drag the title bar to move the window. New and existing notes share the last size and position. Press **Esc** while dragging to cancel.
+- Double-click the dots in the bottom-right corner to restore the default width and automatic height. Double-click the title bar to center the window without changing its size.
 - Click the pencil on the envelope or press **Ctrl+Alt+N** to write a quick note. Use **Tab** to switch rods and **Ctrl+Enter** to save and hang it. Change this shortcut in Settings.
 - Click the body of a hanging note to edit it in place. To copy it, right-click and choose **Copy text**. Saving in Quick note leaves the clipboard untouched.
 - Press **Esc** or switch windows to keep a draft in memory. Reopen the same note to resume. Unsaved drafts expire when the app exits.

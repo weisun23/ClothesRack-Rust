@@ -447,7 +447,21 @@ fn verify_color() -> io::Result<()> {
                 app.mouse(&MSG { hwnd: app.h, message, ..zeroed() }, b.x + b.w / 2, b.y + b.h / 2)?;
             }
             assert_ok(app.composer.is_some() && app.pending_copy.is_none(), "点击便签未直接编辑")?;
-            let e = app.composer.as_ref().unwrap().edit;
+            let q = app.composer.as_ref().unwrap();
+            let e = q.edit;
+            // 在隔离剪贴板中拖手柄，确认拖动本身也不会触发挂件复制。
+            let (h, k) = (q.h, q.k);
+            let frame = pos(h);
+            let inset = (11. * k).round() as i32;
+            let (x, y) = (frame.x + frame.w - inset, frame.y + frame.h - inset);
+            plus::note_mouse(&mut app, WM_LBUTTONDOWN, x, y)?;
+            for msg in [WM_MOUSEMOVE, WM_LBUTTONUP] {
+                plus::note_mouse(&mut app, msg, x - 2 * inset, y - inset)?;
+            }
+            assert_ok(
+                pos(h).w < frame.w && paste() == before && seq == GetClipboardSequenceNumber(),
+                "缩放便签未生效或改写了隔离剪贴板",
+            )?;
             let body = if immediate { "单击编辑原文" } else { "临时更新一行" };
             SendMessageW(e, 0xb1, 0, -1);
             SendMessageW(e, 0xc2, 1, wide(body).as_ptr() as isize);
@@ -475,7 +489,10 @@ fn verify_color() -> io::Result<()> {
         })?;
         assert_ok(paste() == "单击编辑原文", "复制正文失败")?;
         app.open(Page::Texts)?;
-        writeln!(report, "通过 隔离剪贴板单击编辑、两档立即复制偏好、Ctrl+Enter、等待双击间隔和主动复制正文")?;
+        writeln!(
+            report,
+            "通过 隔离剪贴板单击编辑、缩放窗口、两档立即复制偏好、Ctrl+Enter、等待双击间隔和主动复制正文"
+        )?;
         app.save_text(Some(&id), "两行文字\r\n剪贴板编辑".into(), true)?;
         assert_ok(app.s.rack().locate(&Item::Note(id)).is_some(), "编辑后挂架引用丢失")?;
         assert_ok(paste() == "两行文字\r\n剪贴板编辑", "保存并复制后多行文本不匹配")?;
