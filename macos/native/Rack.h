@@ -29,7 +29,7 @@ static inline CRBytes CRData(NSData *data){
     return (CRBytes){bytes,data.length};
 }
 static inline CRBytes CRText(NSString *str){return CRData([str dataUsingEncoding:NSUTF8StringEncoding]);}
-static inline CRBytes CRJSON(id obj){return obj?CRData([NSJSONSerialization dataWithJSONObject:obj options:0 error:nil]):(CRBytes){0};}
+static inline CRBytes CRJSON(id obj){return obj?CRData([NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL]):(CRBytes){0};}
 static inline CGRect CRBox(CRRect r){return CGRectMake(r.x,r.y,r.w,r.h);}
 static inline CRRect CRBounds(CGRect r){return (CRRect){(int)round(r.origin.x),(int)round(r.origin.y),(int)round(r.size.width),(int)round(r.size.height)};}
 static inline CGRect CRNativeRect(CRRect r,CGFloat k){return CGRectMake(r.x/k,r.y/k,r.w/k,r.h/k);}
@@ -54,6 +54,8 @@ extern bool CRExternalPower(void);
 extern bool CRTesting;
 extern void *CRMainWindow;
 extern void *CRClipboardOwner;
+extern void CRDrainMenuPool(void);
+extern void CRCheckClipboard(void);
 extern void CRQueue(CREvent event);
 extern uint32_t CRVirtualKey(unsigned short key);
 extern CGDirectDisplayID CRDisplayForRect(CRRect r);
@@ -65,6 +67,15 @@ extern void CRColor(CGContextRef c,uint32_t color,bool stroke);
 extern NSData *CRImageData(CGImageRef image,int kind,int quality);
 extern CGImageRef CRCreateImage(const uint32_t *pixels,int w,int h) CF_RETURNS_RETAINED;
 extern NSWindow *CRWindowForHandle(void *h);
+extern void *CRHandle(id obj);
+extern id CRObject(void *h);
+extern void CRKeyEvent(id target,NSEvent *event,uint32_t kind);
+extern void CRApplyEditStyle(NSWindow *window,bool dark);
+extern void CRRemoveEdits(NSWindow *window);
+extern void CRRemember(id obj);
+extern void CRForget(void *h);
+extern NSScrollView *CRScroller(void *h);
+extern void CRListenDrag(NSView *v,NSEvent *event);
 extern bool CRCallOnMainAndWait(dispatch_semaphore_t signal, double seconds);
 
 bool cr_start(bool verify);

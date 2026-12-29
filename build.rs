@@ -16,7 +16,8 @@ fn main() {
         let src = file.unwrap().path();
         if !src.extension().is_some_and(|ext| ext == "m") { continue; }
         let obj = out.join(src.file_name().unwrap()).with_extension("o");
-        let ok = Command::new("xcrun").args(["--sdk","macosx","clang","-arch",arch,"-fobjc-arc","-fblocks","-O2","-Wall",
+        let ok = Command::new("xcrun").args(["--sdk","macosx","clang","-arch",arch,
+            if src.ends_with("Pools.m") { "-fno-objc-arc" } else { "-fobjc-arc" },"-fblocks","-O2","-Wall",
             "-mmacosx-version-min=14.0","-Werror=implicit-function-declaration","-Werror=return-type","-Werror=incompatible-pointer-types"])
             .arg(format!("-ffile-prefix-map={}=/source", base.display())).arg("-c").arg(src).arg("-o").arg(&obj).status().unwrap();
         assert!(ok.success(), "编译 macOS 组件失败");

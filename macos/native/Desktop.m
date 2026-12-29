@@ -252,9 +252,9 @@ bool cr_local_file(const char *path){
 #endif
         NSURL *url=[NSURL fileURLWithFileSystemRepresentation:path isDirectory:S_ISDIR(st.st_mode) relativeToURL:nil];
         NSNumber *cloud=nil;
-        if([url getResourceValue:&cloud forKey:NSURLIsUbiquitousItemKey error:nil]&&cloud.boolValue){
+        if([url getResourceValue:&cloud forKey:NSURLIsUbiquitousItemKey error:NULL]&&cloud.boolValue){
             NSString *status=nil;
-            if(![url getResourceValue:&status forKey:NSURLUbiquitousItemDownloadingStatusKey error:nil]||
+            if(![url getResourceValue:&status forKey:NSURLUbiquitousItemDownloadingStatusKey error:NULL]||
                 ![status isEqualToString:NSURLUbiquitousItemDownloadingStatusCurrent])return false;
         }
         return true;
@@ -266,7 +266,7 @@ bool cr_quarantine(const char *path){
         NSDictionary *attrs=@{(__bridge NSString*)kLSQuarantineAgentNameKey:@"ClothesRack",
             (__bridge NSString*)kLSQuarantineTypeKey:(__bridge NSString*)kLSQuarantineTypeOtherDownload,
             (__bridge NSString*)kLSQuarantineTimeStampKey:[NSDate date]};
-        if(![file setResourceValue:attrs forKey:NSURLQuarantinePropertiesKey error:nil])return false;
+        if(![file setResourceValue:attrs forKey:NSURLQuarantinePropertiesKey error:NULL])return false;
         return getxattr(path,"com.apple.quarantine",NULL,0,0,XATTR_NOFOLLOW)>0;
     }
 }

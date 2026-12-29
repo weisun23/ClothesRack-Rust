@@ -1486,6 +1486,12 @@ impl App {
             monitor(true)
         };
         if page == Page::Rack {
+            // 触发带仍在屏幕顶边，展开的挂架避开菜单栏与刘海，横向保持与屏幕等宽。
+            #[cfg(target_os = "macos")]
+            let screen = {
+                let inset = (native::screen(screen.x, screen.y, true).0.y - screen.y).clamp(0, screen.h / 4);
+                rect(screen.x, screen.y + inset, screen.w, screen.h - inset)
+            };
             self.dpi = k.min(screen.w as f32 / 460.);
             let id = device(screen.x, screen.y);
             let offset =

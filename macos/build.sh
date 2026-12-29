@@ -13,8 +13,10 @@ check)
     xcodebuild -version
     rustc -Vv
     for file in macos/native/*.m; do
+        arc="-fobjc-arc"
+        if [[ "$file" == */Pools.m ]]; then arc="-fno-objc-arc"; fi
         xcrun --sdk macosx clang -Wall -Werror=return-type -Werror=implicit-function-declaration \
-            -Werror=incompatible-pointer-types -fobjc-arc -fblocks -mmacosx-version-min=14.0 -fsyntax-only "$file"
+            -Werror=incompatible-pointer-types "$arc" -fblocks -mmacosx-version-min=14.0 -fsyntax-only "$file"
     done
     cargo check --locked --no-default-features --bin ClothesRack --tests
     ;;

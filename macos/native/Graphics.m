@@ -123,12 +123,10 @@ void cr_blit(void *ctx,void *src,CRRect part,CRRect dst,CRRect clip) {
     CGContextRef c=ctx,s=src;
     // 图集只读对应单元。为每个小挂饰复制整张图集会拖慢连续拖动。
     if(part.x<0||part.y<0||(size_t)part.x+part.w>CGBitmapContextGetWidth(s)||(size_t)part.y+part.h>CGBitmapContextGetHeight(s))return;
-    size_t stride=CGBitmapContextGetBytesPerRow(s);
-    uint8_t *first=(uint8_t*)CGBitmapContextGetData(s)+stride*part.y+part.x*4;
-    CGDataProviderRef provider=CGDataProviderCreateWithData(NULL,first,stride*(part.h-1)+(size_t)part.w*4,NULL);
-    if(!provider)return;
-    CGImageRef image=CGImageCreate(part.w,part.h,8,32,stride,CRSpace(),CRFormat(),provider,NULL,true,kCGRenderingIntentDefault);
-    CGDataProviderRelease(provider);
+    CGImageRef atlas=CRCreateImage(CGBitmapContextGetData(s),(int)CGBitmapContextGetWidth(s),(int)CGBitmapContextGetHeight(s));
+    if(!atlas)return;
+    CGImageRef image=CGImageCreateWithImageInRect(atlas,CRBox(part));
+    CGImageRelease(atlas);
     if(!image)return;
     CGContextSaveGState(c);
     CGContextClipToRect(c,CRBox(clip));
@@ -295,9 +293,9 @@ CRBytes cr_ocr(const uint32_t *pixels,int32_t w,int32_t h){
             NSString *s=candidate.string;
             if(!s.length)continue;
             NSMutableArray *words=[NSMutableArray array];
-            NSRegularExpression *pattern=[NSRegularExpression regularExpressionWithPattern:@"\\S+" options:0 error:nil];
+            NSRegularExpression *pattern=[NSRegularExpression regularExpressionWithPattern:@"\\S+" options:0 error:NULL];
             for(NSTextCheckingResult *part in [pattern matchesInString:s options:0 range:NSMakeRange(0,s.length)]){
-                VNRectangleObservation *detail=[candidate boundingBoxForRange:part.range error:nil];
+                VNRectangleObservation *detail=[candidate boundingBoxForRange:part.range error:NULL];
                 CGRect box=detail?detail.boundingBox:item.boundingBox;
                 [words addObject:@{@"text":[s substringWithRange:part.range],@"x":@(MAX(0,(int)round(box.origin.x*w))),
                     @"y":@(MAX(0,(int)round((1-CGRectGetMaxY(box))*h))),@"w":@(MAX(1,(int)round(box.size.width*w))),
