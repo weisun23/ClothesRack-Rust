@@ -1220,7 +1220,13 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
         while transfer::pending_drop() {
             assert_ok(Instant::now() < until && app.dispatch(Some(until))?, "拖放接收超时")?;
         }
-        settle_thumbs(app)
+        // 合成投放不移动运行机的鼠标。等待系统图标时用应用的临时固定，避免触发离开挂架后的自动收起。
+        assert_ok(app.ui.page == Page::Rack, "拖放结果未回到挂架")?;
+        if !app.ui.stay_open {
+            app.action(Act::RackPick(9))?;
+        }
+        settle_thumbs(app)?;
+        assert_ok(app.ui.stay_open && app.ui.page == Page::Rack, "等待图标期间固定挂架意外关闭")
     };
     let target = point(225, 64, app.dpi);
     assert_ok(
@@ -1237,6 +1243,13 @@ fn verify_interactions(app: &mut App, root: &Path, report: &mut fs::File) -> io:
     assert_ok(
         app.s.rack().rods[1].items == expected && app.s.images == before.images,
         "混合拖入的目标、顺序或去重错误",
+    )?;
+    #[cfg(target_os = "macos")]
+    assert_ok(
+        [&text, &link, &folder]
+            .into_iter()
+            .all(|name| app.ui.cache.get(name).is_some_and(|pic| pic.pixels().iter().any(|p| p >> 24 != 0))),
+        "访达文件、应用或文件夹缺少图标像素",
     )?;
     let first = point(200, 35, app.dpi);
     assert_ok(transfer::verify_drop(app.h, first, &[&text], None, true)? != 0, "跨杆文件未提交")?;
