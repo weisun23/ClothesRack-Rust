@@ -116,6 +116,7 @@ fn rack_gallery(app: &mut App) -> io::Result<()> {
 }
 
 /// 原生菜单运行嵌套消息循环。只向隔离线程的焦点控件投递按键，超时取消。
+#[cfg(windows)]
 pub(super) fn choose_first(h: HWND, open: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     thread_local! {
         static ROUND:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
@@ -164,6 +165,10 @@ pub(super) fn choose_first(h: HWND, open: impl FnOnce() -> io::Result<()>) -> io
     assert_ok(steps == 2 && selected == 1, &format!("原生菜单未处理定位和确认 步数 {steps} 选择 {selected}"))?;
     result
 }
+#[cfg(target_os = "macos")]
+pub(super) fn choose_first(h:HWND,open:impl FnOnce()->io::Result<()>)->io::Result<()>{
+    native::verify_menu(h,open)
+}
 
 /// 组合客户区坐标与 MSG.pt 验证随手记的移动与缩放，不移动系统指针。
 pub(super) fn note_mouse(app: &mut App, message: u32, sx: i32, sy: i32) -> io::Result<()> {
@@ -193,6 +198,8 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     };
     let key = |app: &mut App, vk: usize, ctrl: bool| -> io::Result<()> {
         let edit = app.composer.as_ref().ok_or_else(|| io::Error::other("按键前便签已关闭"))?.edit;
+        #[cfg(windows)]
+        {
         let mut keys = [0u8; 256];
         keys[17] = if ctrl { 128 } else { 0 };
         unsafe {
@@ -202,6 +209,12 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
         pump(app, 45)?;
         unsafe {
             SetKeyboardState([0u8; 256].as_ptr());
+        }
+        }
+        #[cfg(target_os="macos")]
+        {
+            native::verify_key(edit,vk,ctrl)?;
+            pump(app,45)?;
         }
         Ok(())
     };
@@ -274,6 +287,8 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     let centered = |b: Area| b.x == work.x + (work.w - b.w) / 2 && b.y == work.y + (work.h - b.h) / 2;
     assert_ok(centered(pos(q.h)), &format!("铅笔打开未居中 {:?}，工作区 {work:?}", pos(q.h)))?;
     assert_ok(unsafe { GetFocus() == edit } && tools::get_text(edit).is_empty(), "随手记没有直接聚焦空编辑框")?;
+    #[cfg(windows)]
+    {
     let context = unsafe { windows_sys::Win32::UI::Input::Ime::ImmGetContext(edit) };
     if !context.is_null() {
         unsafe {
@@ -281,6 +296,9 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
         }
     }
     writeln!(report, "通过 信封铅笔实际命中并聚焦原生 EDIT，输入法上下文可用={}", !context.is_null())?;
+    }
+    #[cfg(target_os="macos")]
+    writeln!(report,"通过 信封铅笔实际命中并聚焦 NSTextView")?;
     input(app, "周五下午三点")?;
     key(app, 13, false)?;
     assert_ok(tools::get_text(edit) == "周五下午三点\n" && app.s.texts.len() == old_len, "Enter 未换行或误提交")?;
@@ -467,7 +485,7 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     assert_ok(pos(qh) == origin && app.s == previous && records::load(&app.root)? == previous, "缩放失去捕获后未还原")?;
     frames.sort_unstable();
     writeln!(report,
-        "通过 48 次连续缩放预览及捕获中断还原，中位数 {} 微秒，P95 {} 微秒，图形对象、窗口对象和进程句柄 {before_handles:?} → {after_handles:?}",
+        "通过 48 次连续缩放预览及捕获中断还原，中位数 {} 微秒，P95 {} 微秒，系统资源计数 {before_handles:?} → {after_handles:?}",
         frames[24], frames[45]
     )?;
     let large = resize(app, (1, 1), delta)?;
@@ -963,7 +981,7 @@ pub(super) fn quick_notes(app: &mut App, report: &mut fs::File) -> io::Result<()
     assert_ok(!app.unsaved_notes(), "放弃后残留草稿")?;
     writeln!(
         report,
-        "通过 隐藏信封与极简、动画收尾及 48 轮草稿恢复和窗口销毁，GDI、USER、进程句柄 {base:?} → {end:?}"
+        "通过 隐藏信封与极简、动画收尾及 48 轮草稿恢复和窗口销毁，系统资源计数 {base:?} → {end:?}"
     )?;
     app.close();
     app.s = saved;
@@ -1226,6 +1244,7 @@ fn project(app: &mut App, report: &mut fs::File) -> io::Result<()> {
 }
 
 /// 在隔离桌面只给当前线程的确认框发回车，确认危险操作默认取消，且不影响主窗口。
+#[cfg(windows)]
 fn verify_cancel(app: &App, report: &mut fs::File) -> io::Result<()> {
     // 系统任务对话框会在返回前继续分发线程消息，测试结果不能借消息队列传回。
     thread_local! {
@@ -1264,6 +1283,11 @@ fn verify_cancel(app: &App, report: &mut fs::File) -> io::Result<()> {
         assert_ok(IsWindow(app.h) != 0, "关闭确认框关闭了主窗口")?;
         writeln!(report, "通过 原生确认框显示、回车默认取消且不提交，主窗口保留")
     }
+}
+#[cfg(target_os="macos")]
+fn verify_cancel(app:&App,report:&mut fs::File)->io::Result<()>{
+    assert_ok(native::verify_cancel() && unsafe{IsWindow(app.h)}!=0,"原生确认框默认操作不安全")?;
+    writeln!(report,"通过 原生确认框默认取消，主窗口保留")
 }
 
 fn visuals(app: &mut App, report: &mut fs::File) -> io::Result<()> {
@@ -1430,7 +1454,10 @@ pub(super) fn run(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     c.data()[100] = 0xff123abc;
     let encoded = c.png()?;
     let task = std::thread::spawn(move || {
+        #[cfg(windows)]
         let pic = native::decode_image(0xc001, &encoded)?;
+        #[cfg(target_os = "macos")]
+        let pic = Canvas::memory(&encoded,32768).ok()?;
         Some(Collected::Image(pic.w, pic.h, pic.pixels().to_vec()))
     });
     while !task.is_finished() {

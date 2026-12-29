@@ -6525,16 +6525,25 @@ let (gdi,user) = native::resource_counts();
             Act::CheckSignature => {
                 let file = std::env::current_exe()?;
                 let signed = update::signing(&file)?;
+                #[cfg(windows)]
+                let summary = {
                 let status = if signed {
                     "Windows 本机信任检查通过"
                 } else {
                     "未签名 · 不能据此验证发布者身份"
                 };
-                let summary = format!(
+                format!(
                     "晾衣架 {}\r\n{status}\r\n\r\nSHA-256\r\n{}\r\n\r\n请与公开发布页同名 .sha256 附件核对。",
                     env!("CARGO_PKG_VERSION"),
                     update::digest(&fs::read(file)?)?
-                );
+                )
+                };
+                #[cfg(target_os="macos")]
+                let summary = {
+                    let status=if signed {"证书签名完整，发布者身份请在系统中核对"} else {"本机临时签名或未签名，无法据此核实发布者"};
+                    format!("晾衣架 {} · macOS\n{status}\n\n可执行文件 SHA-256\n{}\n\n磁盘映像请另按同名校验文件核对。",
+                        env!("CARGO_PKG_VERSION"),update::digest(&fs::read(file)?)?)
+                };
                 edit_dialog("本机版本与签名", &summary, true, false, false, true);
             }
             Act::Releases => {
@@ -12648,6 +12657,10 @@ fn parse_hotkey(value: &str, state: &State, index: usize) -> io::Result<(u32, u3
             _ => return Err(io::Error::other("请使用修饰键和一个字母、数字或功能键")),
         }
     }
+    #[cfg(target_os="macos")]
+    if code == 44 || code>131 {
+        return Err(io::Error::other("请使用字母、数字、空格或 F1 到 F20"));
+    }
     if code == 0 || mask == 0 && code != 44 && !(112..=135).contains(&code) {
         return Err(io::Error::other("请使用组合键或功能键"));
     }
@@ -12796,10 +12809,15 @@ mod command_tests {
         }
         assert_eq!(parse_hotkey(" shift + ctrl + f10 ", &state, 0).unwrap(), (121, 6));
         assert_eq!(parse_hotkey("F1", &state, 0).unwrap(), (112, 0));
+        #[cfg(target_os="macos")]
+        {
+            assert!(parse_hotkey("F24",&state,0).is_err());
+            assert_eq!(parse_hotkey("Cmd+Option+F20",&state,0).unwrap(),(131,3));
+        }
         assert_eq!(parse_hotkey("Ctrl+Alt+Space", &state, 2).unwrap(), (32, 3));
         state.set_hotkey(3, (0, 0));
         assert_eq!(parse_hotkey("Ctrl+Alt+V", &state, 4).unwrap(), (86, 3));
-        for binding in [(112, 0), (83, 3), (81, 6), (135, 9)] {
+        for binding in [(112, 0), (83, 3), (81, 6), (if cfg!(windows){135}else{131}, 9)] {
             let label = desk::key_label(binding.0, binding.1);
             assert_eq!(parse_hotkey(&label, &state, 1).unwrap(), binding)
         }

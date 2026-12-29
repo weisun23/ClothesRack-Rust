@@ -18,6 +18,7 @@ static NSString *lockName;
 static int instanceLock=-1;
 static NSUInteger lastFlags;
 static BOOL polling;
+static BOOL verifyCommand;
 
 @interface CRClock : NSObject
 @property uintptr_t owner;
@@ -73,6 +74,7 @@ bool cr_pop(void *h,uint32_t kind,CREvent *out){
         CREvent event=Data(pending[i]);
         if((!h||event.h==(uintptr_t)h)&&(!kind||event.kind==kind)){
             *out=event;
+            if(CRTesting)verifyCommand=(event.flags&1)!=0;
             [pending removeObjectAtIndex:i];
             return true;
         }
@@ -147,7 +149,7 @@ bool cr_event(CREvent *out,double wait){
     }while(CACurrentMediaTime()<end);
     return false;
 }
-void cr_pump_done(void){CRDrainMenuPool();}
+void cr_pump_done(void){verifyCommand=NO;CRDrainMenuPool();}
 bool CRCallOnMainAndWait(dispatch_semaphore_t signal,double seconds){
     if(!NSThread.isMainThread)return !dispatch_semaphore_wait(signal,dispatch_time(DISPATCH_TIME_NOW,(int64_t)(seconds*NSEC_PER_SEC)));
     double limit=CACurrentMediaTime()+seconds;
@@ -349,7 +351,15 @@ bool cr_key(void *h,int32_t ident,uint32_t flags,uint32_t key){
     bindings[@(counter)]=b;
     return true;
 }
+bool cr_verify_key(void *h,size_t key,bool command){
+    id obj=CRObject(h);
+    if(!CRTesting||![obj isKindOfClass:NSTextView.class])return false;
+    if(key==13&&!command)[obj insertNewline:nil];
+    else CRQueue((CREvent){(uintptr_t)h,CRKeyDown,key,1,0,0,command?1u:0u});
+    return true;
+}
 bool cr_state(int32_t key){
+    if(CRTesting)return key==17&&verifyCommand;
     CGEventSourceStateID state=kCGEventSourceStateCombinedSessionState;
     switch(key){
         case 1:return CGEventSourceButtonState(state,kCGMouseButtonLeft);
@@ -581,7 +591,12 @@ void cr_set(void *h,int32_t op,intptr_t v){
         case 2:p.taskbar=v!=0;ApplyStyle(p);UpdateDock();break;
         case 3:[p makeFirstResponder:field?CRObject(h):p.contentView];break;
         case 4:if(p.canBecomeKeyWindow){[NSApp activate];[p makeKeyAndOrderFront:nil];}break;
-        case 5:capture=v?h:NULL;break;
+        case 5:{
+            void *before=capture;
+            capture=v?h:NULL;
+            if(before&&before!=capture)cr_send(before,CRCancel,0,0);
+            break;
+        }
         case 6:p.sharingType=v?NSWindowSharingNone:NSWindowSharingReadOnly;break;
         case 7:[Cursor(v) set];break;
         case 8:field.hasVerticalScroller=v!=0;break;

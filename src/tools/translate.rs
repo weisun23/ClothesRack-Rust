@@ -472,7 +472,7 @@ impl Toolbox {
             if text.lines().count() != count {
                 continue;
             }
-            let rich = field == OUTPUT && !self.rich.is_null();
+            let rich = cfg!(target_os="macos") || field == OUTPUT && !self.rich.is_null();
             let begin = text
                 .lines()
                 .take(index)
@@ -504,7 +504,7 @@ impl Toolbox {
         unsafe {
             SendMessageW(self.edit[field], 0xb0, (&mut pos as *mut u32) as usize, 0);
         }
-        let sep = if field == OUTPUT && !self.rich.is_null() { 1 } else { 2 };
+        let sep = if cfg!(target_os="macos") || field == OUTPUT && !self.rich.is_null() { 1 } else { 2 };
         let mut offset = 0;
         let row = if text.lines().count() == self.draft.translation.boxes.len() {
             text.lines().position(|v| {

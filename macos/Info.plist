@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+    <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
+    <key>CFBundleDisplayName</key><string>晾衣架</string>
+    <key>CFBundleName</key><string>ClothesRack</string>
+    <key>CFBundleExecutable</key><string>ClothesRack</string>
+    <key>CFBundleIdentifier</key><string>io.github.weisun23.ClothesRack</string>
+    <key>CFBundleIconFile</key><string>ClothesRack.icns</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.0.0</string>
+    <key>CFBundleVersion</key><string>0.0.0</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSMicrophoneUsageDescription</key><string>仅在你勾选麦克风并开始录屏后，将麦克风声音写入本机视频。</string>
+    <key>NSAudioCaptureUsageDescription</key><string>仅在你勾选系统声音并开始录屏后，采集系统播放的声音。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>仅用于手动开启的局域网文件传输。需要双方核对配对码并确认文件。</string>
+    <key>NSDesktopFolderUsageDescription</key><string>仅在你开启系统截图收集或主动选择桌面文件时访问，自动收集只识别带系统截图标记的文件。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+    <key>NSSupportsAutomaticTermination</key><false/>
+    <key>NSSupportsSuddenTermination</key><false/>
+    <key>NSHumanReadableCopyright</key><string>ClothesRack · MIT · 详见应用资源内的 LICENSE.txt</string>
+</dict>
+</plist>

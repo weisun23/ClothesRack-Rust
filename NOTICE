@@ -1,20 +1,20 @@
 晾衣架 · ClothesRack Rust
 
-这是独立的 Windows 原生实现，由早期 Windows 版 ClothesRack（原 PicRope）迁移而来。
+这是独立的 Windows 与 macOS 原生实现，由早期 Windows 版 ClothesRack（原 PicRope）迁移而来。
 项目主页 https://github.com/weisun23/ClothesRack-Rust
 上游项目 https://github.com/alejandrobujan/tendedero
 Copyright (c) 2026 Alejandro Buján
 
 源代码采用 MIT 许可，全文见 LICENSE。上游对 Tendedero 名称和图标的声明原文保留在下方。
-本项目采用独立的名称和 Windows 版图标，未获上游作者背书。界面示例使用本项目生成的合成资料。
+本项目采用独立的名称和图标，未获上游作者背书。界面示例使用本项目生成的合成资料。
 挂架的生肖、节气、四季、像素冒险及其他主题挂饰均为本项目原创矢量图案，以项目许可提供。
-应用通过 windows-sys 调用系统接口，使用 serde 和 serde_json 读写配置。
+Windows 通过 windows-sys 调用系统接口，macOS 通过 AppKit、Core Graphics、Vision 等原生框架提供交互。两端使用 serde 和 serde_json 读写配置。
 离线二维码识别使用 quircs，随包保留 Daniel Beer 与 Friedel Ziegelmayer 的许可声明。
 图片工具通过 image-webp 离线读写 WebP 图片，编码采用无损格式。
 工具箱使用 regex 匹配文本、similar 对比差异、csv 处理表格、quick-xml 和 sqlformat 整理代码、qrcode 生成二维码。
 快捷启动拼音匹配使用 pinyin。工具箱使用 calamine、rust_xlsxwriter、zip 处理 Excel 文件，使用 yaml_serde、pulldown-cmark 解析 YAML 和 Markdown。
 日期与时间换算使用 chrono、chrono-tz，Cron 计划解析使用 croner。
-工具箱使用 jsonschema 校验本机数据，使用 resvg 渲染 SVG、gif 写入动图、encoding_rs 和 chardetng 处理文字编码。MP4 和音频通过 windows 调用本机媒体组件，发布包不附带第三方录制程序。
+工具箱使用 jsonschema 校验本机数据，使用 resvg 渲染 SVG、gif 写入动图、encoding_rs 和 chardetng 处理文字编码。MP4 和音频通过 Windows 本机媒体组件或 macOS 的 ScreenCaptureKit 与 AVFoundation 处理，发布包不附带第三方录制程序。
 局域网文件传输使用 snow 实现 Noise 协议，协议库和所选算法的许可随程序提供。
 依赖版本见 Cargo.lock。发布包的 LICENSE.txt 包含第三方许可全文。
 

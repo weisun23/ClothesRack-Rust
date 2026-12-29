@@ -353,6 +353,22 @@ pub fn drag_out(path:&str,right:bool,cancel:Option<(Area,Area)>)->io::Result<boo
     crate::transfer::drag_selection(path,&[path],false,right,cancel.unwrap_or_default())
 }
 pub fn drop_files(token:usize)->(POINT,Vec<String>){crate::transfer::file_list(token)}
+/// 仅验收进程投递本应用编辑器的按键。外部窗口和系统输入状态不受影响。
+pub fn verify_key(h:HWND,key:usize,ctrl:bool)->io::Result<()> {
+    extern "C" {fn cr_verify_key(h:HWND,vk:usize,command:bool)->bool;}
+    if unsafe{cr_verify_key(h,key,ctrl)}{Ok(())}else{Err(io::Error::other("编辑器按键投递失败"))}
+}
+pub fn verify_menu(h:HWND,open:impl FnOnce()->io::Result<()>)->io::Result<()> {
+    extern "C" {fn cr_select_first(h:HWND);}
+    unsafe {cr_select_first(h);}
+    let result=open();
+    unsafe {cr_select_first(null_mut());}
+    result
+}
+pub fn verify_cancel()->bool {
+    extern "C" {fn cr_verify_cancel()->bool;}
+    unsafe {cr_verify_cancel()}
+}
 pub fn verify_file_drop(window:HWND,path:&Path)->io::Result<()>{
     extern "C"{fn cr_verify_drop(h:HWND,file:*const c_char)->bool;}
     if unsafe{cr_verify_drop(window,cpath(path)?.as_ptr())}{Ok(())}else{Err(io::Error::other("无法投递原生文件"))}

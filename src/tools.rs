@@ -1893,7 +1893,7 @@ rich: native::rich_text(),
         if !self.query.is_empty() {
             self.link(c, rect(w - 43, 75, 25, 28), "×", Action::ClearSearch);
         } else {
-            c.literal("Ctrl+K", rect(w - 65, 75, 47, 28), 11, MUTED, false, true);
+            c.text("Ctrl+K", rect(w - 65, 75, 47, 28), 11, MUTED, false, true);
             fields[SEARCH_BOX].w -= 22;
         }
         if self.selected.is_none() {
@@ -3188,7 +3188,8 @@ rich: native::rich_text(),
                 };
                 let mut lines = text.split('\n');
                 let offset =
-                    lines.by_ref().take(line_no.saturating_sub(1)).map(|s| s.encode_utf16().count() + 2).sum::<usize>();
+                    lines.by_ref().take(line_no.saturating_sub(1))
+                        .map(|s| s.encode_utf16().count() + if cfg!(windows) { 2 } else { 1 }).sum::<usize>();
                 let line = lines.next().unwrap_or("");
                 let mut chars = line.chars();
                 let offset = offset + chars.by_ref().take(col.saturating_sub(1)).map(char::len_utf16).sum::<usize>();

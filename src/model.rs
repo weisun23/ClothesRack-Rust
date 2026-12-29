@@ -175,6 +175,13 @@ pub fn wide(s: &str) -> Vec<u16> {
 fn saved_path(s:&str)->bool {
     Path::new(s).is_absolute() || cfg!(target_os="macos") && matches!(s.as_bytes(),[c,b':',b'\\'|b'/',..] if c.is_ascii_alphabetic())
 }
+/// 在另一端导入的路径仅用于展示、查找和重新关联，不能将带盘符的名称当作 Mac 相对路径打开。
+pub(crate) fn base_name(s:&str)->&str {
+    if cfg!(target_os="macos") && !Path::new(s).is_absolute() && saved_path(s) {
+        return s.rsplit(['/', '\\']).find(|p|!p.is_empty()).unwrap_or(s);
+    }
+    Path::new(s).file_name().and_then(|v|v.to_str()).unwrap_or(s)
+}
 pub fn is_image(s: &str) -> bool {
     matches!(
         Path::new(s).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
@@ -243,7 +250,7 @@ impl Item {
         match self {
             Self::Link(url) => website(url),
             Self::File(path) if path.to_ascii_lowercase().ends_with(".lnk") || cfg!(target_os="macos") && path.ends_with(".app") => {
-                Path::new(path).file_stem().and_then(|v| v.to_str()).unwrap_or(self.name(state))
+                Path::new(base_name(path)).file_stem().and_then(|v| v.to_str()).unwrap_or(self.name(state))
             }
             _ => self.name(state),
         }
@@ -254,7 +261,7 @@ impl Item {
                 store.texts.iter().find(|t| &t.id == id).map(|t| t.content.as_str()).unwrap_or("失效的便签")
             }
             Self::Link(s) => s,
-            Self::Image(s) | Self::File(s) => Path::new(s).file_name().and_then(|v| v.to_str()).unwrap_or(s),
+            Self::Image(s) | Self::File(s) => base_name(s),
         }
     }
 }
@@ -1827,7 +1834,7 @@ impl State {
         if !self.owned.contains(path) {
             return None;
         }
-        let ms = Path::new(path).file_stem()?.to_str()?.strip_prefix("截图_")?.parse::<u64>().ok()?;
+        let ms = Path::new(base_name(path)).file_stem()?.to_str()?.strip_prefix("截图_")?.parse::<u64>().ok()?;
         (ms > 0).then_some(ms)
     }
     /// 升级后没有可靠时间的旧记录从本次加入开始计算。返回新增数量供启动时一次写回。

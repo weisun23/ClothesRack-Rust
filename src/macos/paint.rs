@@ -129,6 +129,7 @@ impl Canvas {
     }
     /// 同一次解码读取原始尺寸，避免鼠标悬停时重新打开原件。
     pub fn load_size(path: &str, limit: i32, max_pixels: u64) -> io::Result<(Self, u32, u32)> {
+        if !Path::new(path).is_absolute() {return Err(io::Error::other("原图片路径需要在本机重新关联"))}
         if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("webp")) {
             let mut decoder =
                 image_webp::WebPDecoder::new(io::BufReader::new(fs::File::open(path)?)).map_err(io::Error::other)?;

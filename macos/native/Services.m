@@ -22,9 +22,17 @@ void cr_option(void *h,uint32_t ident,const char *label,bool checked,void *child
     if(child)item.submenu=CFBridgingRelease(child);
     [menu addItem:item];
 }
+static void *menuOwner;
+void cr_select_first(void *h){if(CRTesting)menuOwner=h;}
 uint32_t cr_popup(void *owner,void *m){
     NSMenu *menu=CFBridgingRelease(m);
     options.selection=0;
+    if(CRTesting&&menuOwner&&CRWindowForHandle(menuOwner)==CRWindowForHandle(owner)){
+        menuOwner=NULL;
+        for(NSMenuItem *item in menu.itemArray)if(!item.separatorItem&&item.enabled){
+            [menu performActionForItemAtIndex:[menu indexOfItem:item]];break;
+        }
+    }
     if(!CRTesting)[menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
     return options.selection;
 }
@@ -34,7 +42,6 @@ static NSModalResponse Dialog(NSAlert *alert){
 }
 int32_t cr_alert(const char *title,const char *body,uint32_t flags){
     @autoreleasepool{
-        if(CRTesting)return 2;
         [NSApplication sharedApplication];
         NSAlert *alert=[NSAlert new];alert.messageText=CRString(title);alert.informativeText=CRString(body);
         alert.alertStyle=(flags&0x30)?NSAlertStyleWarning:NSAlertStyleInformational;
@@ -47,11 +54,14 @@ int32_t cr_alert(const char *title,const char *body,uint32_t flags){
             alert.buttons.firstObject.keyEquivalent=@"";
             alert.buttons.lastObject.keyEquivalent=@"\r";
         }
+        if(CRTesting)return choice&&[alert.buttons.lastObject.keyEquivalent isEqualToString:@"\r"]&&
+            !alert.buttons.firstObject.keyEquivalent.length?2:0;
         NSModalResponse code=Dialog(alert);
         if(!choice)return 1;
         return code==NSAlertFirstButtonReturn?6:code==NSAlertSecondButtonReturn?7:2;
     }
 }
+bool cr_verify_cancel(void){return CRTesting&&cr_alert("晾衣架","验收默认操作",4)==2&&cr_alert("晾衣架","保留草稿",3)==2;}
 static __weak NSTextField *shortcut;
 bool CRReceiveKey(uint32_t hotkey){
     if(!shortcut)return false;
@@ -181,6 +191,14 @@ int64_t cr_tint(uint32_t initial){
     }
 }
 
+// 使用系统 ICU 转写表离线转换，不发送用户内容。
+CRBytes cr_chinese(const char *s,bool traditional){
+    @autoreleasepool{
+        NSMutableString *out=[CRString(s) mutableCopy];
+        CFStringRef transform=traditional?CFSTR("Hans-Hant"):CFSTR("Hant-Hans");
+        return CFStringTransform((__bridge CFMutableStringRef)out,NULL,transform,false)?CRText(out):(CRBytes){0};
+    }
+}
 // 文件只接受本机绝对路径。浏览器仅打开用户明确操作的 HTTP(S) 地址。
 bool cr_open(const char *name,int32_t operation){
     @autoreleasepool{

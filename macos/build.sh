@@ -19,7 +19,9 @@ check)
         xcrun --sdk macosx clang -Wall -Werror=return-type -Werror=implicit-function-declaration \
             -Werror=incompatible-pointer-types "$arc" -fblocks -mmacosx-version-min=14.0 -fsyntax-only "$file" || failed=1
     done
-    cargo check --locked --no-default-features --bin ClothesRack --tests || failed=1
+    if ((failed==0)); then
+        cargo check --locked --no-default-features --bin ClothesRack --tests || failed=1
+    fi
     exit "$failed"
     ;;
 package)

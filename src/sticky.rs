@@ -1213,7 +1213,8 @@ impl App {
             }
         } else {
             q.draft.text.clone_from(&q.draft.original);
-            let len = q.draft.text.encode_utf16().count() as u32 + q.draft.text.matches('\n').count() as u32;
+            let mut len = q.draft.text.encode_utf16().count() as u32;
+            if cfg!(windows) { len += q.draft.text.matches('\n').count() as u32; }
             q.draft.selection = (len, len);
         }
         q.draft.source_row = place.map(|p| p.0);

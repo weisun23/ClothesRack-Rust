@@ -34,11 +34,12 @@ pub(super) fn pump(app: &mut App, ms: u64) -> io::Result<()> {
     }
     Ok(())
 }
-mod plus {
-    use super::*;
-pub(super) fn snap(app: &App, name: &str) -> io::Result<()> {
-    app.frame.as_ref().ok_or_else(|| io::Error::other("缺少窗口帧"))?.save(&app.root.join(format!("{name}.png")))
-}
+#[path="../verify/plus.rs"]
+mod plus;
+fn resources()->io::Result<[u32;3]>{
+    let (objects,timers)=native::resource_counts();
+    let fds=fs::read_dir("/dev/fd")?.count() as u32;
+    Ok([objects,timers,fds])
 }
 include!("../verify_workspace.rs");
 pub fn run()->io::Result<()>{
@@ -105,6 +106,16 @@ pub fn run()->io::Result<()>{
         app.s.add_text(text.into());
     }
     app.save()?;
+    let first=Canvas::load(&files[0],4096)?;
+    assert_ok(copy_text(app.h,"仅用于本次验收") && plain_text().as_deref()==Some("仅用于本次验收"),"独立粘贴板文字异常")?;
+    assert_ok(copy_image(app.h,&first,None) && matches!(read_clip(false,true,false),Some(Clip::Image(v)) if v.pixels()==first.pixels()),"独立粘贴板图片回读异常")?;
+    assert_ok(copy_paths(app.h,&[&files[0],&files[1]]) && copied_files().is_some_and(|p|p==files[..2]),"独立粘贴板文件异常")?;
+    writeln!(report,"通过 独立粘贴板文字、图片像素和多文件回读")?;
+    match std::env::args().nth(2).as_deref(){
+        Some("--note-test")=>return plus::quick_notes(&mut app,&mut report),
+        Some("--plus-test")=>return plus::run(&mut app,&mut report),
+        _=>{}
+    }
     verify_workspace(&mut app,&root,&mut report)?;
     app.close();
     let mut editor=Editor::new(Canvas::load(&files[0],4096)?,false);
@@ -134,6 +145,7 @@ fn smoke(app:&mut App,root:&Path,report:&mut fs::File)->io::Result<()> {
     for i in 0..MATERIALS.len(){
         app.s.theme=i;
         app.paint()?;
+        if i==model::SPRING{plus::snap(app,"挂架预览")?;}
         assert_ok(app.ui.hits.iter().any(|(_,a)|matches!(a,Act::Card(..))),"切换主题后挂件不可用")?;
     }
     writeln!(report,"通过 {} 款主题与六个面板",MATERIALS.len())?;

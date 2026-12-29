@@ -1908,9 +1908,9 @@ use crate::macos::MetadataExt;
         if !matches!(path.try_exists(), Ok(false)) {
             continue;
         }
-        if let Some(name) = path.file_name() {
+        if path.file_name().is_some() {
             missing += 1;
-            wanted.entry(name.to_string_lossy().to_lowercase()).and_modify(|v| *v = None).or_insert(Some(p));
+            wanted.entry(crate::model::base_name(&p).to_lowercase()).and_modify(|v| *v = None).or_insert(Some(p));
         }
     }
     if missing == 0 {
