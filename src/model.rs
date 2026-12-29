@@ -19,7 +19,7 @@ pub struct Material {
 }
 
 // 主题编号已随配置和迁移包持久化，按末尾追加，展示顺序由外观页单独控制。
-pub const MATERIALS: [Material; 92] = [
+pub const MATERIALS: [Material; 97] = [
     // 基础材质
     Material { key: "classic", name: "经典银灰", ink: 0xff385577, cord: 0xffa9bccb, trim: 0xfff5fbff },
     Material { key: "linen", name: "棉麻木夹", ink: 0xff855229, cord: 0xffd89853, trim: 0xffffd59b },
@@ -125,9 +125,17 @@ pub const MATERIALS: [Material; 92] = [
     Material { key: "onyx", name: "黑金典藏", ink: 0xff252737, cord: 0xff202230, trim: 0xffeeb653 },
     Material { key: "matcha", name: "抹茶奶绿", ink: 0xff46642c, cord: 0xff709a57, trim: 0xffffe6b9 },
     Material { key: "berry", name: "莓果撞色", ink: 0xff9b2856, cord: 0xffdf3772, trim: 0xff47c8cd },
+    // 旧编号不变。春夏秋冬按顺序排列，自动跟随和手动选择共用主题。
+    Material { key: "spring-garden", name: "春·花间蝶", ink: 0xff25684b, cord: 0xff62ad71, trim: 0xffffa3b2 },
+    Material { key: "summer-bay", name: "夏·逐浪湾", ink: 0xff105f89, cord: 0xff1ba8c1, trim: 0xffffcc56 },
+    Material { key: "autumn-woods", name: "秋·枫林集", ink: 0xff9c401d, cord: 0xffd5672a, trim: 0xffffc853 },
+    Material { key: "winter-cabin", name: "冬·雪夜灯", ink: 0xff304780, cord: 0xff689cda, trim: 0xffe2f9ff },
+    Material { key: "pixel-trail", name: "像素冒险", ink: 0xff204788, cord: 0xff278cc6, trim: 0xffffce3c },
 ];
 /// 春节绳线沿用普通柔性挂点，编号在已有材质后追加。
 pub const SPRING: usize = 16;
+pub const SEASONS: [usize; 4] = [92, 93, 94, 95];
+pub const PIXEL_TRAIL: usize = 96;
 pub const MAX_ROPES: usize = 8;
 pub const CAPACITY: usize = 50;
 
@@ -466,6 +474,9 @@ pub struct State {
     pub scenes: Vec<Scene>,
     pub scene: usize,
     pub theme: usize,
+    /// 仅在主动开启后按本机月份选用四季主题，普通主题沿用旧配置。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub follow_seasons: bool,
     // 外观仅影响界面绘制，旧配置沿用浅色。工具编号按原版按钮顺序保存。
     pub appearance: usize,
     pub toolbar: Vec<usize>,
@@ -657,6 +668,7 @@ impl Default for State {
             scenes: vec![Scene::new("默认场景".into())],
             scene: 0,
             theme: 0,
+            follow_seasons: false,
             appearance: 0,
             toolbar: default_toolbar(),
             toolbar_customized: false,
@@ -842,6 +854,24 @@ pub const SHORTCUTS: [(&str, usize); 24] = [
     ("屏幕录制", 23),
 ];
 impl State {
+    /// 冬季跨年，无效月份不改变当前外观。
+    pub fn refresh_season(&mut self, month: u16) -> bool {
+        if !self.follow_seasons {
+            return false;
+        }
+        let index = match month {
+            3..=5 => 0,
+            6..=8 => 1,
+            9..=11 => 2,
+            12 | 1 | 2 => 3,
+            _ => return false,
+        };
+        let next = SEASONS[index];
+        let changed = self.theme != next;
+        self.theme = next;
+        changed
+    }
+
     /// 手动设置优先于旧版默认值，不改写用户之前的强调色。
     pub fn linked(&self) -> bool {
         self.theme_link.unwrap_or(self.accent == 0)
@@ -1310,6 +1340,9 @@ impl State {
             || self.theme >= MATERIALS.len()
         {
             return Err(io::Error::other("版本、场景或材质编号无效"));
+        }
+        if self.follow_seasons {
+            self.refresh_season(crate::native::local_time(now()).wMonth);
         }
         let mut tools = HashSet::new();
         self.favorite_tools.retain(|&i| i < crate::tools::CARDS.len() && tools.insert(i));
@@ -1889,6 +1922,7 @@ impl State {
     }
         keep!(
             theme,
+            follow_seasons,
             appearance,
             toolbar,
             toolbar_customized,
@@ -1986,6 +2020,10 @@ impl State {
             return Err(io::Error::other("偏好格式不正确或包含非偏好字段"));
         }
         let mut config = serde_json::to_value(self)?;
+        // 旧版导出的主题都是手选，不能被本机上次的自动换季覆盖。
+        if input.contains_key("theme") && !input.contains_key("follow_seasons") {
+            config["follow_seasons"] = false.into();
+        }
         for (key, v) in input {
             if key != "format" {
                 config[key] = v.clone()
@@ -2068,8 +2106,8 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
         14 => 180.,
         15 => 130.,
         SPRING..=31 => 150.,
-        32..=55 => 136.,
-        72..=79 => 114.,
+        32..=55 | 92..=95 => 136.,
+        72..=79 | PIXEL_TRAIL => 114.,
         84..=87 => 88.,
         _ => 200.,
     };
@@ -2551,6 +2589,48 @@ mod tests {
         assert_eq!(imported.panel_ink(24), old.accent);
     }
 
+    #[test]
+    fn automatic_seasons_follow_local_month_only_when_selected() {
+        let mut state: State = serde_json::from_str(r#"{"theme":16}"#).unwrap();
+        assert!(!state.follow_seasons);
+        assert!(!state.refresh_season(6));
+        assert_eq!(state.theme, SPRING);
+        state.follow_seasons = true;
+        for (month, expected) in [
+            (1, 95),
+            (2, 95),
+            (3, 92),
+            (4, 92),
+            (5, 92),
+            (6, 93),
+            (7, 93),
+            (8, 93),
+            (9, 94),
+            (10, 94),
+            (11, 94),
+            (12, 95),
+            (1, 95),
+        ] {
+            let changed = state.theme != expected;
+            assert_eq!(state.refresh_season(month), changed);
+            assert_eq!(state.theme, expected);
+            assert!(!state.refresh_season(month));
+        }
+        assert!(!state.refresh_season(0));
+        assert!(!state.refresh_season(13));
+        let saved = state.preferences();
+        let mut restored = State::default().with_preferences(saved).unwrap();
+        assert!(restored.follow_seasons);
+        restored.refresh_season(7);
+        assert_eq!(restored.theme, 93);
+        let old = serde_json::json!({"format":"ClothesRack.Preferences.1", "theme":16});
+        let mut fixed = restored.with_preferences(old).unwrap();
+        assert!(!fixed.follow_seasons);
+        assert!(!fixed.refresh_season(10));
+        assert_eq!(fixed.theme, SPRING);
+        assert_eq!(MATERIALS[91].key, "berry");
+        assert_eq!(MATERIALS[96].key, "pixel-trail");
+    }
     #[test]
     fn motion() {
         for i in 0..MATERIALS.len() {

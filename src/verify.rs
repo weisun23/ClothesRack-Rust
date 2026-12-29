@@ -1404,6 +1404,10 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             app.s.font_scale = 115;
             app.action(Act::Series(3, 1))?;
             app.frame.as_ref().unwrap().save(&root.join("en-terms.png"))?;
+            app.action(Act::Series(desk::SEASON_SERIES, 0))?;
+            app.frame.as_ref().unwrap().save(&root.join("en-seasons.png"))?;
+            app.action(Act::Series(8, 0))?;
+            app.frame.as_ref().unwrap().save(&root.join("en-arcade.png"))?;
             app.s.font_scale = scale;
             app.action(Act::Series(desk::ALL_SERIES, 0))?;
         }
@@ -1511,6 +1515,19 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             assert_ok(decorated == records::fingerprint(app.frame.as_ref().unwrap()), "关闭极简后未恢复春节主题")?;
         }
     }
+    // 四挂件、空杆和满杆均走真实窗口。只使用内置合成样本，不读取桌面内容。
+    for (id, style) in MATERIALS.iter().enumerate().skip(model::SPRING) {
+        app.s.theme = id;
+        for count in [0, 4, 16] {
+            if count != 4 && !matches!(id, 23 | 24 | 42 | 64 | 76 | 92..=96) {
+                continue;
+            }
+            app.s.rack_mut().rods[0].items = files.iter().cycle().take(count).cloned().map(Item::Image).collect();
+            app.paint()?;
+            app.frame.as_ref().unwrap().save(&root.join(format!("装饰-{count}-{}.png", style.key)))?;
+        }
+    }
+    writeln!(report, "通过 全部系列单杆四挂件，以及四季、像素冒险等主题的空杆和密排绘制")?;
     app.s.rack_mut().rods[0].items = sample.into_iter().take(2).collect();
     for (id, style) in MATERIALS.iter().enumerate().skip(model::SPRING + 1) {
         app.s.theme = id;
@@ -1558,7 +1575,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         app.ui.pull = stretch(id, 300.);
         app.fit_height(true);
         app.paint()?;
-        if matches!(id, 6 | 7 | 12..=15 | model::SPRING) {
+        if matches!(id, 6 | 7 | 12..=15 | model::SPRING | 92..=96) {
             app.frame.as_ref().unwrap().save(&root.join(format!("pull-{key}.png")))?;
         }
         let after = app.ui.hits.iter().find(|p| p.1 == Act::Card(1, 0)).unwrap().0;
@@ -1569,7 +1586,7 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     }
     writeln!(report, "通过 全系列绳线的单杆和多杆切换、杆名命中及缩略图锚点复核")?;
     // 用同一组挂件与相同位移比较各材质，最后保留彩虹供后面的拖放验收。
-    for id in [1, 12, 13, 14, 15, model::SPRING, 22, 42, 72, 85, 7] {
+    for id in [1, 12, 13, 14, 15, model::SPRING, 22, 42, 72, 85, 92, 93, 94, 95, 96, 7] {
         app.s.theme = id;
         app.ui.pull = 0.;
         app.fit_height(true);
@@ -2145,6 +2162,36 @@ fn verify_gallery(app: &mut App, root: &Path, report: &mut fs::File) -> io::Resu
         click(app, Act::Theme(i))?;
         assert_ok(records::load(root)?.theme == i && unsafe { IsWindowVisible(h) != 0 }, "点击材质后预览消失或未保存")?;
     }
+    snap(app, "像素冒险")?;
+    click(app, back)?;
+    click(app, Act::Series(desk::SEASON_SERIES, 0))?;
+    let original = fs::read(root.join("state.json"))?;
+    for id in model::SEASONS {
+        let b = point(app, Act::Theme(id))?;
+        app.mouse(&MSG { hwnd: app.h, message: WM_MOUSEMOVE, ..unsafe { zeroed() } }, b.x + 9, b.y + 9)?;
+        assert_ok(!app.s.follow_seasons && app.ui.shown_theme(&app.s) == id, "悬停意外开启自动换季")?;
+    }
+    assert_ok(original == fs::read(root.join("state.json"))?, "四季预览修改了配置")?;
+    click(app, Act::FollowSeasons)?;
+    let saved = records::load(root)?;
+    let active = saved.theme;
+    assert_ok(saved.follow_seasons && model::SEASONS.contains(&active) && active == app.s.theme, "自动换季重读不一致")?;
+    snap(app, "自动四季")?;
+    // 用另一季模拟跨月前已经打开的窗口，不修改系统时钟。
+    app.s.theme = if active == model::SEASONS[0] { model::SEASONS[1] } else { model::SEASONS[0] };
+    app.season_minute = 0;
+    app.pulse()?;
+    assert_ok(app.s.theme == active && app.s.follow_seasons, "运行中未按本机月份切换")?;
+    click(app, back)?;
+    snap(app, "四季总览")?;
+    click(app, Act::CurrentTheme)?;
+    assert_ok(app.ui.series == desk::SEASON_SERIES, "自动主题定位错误")?;
+    click(app, Act::FollowSeasons)?;
+    assert_ok(!app.s.follow_seasons && app.s.theme == active, "关闭换季后应锁定当前款式")?;
+    click(app, Act::FollowSeasons)?;
+    click(app, Act::Theme(active))?;
+    assert_ok(!records::load(root)?.follow_seasons && app.s.theme == active, "手动选择当前季节未关闭自动模式")?;
+    click(app, Act::FollowSeasons)?;
     click(app, back)?;
     click(app, Act::Series(3, 0))?;
     app.key(34)?;
@@ -2152,6 +2199,8 @@ fn verify_gallery(app: &mut App, root: &Path, report: &mut fs::File) -> io::Resu
     app.key(39)?;
     assert_ok(app.ui.hot == Act::Theme(45), "键盘翻页未选到秋冬第二款")?;
     app.key(13)?;
+    assert_ok(!app.s.follow_seasons && !records::load(root)?.follow_seasons, "更换系列没有退出自动换季")?;
+    writeln!(report, "通过 四季开关实际点击、悬停不写入、运行中换季、重读、关闭保留、手选和跨系列退出")?;
     click(app, back)?;
     click(app, Act::CurrentTheme)?;
     assert_ok((app.ui.series, app.ui.index, app.s.theme) == (3, 1, 45), "当前主题定位错误")?;

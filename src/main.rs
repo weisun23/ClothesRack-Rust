@@ -514,6 +514,8 @@ struct App {
     tip: HWND,
     /// 材质页独立展示真实挂架，不抢焦点，不接收点击和拖放。
     theme_rack: Option<HWND>,
+    /// 复用现有托盘轮询，每分钟最多核对一次本地月份。
+    season_minute: u64,
     /// 工具箱只在第一次打开时分配，独立于托盘和截图面板的生命周期。
     toolbox: Option<tools::Toolbox>,
     recorder: Option<record::Panel>,
@@ -717,6 +719,7 @@ impl App {
             h,
             tip,
             theme_rack: None,
+            season_minute: 0,
             toolbox: None,
             recorder: None,
             overlay: None,
@@ -2081,8 +2084,8 @@ impl App {
                 14 => (15., 36.),
                 15 => (18., 39.),
                 model::SPRING..=31 => (17., 36.),
-                32..=55 => (18., 34.),
-                72..=79 => (21., 41.),
+                32..=55 | 92..=95 => (18., 34.),
+                72..=79 | model::PIXEL_TRAIL => (21., 41.),
                 84..=87 => (25., 38.),
                 0 | 4 => (22., 41.),
                 _ => (14., 33.),
@@ -2189,6 +2192,18 @@ impl App {
         }
         if self.s.presenting {
             return Ok(());
+        }
+        if self.s.follow_seasons {
+            let at = now();
+            if at / 60000 != self.season_minute {
+                self.season_minute = at / 60000;
+                if self.s.refresh_season(local_time(at).wMonth) {
+                    // 自动模式本身已持久化。跨季只刷新可见窗口，避免触碰用户记录。
+                    records::log(&self.root, &format!("已自动换季 主题={}", MATERIALS[self.s.theme].key));
+                    self.ui.reset_sprites();
+                    self.paint()?;
+                }
+            }
         }
         self.check_organize()?;
         // 定时专注到期先丢弃暂停期间的剪贴板通知，重新建立监视快照。
@@ -4765,6 +4780,7 @@ impl App {
             self.s.panel_zoom = 0;
             self.s.minimal_rack = false;
             self.s.theme = defaults.theme;
+            self.s.follow_seasons = false;
             self.s.line_color = defaults.line_color;
             self.s.line_width = defaults.line_width;
             self.s.line_curve = defaults.line_curve;
@@ -5446,6 +5462,16 @@ impl App {
                 records::log(&self.root, &format!("挂架与设置联动={}", self.s.linked()));
                 self.change()?
             }
+            Act::FollowSeasons if p == Page::Themes => {
+                self.s.follow_seasons = !self.s.follow_seasons;
+                self.s.refresh_season(local_time(now()).wMonth);
+                self.ui.hot = Act::None;
+                self.change()?;
+                records::log(
+                    &self.root,
+                    &format!("跟随四季={} 主题={}", self.s.follow_seasons, MATERIALS[self.s.theme].key),
+                );
+            }
             Act::CurrentTheme if p == Page::Themes => {
                 let (group, page) = desk::theme_location(self.s.theme);
                 return self.action(Act::Series(group, page));
@@ -5461,6 +5487,7 @@ impl App {
                     &self.root,
                     &format!("切换全局材质 {} → {}", MATERIALS[self.s.theme].key, MATERIALS[i].key),
                 );
+                self.s.follow_seasons = false;
                 self.s.theme = i;
                 self.change()?
             }
@@ -9134,7 +9161,10 @@ impl App {
                     return self.action(Act::Series(desk::SOLAR_TERMS, k - 33))
                 }
                 13 | 32
-                    if matches!(self.ui.hot, Act::Theme(_) | Act::Series(..) | Act::ThemeLink | Act::CurrentTheme) =>
+                    if matches!(
+                        self.ui.hot,
+                        Act::Theme(_) | Act::Series(..) | Act::FollowSeasons | Act::ThemeLink | Act::CurrentTheme
+                    ) =>
                 {
                     return self.action(self.ui.hot)
                 }
@@ -9146,14 +9176,23 @@ impl App {
                         .hits
                         .iter()
                         .filter_map(|(_, a)| match a {
-                            // 基础材质按钮独立于四列系列网格，只在 Tab 顺序中参与导航。
-                            Act::Series(group, _) if overview && (*group != 0 || k == 9) => Some(*a),
+                            // Tab 可达额外入口，方向键沿下方卡片网格移动。
+                            Act::Series(group, _)
+                                if overview && (k == 9 || (1..desk::SEASON_SERIES).contains(group)) =>
+                            {
+                                Some(*a)
+                            }
                             Act::Theme(_) => Some(*a),
+                            Act::FollowSeasons | Act::ThemeLink | Act::CurrentTheme
+                                if k == 9 && (overview || self.ui.series == desk::SEASON_SERIES) =>
+                            {
+                                Some(*a)
+                            }
                             _ => None,
                         })
                         .collect();
                     if !choices.is_empty() {
-                        let cols = if choices.len() == 4 { 2 } else { 4 };
+                        let cols = if choices.len() <= 5 { 2 } else { 4 };
                         let step = match k {
                             9 if shift => -1,
                             37 => -1,

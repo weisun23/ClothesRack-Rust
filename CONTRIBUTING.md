@@ -33,7 +33,7 @@ Windows API 的原生导入需要可用的 `dlltool`。已有完整 MinGW-w64 �
 | [工具组合](src/tools/flow.rs) · [表格](src/tools/sheet.rs) · [翻译](src/tools/translate.rs) | 本机步骤、OCR 校对、离线词库、逐次联网确认与凭据 |
 | [局域网传输](src/tools/lan.rs) | 手动单次接收、配对确认、清单校验、系统附件检查和中断清理 |
 | [src/desk.rs](src/desk.rs)、[src/paint.rs](src/paint.rs) | 挂架和面板绘制、交互命中、位图处理及二维码解码 |
-| [assets/charms.svg](assets/charms.svg)、[src/model.rs](src/model.rs) | 主题图集和持久化编号。每格 64 像素，按编号从第 17 号「锦鲤迎春」起一行十格，最后五格为配件。既有编号需保留，展示顺序在 `src/desk.rs` 的 `SERIES` 中调整。 |
+| [assets/charms.svg](assets/charms.svg)、[src/model.rs](src/model.rs) | 主题图集和持久化编号。每格 64 像素，按编号从第 17 号「锦鲤迎春」起一行十格，前八行是主图，后七行是配件。既有编号需保留。`src/desk.rs` 的 `SERIES` 控制展示顺序，`CHARMS` 为每款搭配四种格号，从 0 开始计。SVG 图形和渐变的标识不能重名。 |
 | [src/editor.rs](src/editor.rs)、[src/stitch.rs](src/stitch.rs) | 选区、标注、撤销和滚动拼接 |
 | [src/pin.rs](src/pin.rs)、[src/transfer.rs](src/transfer.rs) | 贴图组、恢复及 OLE 拖放 |
 | [src/model.rs](src/model.rs)、[src/records.rs](src/records.rs) | 配置兼容、资料读写、备份、回收边界与本机 OCR |
