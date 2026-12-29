@@ -352,8 +352,8 @@ fn record_file(
 ) -> io::Result<Option<Complete>> {
     let (w, h) = opts.size(target.bounds);
     let mut next_check = Duration::ZERO;
-#[cfg(target_os="macos")]
-let _capture=crate::macos::Recording::begin(target.bounds, target.window.map(|v|v.0).unwrap_or(0),opts.fps(),opts.system,opts.mic)?;
+    #[cfg(target_os = "macos")]
+    let mut capture = None;
     let mut blank_since = None;
     let _rt = (!opts.gif).then(media::Runtime::start).transpose()?;
     let fps = opts.fps();
@@ -383,6 +383,9 @@ let _capture=crate::macos::Recording::begin(target.bounds, target.window.map(|v|
         if control == PAUSED {
             if !paused {
                 audio.pause();
+                // 暂停时连同麦克风一起释放采集流，不保留暂停期间的数据。
+                #[cfg(target_os = "macos")]
+                drop(capture.take());
                 state.level.store(0, Ordering::Relaxed);
                 state.black.store(0, Ordering::Relaxed);
                 blank_since = None;
@@ -393,6 +396,26 @@ let _capture=crate::macos::Recording::begin(target.bounds, target.window.map(|v|
             continue;
         }
         if paused {
+            #[cfg(target_os = "macos")]
+            {
+                let key = target.window.map(|v| v.0).unwrap_or(0);
+                let open = target.current().and_then(|area| {
+                    crate::macos::Recording::begin(area, key, fps, opts.system, opts.mic)
+                });
+                match open {
+                    Ok(stream) => capture = Some(stream),
+                    Err(e) if last.is_none() => return Err(e),
+                    Err(_) => {
+                        status = "无法重新连接录制目标，已保存此前内容";
+                        break;
+                    }
+                }
+                // 创建流期间用户仍可点击暂停或停止，复核后再提交新帧。
+                if state.control.load(Ordering::Acquire) != RUN {
+                    drop(capture.take());
+                    continue;
+                }
+            }
             if let Err(e) = audio.start(opts.mic, opts.system) {
                 if last.is_none() {
                     return Err(e);
@@ -486,6 +509,8 @@ let _capture=crate::macos::Recording::begin(target.bounds, target.window.map(|v|
         }
     }
     audio.pause();
+    #[cfg(target_os = "macos")]
+    drop(capture.take());
     if state.frames.load(Ordering::Relaxed) == 0 {
         return Err(fail("未能取得画面，未保存空文件"));
     }

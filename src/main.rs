@@ -163,7 +163,7 @@ fn run() -> io::Result<()> {
         #[cfg(target_os = "macos")]
         if !native::start_instance(&root, command_id(&args[1..]).unwrap_or(0))? { return Ok(()); }
         records::install_crash_log(&root);
-        let runtime = paint::Runtime::start()?;
+        let _runtime = paint::Runtime::start()?;
         #[cfg(windows)]
         if OleInitialize(null()) < 0 {
             return Err(io::Error::other("Windows 拖放组件初始化失败"));
@@ -295,7 +295,8 @@ fn run() -> io::Result<()> {
         DestroyIcon(ico);
         #[cfg(windows)]
         OleUninitialize();
-        drop(runtime);
+        #[cfg(windows)]
+        drop(_runtime);
         #[cfg(windows)]
         CloseHandle(_guard);
         Ok(())

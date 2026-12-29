@@ -2,8 +2,8 @@
 #import "Rack.h"
 
 @interface CRSurface : NSView
-@property(nonatomic,strong) NSTrackingArea *tracking;
-@property(nonatomic,strong) NSData *pixels;
+@property (nonatomic, strong) NSTrackingArea *tracking;
+@property (nonatomic, strong) NSData *pixels;
 @property int imageWidth;
 @property BOOL skipHoles;
 @property CGFloat wheel;

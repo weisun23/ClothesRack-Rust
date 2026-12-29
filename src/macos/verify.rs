@@ -1,8 +1,14 @@
 //! Mac 验收使用专属临时目录和合成图。禁用系统剪贴板监听、全局热键和截图目录监听。
 use super::*;
 use std::io::Write;
-extern "C" {fn cr_memory(resident:*mut usize,private:*mut usize);}
-pub(super) fn memory()->(usize,usize){let(mut a,mut b)=(0,0);unsafe{cr_memory(&mut a,&mut b)};(a,b)}
+extern "C" {
+    fn cr_memory(resident: *mut usize, private: *mut usize);
+}
+pub(super) fn memory() -> (usize, usize) {
+    let (mut a, mut b) = (0, 0);
+    unsafe { cr_memory(&mut a, &mut b) };
+    (a, b)
+}
 pub(super) fn assert_ok(b: bool, name: &str) -> io::Result<()> {
     if b {
         Ok(())
@@ -34,46 +40,49 @@ pub(super) fn pump(app: &mut App, ms: u64) -> io::Result<()> {
     }
     Ok(())
 }
-#[path="../verify/plus.rs"]
+#[path = "../verify/plus.rs"]
 mod plus;
-fn resources()->io::Result<[u32;3]>{
-    let (objects,timers)=native::resource_counts();
-    let fds=fs::read_dir("/dev/fd")?.count() as u32;
-    Ok([objects,timers,fds])
+fn resources() -> io::Result<[u32; 3]> {
+    let (objects, timers) = native::resource_counts();
+    let fds = fs::read_dir("/dev/fd")?.count() as u32;
+    Ok([objects, timers, fds])
 }
 include!("../verify_workspace.rs");
-pub fn run()->io::Result<()>{
-    let _rt=paint::Runtime::start()?;
-    let ico=icon();
+pub fn run() -> io::Result<()> {
+    let _rt = paint::Runtime::start()?;
+    let ico = icon();
     init(ico)?;
-    let root=std::env::current_dir()?.join(format!("check-{}",std::process::id()));
+    let root = std::env::current_dir()?.join(format!("check-{}", std::process::id()));
     fs::create_dir(&root)?;
-    let mut report=fs::File::create(root.join("results.txt"))?;
-    let mut app=App::new(root.clone(),ico)?;
-    assert_ok(!app.s.preview_files && !app.s.share_guard && !app.s.collect_image && !app.s.collect_text,"初始隐私开关异常")?;
-    app.s.watch=false;
-    app.s.update_notice=false;
-    app.s.reduce_motion=true;
-    app.s.shortcuts=false;
-    writeln!(report,"macOS · {} · 合成数据原生窗口验收",std::env::consts::ARCH)?;
-    match std::env::args().nth(2).as_deref(){
-        Some("--record-test")=>{
-            sticky::verify(&mut app,&root)?;
-            writeln!(report,"通过 桌面便签提醒、合并、撤销与隐私保护")?;
+    let mut report = fs::File::create(root.join("results.txt"))?;
+    let mut app = App::new(root.clone(), ico)?;
+    assert_ok(
+        !app.s.preview_files && !app.s.share_guard && !app.s.collect_image && !app.s.collect_text,
+        "初始隐私开关异常",
+    )?;
+    app.s.watch = false;
+    app.s.update_notice = false;
+    app.s.reduce_motion = true;
+    app.s.shortcuts = false;
+    writeln!(report, "macOS · {} · 合成数据原生窗口验收", std::env::consts::ARCH)?;
+    match std::env::args().nth(2).as_deref() {
+        Some("--record-test") => {
+            sticky::verify(&mut app, &root)?;
+            writeln!(report, "通过 桌面便签提醒、合并、撤销与隐私保护")?;
             demo::verify(&root)?;
-            writeln!(report,"通过 演示画笔、聚光灯、放大镜及冻结")?;
+            writeln!(report, "通过 演示画笔、聚光灯、放大镜及冻结")?;
             record::verify(&root)?;
-            writeln!(report,"通过 MP4、GIF、静音 AAC、存档、时长、多段裁剪、遮挡与封面回读")?;
-            record::verify_panel(&mut app,&root)?;
-            writeln!(report,"通过 录屏面板和裁剪选区操作")?;
+            writeln!(report, "通过 MP4、GIF、静音 AAC、存档、时长、多段裁剪、遮挡与封面回读")?;
+            record::verify_panel(&mut app, &root)?;
+            writeln!(report, "通过 录屏面板和裁剪选区操作")?;
             return Ok(());
         }
-        Some("--tools-test")=>{
+        Some("--tools-test") => {
             app.save()?;
             app.open(Page::Tools)?;
-            return tools::verify(&mut app,&root,&mut report);
+            return tools::verify(&mut app, &root, &mut report);
         }
-        _=>{}
+        _ => {}
     }
     for i in 0..9 {
         let mut c = Canvas::new(660, 400)?;
@@ -106,52 +115,71 @@ pub fn run()->io::Result<()>{
         app.s.add_text(text.into());
     }
     app.save()?;
-    let first=Canvas::load(&files[0],4096)?;
-    assert_ok(copy_text(app.h,"仅用于本次验收") && plain_text().as_deref()==Some("仅用于本次验收"),"独立粘贴板文字异常")?;
-    assert_ok(copy_image(app.h,&first,None) && matches!(read_clip(false,true,false),Some(Clip::Image(v)) if v.pixels()==first.pixels()),"独立粘贴板图片回读异常")?;
-    assert_ok(copy_paths(app.h,&[&files[0],&files[1]]) && copied_files().is_some_and(|p|p==files[..2]),"独立粘贴板文件异常")?;
-    writeln!(report,"通过 独立粘贴板文字、图片像素和多文件回读")?;
-    match std::env::args().nth(2).as_deref(){
-        Some("--note-test")=>return plus::quick_notes(&mut app,&mut report),
-        Some("--plus-test")=>return plus::run(&mut app,&mut report),
-        _=>{}
+    let first = Canvas::load(&files[0], 4096)?;
+    assert_ok(
+        copy_text(app.h, "仅用于本次验收") && plain_text().as_deref() == Some("仅用于本次验收"),
+        "独立粘贴板文字异常",
+    )?;
+    assert_ok(
+        copy_image(app.h, &first, None)
+            && matches!(read_clip(false,true,false),Some(Clip::Image(v)) if v.pixels()==first.pixels()),
+        "独立粘贴板图片回读异常",
+    )?;
+    assert_ok(
+        copy_paths(app.h, &[&files[0], &files[1]]) && copied_files().is_some_and(|p| p == files[..2]),
+        "独立粘贴板文件异常",
+    )?;
+    writeln!(report, "通过 独立粘贴板文字、图片像素和多文件回读")?;
+    match std::env::args().nth(2).as_deref() {
+        Some("--note-test") => return plus::quick_notes(&mut app, &mut report),
+        Some("--plus-test") => return plus::run(&mut app, &mut report),
+        _ => {}
     }
-    verify_workspace(&mut app,&root,&mut report)?;
+    verify_workspace(&mut app, &root, &mut report)?;
     app.close();
-    let mut editor=Editor::new(Canvas::load(&files[0],4096)?,false);
-    editor.area=editor.bounds();
+    let mut editor = Editor::new(Canvas::load(&files[0], 4096)?, false);
+    editor.area = editor.bounds();
     editor.choose(5);
-    editor.begin((130,120),String::new());
-    editor.end((270,240));
-    files::verify_stamp(&root,&files[..2],editor.stamp()?)?;
-    files::verify_export(&root,&files[..2])?;
+    editor.begin((130, 120), String::new());
+    editor.end((270, 240));
+    files::verify_stamp(&root, &files[..2], editor.stamp()?)?;
+    files::verify_export(&root, &files[..2])?;
     files::verify_archive(&mut app)?;
-    writeln!(report,"通过 批量标注、无损 WebP、PDF 拼图和跨目录迁移")?;
-    smoke(&mut app,&root,&mut report)?;
-    writeln!(report,"通过 macOS 应用级验证")?;
+    writeln!(report, "通过 批量标注、无损 WebP、PDF 拼图和跨目录迁移")?;
+    smoke(&mut app, &root, &mut report)?;
+    writeln!(report, "通过 macOS 应用级验证")?;
     Ok(())
 }
-fn smoke(app:&mut App,root:&Path,report:&mut fs::File)->io::Result<()> {
-    for (page,label) in [(Page::Home,"首页"),(Page::Settings,"设置"),(Page::Images,"图片篮子"),(Page::Texts,"文字信封"),(Page::Search,"搜索"),(Page::Scenes,"工作场景")]{
+fn smoke(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
+    for (page, label) in [
+        (Page::Home, "首页"),
+        (Page::Settings, "设置"),
+        (Page::Images, "图片篮子"),
+        (Page::Texts, "文字信封"),
+        (Page::Search, "搜索"),
+        (Page::Scenes, "工作场景"),
+    ] {
         app.open(page)?;
         settle_thumbs(app)?;
         app.paint()?;
-        plus::snap(app,label)?;
+        plus::snap(app, label)?;
     }
     app.open(Page::Rack)?;
-    app.slide=None;
-    app.timer(PULSE,0);
+    app.slide = None;
+    app.timer(PULSE, 0);
     settle_thumbs(app)?;
-    for i in 0..MATERIALS.len(){
-        app.s.theme=i;
+    for i in 0..MATERIALS.len() {
+        app.s.theme = i;
         app.paint()?;
-        if i==model::SPRING{plus::snap(app,"挂架预览")?;}
-        assert_ok(app.ui.hits.iter().any(|(_,a)|matches!(a,Act::Card(..))),"切换主题后挂件不可用")?;
+        if i == model::SPRING {
+            plus::snap(app, "挂架预览")?;
+        }
+        assert_ok(app.ui.hits.iter().any(|(_, a)| matches!(a, Act::Card(..))), "切换主题后挂件不可用")?;
     }
-    writeln!(report,"通过 {} 款主题与六个面板",MATERIALS.len())?;
-    let before=app.s.clone();
+    writeln!(report, "通过 {} 款主题与六个面板", MATERIALS.len())?;
+    let before = app.s.clone();
     app.s.validate()?;
     app.save()?;
-    assert_ok(records::load(root)?==app.s && app.s.images==before.images,"设置回读失败")?;
+    assert_ok(records::load(root)? == app.s && app.s.images == before.images, "设置回读失败")?;
     Ok(())
 }

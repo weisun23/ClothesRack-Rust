@@ -1,6 +1,6 @@
 //! Finder 拖放只提供复制，先协商目标，再由主控制器处理完整内容。
-use crate::{native::*,macos::{Bytes}, App,Area};
-use std::{io,cell::RefCell};
+use crate::{macos::Bytes, native::*, App, Area};
+use std::{cell::RefCell, io};
 pub const RECEIVE: u32 = WM_APP + 32;
 pub const OVER: u32 = WM_APP + 33;
 pub enum Content {
@@ -40,36 +40,55 @@ fn available(pt: POINT, release: bool) -> bool {
 pub fn take() -> Option<(POINT, Content)> {
     INBOX.with(|q| q.borrow_mut().pop_front())
 }
-extern "C"{
-    fn cr_drop_target(h:HWND,enable:bool);
-    fn cr_drag(payload:*const u8,n:usize,right:bool,cancel:Area,rack:Area)->bool;
-    fn cr_dropped(token:usize)->Bytes;
+extern "C" {
+    fn cr_drop_target(h: HWND, enable: bool);
+    fn cr_drag(payload: *const u8, n: usize, right: bool, cancel: Area, rack: Area) -> bool;
+    fn cr_dropped(token: usize) -> Bytes;
 }
 #[no_mangle]
-extern "C" fn cr_drop_allowed(x:i32,y:i32,release:bool)->bool{available(POINT{x,y},release)}
-pub fn register(h:HWND)->bool {unsafe{cr_drop_target(h,true)};true}
-pub fn revoke(h:HWND){unsafe{cr_drop_target(h,false)}}
-pub fn drag_selection(value:&str,files:&[&str],link:bool,right:bool,(cancel,rack):(Area,Area))->io::Result<bool>{
-    let data=serde_json::to_vec(&(value,files,link))?;
-    Ok(unsafe{cr_drag(data.as_ptr(),data.len(),right,cancel,rack)})
+extern "C" fn cr_drop_allowed(x: i32, y: i32, release: bool) -> bool {
+    available(POINT { x, y }, release)
 }
-pub fn file_list(token:usize)->(POINT,Vec<String>){
-    let data=unsafe{cr_dropped(token)}.take().unwrap_or_default();
-    let (x,y,paths)=serde_json::from_slice::<(i32,i32,Vec<String>)>(&data).unwrap_or_default();
-    (POINT{x,y},paths)
+pub fn register(h: HWND) -> bool {
+    unsafe { cr_drop_target(h, true) };
+    true
 }
-pub(crate) fn receive(app:&mut App,hwnd:HWND,token:usize,x:i32,y:i32)->io::Result<()>{
-    if hwnd!=app.h{
-        let m=MSG{hwnd,message:DROP,wParam:token,pt:POINT{x,y},..unsafe{std::mem::zeroed()}};
+pub fn revoke(h: HWND) {
+    unsafe { cr_drop_target(h, false) }
+}
+pub fn drag_selection(
+    value: &str,
+    files: &[&str],
+    link: bool,
+    right: bool,
+    (cancel, rack): (Area, Area),
+) -> io::Result<bool> {
+    let data = serde_json::to_vec(&(value, files, link))?;
+    Ok(unsafe { cr_drag(data.as_ptr(), data.len(), right, cancel, rack) })
+}
+pub fn file_list(token: usize) -> (POINT, Vec<String>) {
+    let data = unsafe { cr_dropped(token) }.take().unwrap_or_default();
+    let (x, y, paths) = serde_json::from_slice::<(i32, i32, Vec<String>)>(&data).unwrap_or_default();
+    (POINT { x, y }, paths)
+}
+pub(crate) fn receive(app: &mut App, hwnd: HWND, token: usize, x: i32, y: i32) -> io::Result<()> {
+    if hwnd != app.h {
+        let m = MSG { hwnd, message: DROP, wParam: token, pt: POINT { x, y }, ..unsafe { std::mem::zeroed() } };
         app.event(&m)?;
         return Ok(());
     }
-    let (point,paths)=file_list(token);
-    if paths.is_empty(){return Ok(())}
-    let what = if paths.len()==1 && crate::model::web(&paths[0]) { Content::Url(paths[0].clone()) }
-    else if paths.iter().all(|s|std::path::Path::new(s).is_absolute()) { Content::Files(paths) }
-    else {return Err(io::Error::other("请拖入本机文件或有效网址"))};
-    INBOX.with(|q|q.borrow_mut().push_back((point,what)));
-    app.event(&MSG{hwnd,message:RECEIVE,..unsafe{std::mem::zeroed()}})?;
+    let (point, paths) = file_list(token);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let what = if paths.len() == 1 && crate::model::web(&paths[0]) {
+        Content::Url(paths[0].clone())
+    } else if paths.iter().all(|s| std::path::Path::new(s).is_absolute()) {
+        Content::Files(paths)
+    } else {
+        return Err(io::Error::other("请拖入本机文件或有效网址"));
+    };
+    INBOX.with(|q| q.borrow_mut().push_back((point, what)));
+    app.event(&MSG { hwnd, message: RECEIVE, ..unsafe { std::mem::zeroed() } })?;
     Ok(())
 }
