@@ -224,7 +224,7 @@ CRBytes cr_pdf(const char *s,size_t page,size_t *count){
         *count=CGPDFDocumentGetNumberOfPages(doc);
         if(!*count||!CGPDFDocumentIsUnlocked(doc)){CGPDFDocumentRelease(doc);return (CRBytes){0};}
         CGPDFPageRef sheet=CGPDFDocumentGetPage(doc,MIN(page+1,*count));
-        CGRect box=CGPDFPageGetBoxRect(sheet,kCGPDFCropBox);
+        CGRect box=sheet?CGPDFPageGetBoxRect(sheet,kCGPDFCropBox):CGRectZero;
         if(!sheet||box.size.width<1||box.size.height<1){CGPDFDocumentRelease(doc);return (CRBytes){0};}
         double k=MIN(1024./box.size.width,1240./box.size.height);
         size_t w=MAX(1,round(k*box.size.width)),h=MAX(1,round(k*box.size.height));

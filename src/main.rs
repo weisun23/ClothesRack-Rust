@@ -2874,7 +2874,10 @@ if native::external_power() { self.ambient_start = Some(Instant::now()); }
         let dir = folder.clone();
         self.discard_scan = false;
         self.scanning = Some(std::thread::Builder::new().name("screenshots".into()).spawn(move || {
+            #[cfg(windows)]
             let rows = watch.poll(&dir, true);
+            #[cfg(target_os = "macos")]
+            let rows = watch.poll_images(&dir, true, macos::system_screenshot);
             (watch, rows)
         })?);
         self.timer(WATCH_RESULT, 80);

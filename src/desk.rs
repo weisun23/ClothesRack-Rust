@@ -894,7 +894,7 @@ pub fn key_label(k: u32, m: u32) -> String {
     format!(
         "{}{}{}{}{}",
         if m & 2 != 0 { if cfg!(target_os="macos") {"Cmd+"} else {"Ctrl+"} } else { "" },
-        if m & 1 != 0 { "Alt+" } else { "" },
+        if m & 1 != 0 { if cfg!(target_os="macos") { "Option+" } else { "Alt+" } } else { "" },
         if m & 4 != 0 { "Shift+" } else { "" },
         if m & 8 != 0 { if cfg!(target_os="macos") {"Control+"} else {"Win+"} } else { "" },
         match k {

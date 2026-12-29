@@ -56,6 +56,7 @@ extern void *CRMainWindow;
 extern void *CRClipboardOwner;
 extern void CRDrainMenuPool(void);
 extern void CRCheckClipboard(void);
+extern bool CRReceiveKey(uint32_t hotkey);
 extern void CRQueue(CREvent event);
 extern uint32_t CRVirtualKey(unsigned short key);
 extern CGDirectDisplayID CRDisplayForRect(CRRect r);

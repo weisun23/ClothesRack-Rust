@@ -1,5 +1,5 @@
 // AppKit 在主线程中维护窗口。投递的事件只有数值副本，不能在代理回调中重入 Rust 控制器。
-#import "Rack.h"
+#import "Surface.h"
 #import <Carbon/Carbon.h>
 #import <sys/file.h>
 #import <sys/stat.h>
@@ -34,13 +34,6 @@ static NSMutableArray<CRClock *> *clocks;
 @property BOOL taskbar;
 @property BOOL maximized;
 @property NSRect restore;
-@end
-@interface CRSurface : NSView
-@property(nonatomic,strong) NSTrackingArea *tracking;
-@property(nonatomic,strong) NSData *pixels;
-@property int imageWidth;
-@property BOOL skipHoles;
-@property CGFloat wheel;
 @end
 
 void *CRHandle(id obj){return (__bridge void*)obj;}
@@ -114,7 +107,7 @@ static double CheckHitRegions(void){
         if(!panel.visible||panel.kind!=0||panel.styleBits&32)continue;
         CRSurface *view=(CRSurface*)panel.contentView;
         BOOL skip=NO;
-        if(view.skipHoles&&capture!=CRHandle(panel)&&view.imageWidth>0){
+        if(view.skipHoles&&capture!=CRHandle(panel)&&view.imageWidth>0&&!NSEvent.pressedMouseButtons){
             NSPoint pt=[view convertPoint:panel.mouseLocationOutsideOfEventStream fromView:nil];
             if(NSPointInRect(pt,view.bounds)){
                 delay=MIN(delay,0.025);
@@ -228,26 +221,26 @@ int32_t cr_singleton(const char *root,size_t action){
 @end
 static CRDelegate *receiver;
 
-static void MenuCommand(NSMenu *menu,NSString *title,SEL action,NSString *key){
+static void CRMenuCommand(NSMenu *menu,NSString *title,SEL action,NSString *key){
     [menu addItemWithTitle:title action:action keyEquivalent:key];
 }
 static void InstallMenu(void){
     NSMenu *bar=[NSMenu new];
     NSMenuItem *app=[bar addItemWithTitle:@"" action:NULL keyEquivalent:@""];
     NSMenu *about=[[NSMenu alloc] initWithTitle:@"晾衣架"];
-    MenuCommand(about,@"关于晾衣架",@selector(orderFrontStandardAboutPanel:),@"");
+    CRMenuCommand(about,@"关于晾衣架",@selector(orderFrontStandardAboutPanel:),@"");
     [about addItem:NSMenuItem.separatorItem];
-    MenuCommand(about,@"隐藏晾衣架",@selector(hide:),@"h");
-    MenuCommand(about,@"退出晾衣架",@selector(terminate:),@"q");
+    CRMenuCommand(about,@"隐藏晾衣架",@selector(hide:),@"h");
+    CRMenuCommand(about,@"退出晾衣架",@selector(terminate:),@"q");
     app.submenu=about;
     NSMenu *edit=[[NSMenu alloc] initWithTitle:@"编辑"];
-    MenuCommand(edit,@"撤销",@selector(undo:),@"z");
-    MenuCommand(edit,@"重做",@selector(redo:),@"Z");
+    CRMenuCommand(edit,@"撤销",@selector(undo:),@"z");
+    CRMenuCommand(edit,@"重做",@selector(redo:),@"Z");
     [edit addItem:NSMenuItem.separatorItem];
-    MenuCommand(edit,@"剪切",@selector(cut:),@"x");
-    MenuCommand(edit,@"拷贝",@selector(copy:),@"c");
-    MenuCommand(edit,@"粘贴",@selector(paste:),@"v");
-    MenuCommand(edit,@"全选",@selector(selectAll:),@"a");
+    CRMenuCommand(edit,@"剪切",@selector(cut:),@"x");
+    CRMenuCommand(edit,@"拷贝",@selector(copy:),@"c");
+    CRMenuCommand(edit,@"粘贴",@selector(paste:),@"v");
+    CRMenuCommand(edit,@"全选",@selector(selectAll:),@"a");
     [bar addItemWithTitle:@"编辑" action:NULL keyEquivalent:@""].submenu=edit;
     NSApp.mainMenu=bar;
 }
@@ -324,7 +317,7 @@ static OSStatus HotKey(EventHandlerCallRef next,EventRef event,void *ctx){
        key.signature!=0x4352414B)return eventNotHandledErr;
     CRBinding *b=bindings[@(key.id)];
     if(!b)return eventNotHandledErr;
-    cr_send((void*)b.owner,CRHotkey,b.ident,b.detail);
+    if(!CRReceiveKey(b.detail)&&!NSApp.modalWindow)cr_send((void*)b.owner,CRHotkey,b.ident,b.detail);
     return noErr;
 }
 static void InstallKeys(void){

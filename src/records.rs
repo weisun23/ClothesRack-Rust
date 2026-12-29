@@ -824,7 +824,11 @@ impl Watch {
             Err(_) => self.waiting_since.is_none(),
         }
     }
+    #[cfg(any(windows, test))]
     pub fn poll(&mut self, folder: &Path, enabled: bool) -> Vec<(PathBuf, u64)> {
+        self.poll_images(folder, enabled, |_| true)
+    }
+    pub fn poll_images(&mut self, folder: &Path, enabled: bool, accept: fn(&Path) -> bool) -> Vec<(PathBuf, u64)> {
         let mut out = vec![];
         if !enabled {
             self.stamp = None;
@@ -850,7 +854,7 @@ impl Watch {
             let mut map = HashMap::new();
             for f in files.flatten() {
                 let p = f.path();
-                if !is_image(&p.to_string_lossy()) {
+                if !is_image(&p.to_string_lossy()) || !accept(&p) {
                     continue;
                 }
                 let Ok(time) = f.metadata().and_then(|m| m.modified()) else { continue };
@@ -872,7 +876,7 @@ impl Watch {
                 return true;
             }
             *tries = tries.saturating_add(1);
-            if !self.known.contains_key(p) {
+            if !self.known.contains_key(p) || !accept(p) {
                 return false;
             }
             if let Ok(image) = Canvas::load(&p.to_string_lossy(), 32768) {

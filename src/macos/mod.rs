@@ -102,6 +102,12 @@ pub(crate) fn local_entry(path:&Path)->io::Result<fs::Metadata>{
     if !unsafe{cr_local_file(cpath(path)?.as_ptr())}{return Err(io::Error::other("请先将云端文件下载到本机"))}
     fs::symlink_metadata(path)
 }
+/// 仅凭图片扩展名无法区分系统截图、用户拖入的照片和下载文件。先核对本机截图来源，再允许解码。
+pub(crate) fn system_screenshot(path:&Path)->bool {
+    let Ok(name)=cpath(path) else{return false};
+    if !path.is_absolute()||!path.symlink_metadata().is_ok_and(|m|m.is_file())||!unsafe{cr_local_file(name.as_ptr())}{return false}
+    unsafe {libc::getxattr(name.as_ptr(),c"com.apple.metadata:kMDItemIsScreenCapture".as_ptr(),std::ptr::null_mut(),0,0,libc::XATTR_NOFOLLOW)>0}
+}
 pub(crate) fn interfaces()->io::Result<Vec<(Ipv4Addr,Ipv4Addr)>>{
     let mut out=Vec::new();
     let mut list=null_mut();

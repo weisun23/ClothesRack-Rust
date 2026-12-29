@@ -1204,7 +1204,8 @@ impl Default for State {
             click_copy: true,
             click_open: true,
             double_open: true,
-            watch: true,
+            // Mac 系统截图默认可能与其他桌面文件混放，首次使用由用户单独启用。
+            watch: cfg!(windows),
             focus_until: 0,
             clip_pause_until: 0,
             ignore_phrases: Vec::new(),
