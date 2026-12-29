@@ -2,7 +2,7 @@
 name = "clothesrack"
 version = "5.0.0"
 edition = "2021"
-description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
+description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的原生工具"
 repository = "https://github.com/weisun23/ClothesRack-Rust"
 readme = "README.md"
 license = "MIT"
@@ -15,10 +15,16 @@ path = "src/main.rs"
 [[bin]]
 name = "ClothesRackSetup"
 path = "src/setup.rs"
+required-features = ["windows-installer"]
 
 [[bin]]
 name = "pack"
 path = "tools/pack.rs"
+required-features = ["windows-installer"]
+
+[features]
+default = ["windows-installer"]
+windows-installer = []
 
 [dependencies]
 # 手动配对的局域网文件传输只编译本机使用的 Noise 算法。
@@ -32,12 +38,6 @@ chardetng = "1"
 # 仅在本地处理，禁用 JSON Schema 的网络和文件引用加载器。
 jsonschema = { version = "0.67", default-features = false }
 resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
-windows = { version = "0.62", features = [
-    "Data_Pdf", "Storage_Streams", "Win32_System_WinRT",
-    "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
-    "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Com", "Win32_System_Memory",
-    "Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"
-] }
 calamine = { version = "0.38", default-features = false }
 rust_xlsxwriter = { version = "0.107", default-features = false }
 # 9.0 系列兼容 Rust 自带 Windows GNU 工具链，不需要额外安装系统汇编工具。
@@ -67,6 +67,22 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Win32_UI_Controls", "Win32_UI_Shell_Common",
     "Win32_UI_Accessibility", "Win32_System_Variant", "Win32_Networking_WinHttp", "Win32_NetworkManagement_IpHelper"
 ] }
+
+# 消息编号和几何结构沿用现有控制器的定义，平台服务仅编入相应系统。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Pdf", "Storage_Streams", "Win32_System_WinRT",
+    "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Com", "Win32_System_Memory",
+    "Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 已在锁文件中的成熟库，供原生平台替代原 Windows 系统服务。
+base64 = "0.23.1"
+sha2 = { version = "0.11", default-features = false }
+getrandom = "0.4"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

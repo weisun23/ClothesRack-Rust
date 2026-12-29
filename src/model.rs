@@ -6,6 +6,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
 /// 挂架、样卡和设置面板共用颜色。深色用于白字底，绳色和点缀色用于挂件。
@@ -170,6 +171,10 @@ pub fn now() -> u64 {
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+/// Mac 读 Windows 迁移包时保留原始绝对路径作为未连接引用，绝不把外部文件登记为自有截图。
+fn saved_path(s:&str)->bool {
+    Path::new(s).is_absolute() || cfg!(target_os="macos") && matches!(s.as_bytes(),[c,b':',b'\\'|b'/',..] if c.is_ascii_alphabetic())
+}
 pub fn is_image(s: &str) -> bool {
     matches!(
         Path::new(s).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
@@ -237,7 +242,7 @@ impl Item {
         }
         match self {
             Self::Link(url) => website(url),
-            Self::File(path) if path.to_ascii_lowercase().ends_with(".lnk") => {
+            Self::File(path) if path.to_ascii_lowercase().ends_with(".lnk") || cfg!(target_os="macos") && path.ends_with(".app") => {
                 Path::new(path).file_stem().and_then(|v| v.to_str()).unwrap_or(self.name(state))
             }
             _ => self.name(state),
@@ -1692,7 +1697,7 @@ impl State {
         let text = if matches!(item, Item::Note(_)) { item.name(self) } else { "" };
         let image = matches!(item, Item::Image(_));
         let file = matches!(item, Item::File(_));
-        let app = matches!(ext.as_str(), "lnk" | "exe" | "url" | "appref-ms");
+        let app = matches!(ext.as_str(), "lnk" | "exe" | "url" | "appref-ms") || cfg!(target_os="macos") && ext=="app";
         self.rack().rods.iter().position(|rod| {
             if rod.rule.is_empty() || rod.items.len() >= CAPACITY {
                 return false;
@@ -1706,7 +1711,7 @@ impl State {
                     "网址" => matches!(item, Item::Link(_)) || web(text.trim()),
                     "代码" => !text.is_empty() && note_kind(text) == "代码",
                     "文件" => file && !app && !path.is_dir(),
-                    "文件夹" => file && path.is_dir(),
+                    "文件夹" => file && !app && path.is_dir(),
                     "软件" => file && app,
                     _ if v.starts_with("*.") => (file || image) && ext.eq_ignore_ascii_case(&v[2..]),
                     _ if v.starts_with("app:") => {
@@ -2195,14 +2200,14 @@ impl State {
                     || row.items.iter().any(|it| match it {
                         Item::Link(s) => !web(s),
                         Item::Note(id) => !note_ids.contains(id),
-                        _ => !Path::new(it.path()).is_absolute() || it.path().contains('\0'),
+                        _ => !saved_path(it.path()) || it.path().contains('\0'),
                     })
                 {
                     return Err(io::Error::other("挂件数量或来源无效"));
                 }
             }
         }
-        if self.images.iter().any(|s| !Path::new(s).is_absolute() || s.contains('\0')) {
+        if self.images.iter().any(|s| !saved_path(s) || s.contains('\0')) {
             return Err(io::Error::other("图片路径无效"));
         }
         self.min = self.min.clamp(40, 240);
@@ -2795,6 +2800,8 @@ impl State {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
+#[cfg(windows)]
+{
         let ok = unsafe {
             MoveFileExW(
                 wide(&temp.to_string_lossy()).as_ptr(),
@@ -2807,6 +2814,11 @@ impl State {
         } else {
             Ok(())
         }
+}
+#[cfg(target_os = "macos")]
+{
+fs::rename(&temp,path)
+}
     }
 }
 

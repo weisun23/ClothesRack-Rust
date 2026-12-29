@@ -12,6 +12,7 @@ use std::{
     fmt::Write as _,
     sync::atomic::AtomicUsize,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::*;
 
 const LIMIT: usize = 4_000_000;
@@ -390,6 +391,7 @@ pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &Ato
     Ok(out)
 }
 
+#[cfg(windows)]
 fn uuid() -> io::Result<String> {
     let mut g = unsafe { zeroed() };
     if unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut g) } != 0 {
@@ -401,7 +403,10 @@ fn uuid() -> io::Result<String> {
         g.data1, g.data2, g.data3
     ))
 }
+#[cfg(target_os = "macos")]
+fn uuid() -> io::Result<String> { crate::macos::uuid() }
 
+#[cfg(windows)]
 pub(crate) fn encode_bytes(bytes: &[u8]) -> io::Result<String> {
     let mut len = 0;
     let call = |p, n| unsafe {
@@ -415,6 +420,7 @@ pub(crate) fn encode_bytes(bytes: &[u8]) -> io::Result<String> {
     }
     Err(invalid("无法进行 Base64 编码"))
 }
+#[cfg(windows)]
 pub(crate) fn decode_bytes(s: &str) -> io::Result<Vec<u8>> {
     let mut len = 0;
     unsafe {
@@ -440,6 +446,8 @@ pub(crate) fn decode_bytes(s: &str) -> io::Result<Vec<u8>> {
     }
     Err(io::Error::other("请检查 Base64 格式"))
 }
+#[cfg(target_os="macos")]
+pub(crate) use crate::macos::{decode_bytes,encode_bytes};
 fn base64(s: &str, inverse: bool) -> io::Result<String> {
     if inverse {
         String::from_utf8(decode_bytes(s)?).map_err(|_| io::Error::other("解码结果不是 UTF-8 文本"))
@@ -474,9 +482,12 @@ fn random_index(n: usize) -> io::Result<usize> {
     let cap = u32::MAX - (u32::MAX % n as u32);
     loop {
         let mut buf = [0u8; 4];
+#[cfg(windows)]
         if unsafe { BCryptGenRandom(null_mut(), buf.as_mut_ptr(), 4, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } != 0 {
             return Err(invalid("系统随机源不可用"));
         }
+#[cfg(target_os="macos")]
+getrandom::fill(&mut buf).map_err(|_| invalid("系统随机源不可用"))?;
         let value = u32::from_le_bytes(buf);
         if value < cap {
             return Ok(value as usize % n);
@@ -1657,6 +1668,7 @@ fn money(s: &str, m: usize) -> io::Result<String> {
 }
 
 const EPOCH: i64 = 11644473600000;
+#[cfg(windows)]
 use windows_sys::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime,
 };
@@ -1666,7 +1678,10 @@ pub(crate) fn date_ms(s: &str, local: bool) -> io::Result<i64> {
     let cap = re.captures(s).ok_or_else(|| invalid("请输入 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss.SSS"))?;
     let part = |i: usize| cap.get(i).map_or(0, |s| s.as_str().parse::<u16>().unwrap_or_default());
     let milli = cap.get(7).map_or(0, |s| part(7) * 10u16.pow((3 - s.len()) as u32));
-    let mut dt = SYSTEMTIME {
+#[cfg(target_os="macos")]
+{crate::macos::date_ms([part(1),part(2),part(3),part(4),part(5),part(6),milli],local && cap.get(8).is_none())}
+#[cfg(windows)]
+{    let mut dt = SYSTEMTIME {
         wYear: part(1),
         wMonth: part(2),
         wDay: part(3),
@@ -1690,12 +1705,16 @@ pub(crate) fn date_ms(s: &str, local: bool) -> io::Result<i64> {
     }
     Ok((((file.dwHighDateTime as u64) << 32 | file.dwLowDateTime as u64) / 10000) as i64 - EPOCH)
 }
+}
 
 fn date_from_ms(ms: i64, local: bool) -> io::Result<String> {
     if !(-EPOCH..=253402300799999).contains(&ms) {
         return Err(invalid("日期超出 1601 到 9999 年的范围"));
     }
-    let ticks = (ms + EPOCH) as u64 * 10000;
+#[cfg(target_os="macos")]
+{crate::macos::timestamp(ms,local)}
+#[cfg(windows)]
+{    let ticks = (ms + EPOCH) as u64 * 10000;
     let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let mut dt: SYSTEMTIME = unsafe { zeroed() };
     if unsafe { FileTimeToSystemTime(&file, &mut dt) } == 0 {
@@ -1711,6 +1730,7 @@ fn date_from_ms(ms: i64, local: bool) -> io::Result<String> {
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
         dt.wYear, dt.wMonth, dt.wDay, dt.wHour, dt.wMinute, dt.wSecond, dt.wMilliseconds
     ))
+}
 }
 
 fn timestamp(s: &str, m: usize) -> io::Result<String> {

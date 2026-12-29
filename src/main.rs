@@ -1,5 +1,7 @@
-#![windows_subsystem = "windows"]
-//! 晾衣架 Windows 原生版本。应用状态只归消息循环所有，耗时的用户操作不会重入事件处理。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+//! 系统事件由各平台原生窗口投递，挂架、截图、贴图和工具共用同一消息控制器。
+#[cfg(target_os = "macos")]
+mod macos;
 mod demo;
 mod desk;
 mod editor;
@@ -7,20 +9,26 @@ mod files;
 mod lang;
 mod launcher;
 mod model;
+#[cfg_attr(target_os = "macos", path = "macos/native.rs")]
 mod native;
 mod organize;
+#[cfg_attr(target_os = "macos", path = "macos/paint.rs")]
 mod paint;
 mod pin;
 mod record;
 mod records;
 mod shot;
+#[cfg_attr(target_os = "macos", path = "macos/startup.rs")]
 mod startup;
 mod sticky;
 mod stitch;
 mod storage;
 mod tools;
+#[cfg_attr(target_os = "macos", path = "macos/transfer.rs")]
 mod transfer;
+#[cfg_attr(target_os = "macos", path = "macos/update.rs")]
 mod update;
+#[cfg_attr(target_os = "macos", path = "macos/verify.rs")]
 mod verify;
 use desk::{hit, Act, Page, Ui};
 use editor::Editor;
@@ -36,6 +44,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stitch::Stitch;
+#[cfg(windows)]
 use windows_sys::{
     core::w,
     Win32::System::{
@@ -44,6 +53,8 @@ use windows_sys::{
         Threading::*,
     },
 };
+#[cfg(target_os = "macos")]
+use windows_sys::core::w;
 const PULSE: usize = 1;
 const INFO: usize = 3;
 const FILES: usize = 4;
@@ -127,6 +138,8 @@ fn run() -> io::Result<()> {
         }
         let portable = records::portable(&std::env::current_exe()?, args.iter().any(|a| a == "--portable"));
         let root = records::root(portable)?;
+        #[cfg(windows)]
+        let (_guard, title) = {
         let mut mutex = String::from("Local\\ClothesRack.Rust.Preview.2");
         let mut title = String::from("晾衣架 · Rust");
         if portable {
@@ -145,14 +158,20 @@ fn run() -> io::Result<()> {
             }
             return Ok(());
         }
+(_guard,title)
+};
+        #[cfg(target_os = "macos")]
+        if !native::start_instance(&root, command_id(&args[1..]).unwrap_or(0))? { return Ok(()); }
         records::install_crash_log(&root);
         let runtime = paint::Runtime::start()?;
+        #[cfg(windows)]
         if OleInitialize(null()) < 0 {
             return Err(io::Error::other("Windows 拖放组件初始化失败"));
         }
         let ico = icon();
         init(ico)?;
         let mut app = App::new(root, ico)?;
+        #[cfg(windows)]
         if portable {
             SetWindowTextW(app.h, wide(&title).as_ptr());
         }
@@ -259,24 +278,31 @@ fn run() -> io::Result<()> {
         drop(app);
         if let Some((path, release)) = pending {
             if let Err(e) = update::validate(&path, &release).and_then(|_| {
-                std::process::Command::new(&path)
+                #[cfg(windows)]
+                {                 std::process::Command::new(&path)
                     .args(["--silent", "--wait-for-exit", &std::process::id().to_string()])
                     .current_dir(&root)
                     .spawn()
-                    .map(|_| ())
+                    .map(|_| ()) }
+                #[cfg(target_os = "macos")]
+                { update::install(&path) }
             }) {
                 records::log(&root, &format!("退出安装失败 {e}"));
                 error("更新未能启动，请重新检查更新");
             }
         }
+        #[cfg(windows)]
         DestroyIcon(ico);
+        #[cfg(windows)]
         OleUninitialize();
         drop(runtime);
+        #[cfg(windows)]
         CloseHandle(_guard);
         Ok(())
     }
 }
 
+#[cfg(windows)]
 fn startup(change: Option<bool>) -> io::Result<bool> {
     if records::portable(&std::env::current_exe()?, std::env::args_os().any(|a| a == "--portable")) {
         if change == Some(true) {
@@ -290,6 +316,7 @@ fn signed(b: isize) -> (i32, i32) {
     (b as i16 as i32, (b >> 16) as i16 as i32)
 }
 /// 跟随 Windows 的客户端动画偏好，未能读取时保留默认设置。
+#[cfg(windows)]
 fn animations() -> bool {
     let mut enabled = 1i32;
     unsafe {
@@ -297,6 +324,8 @@ fn animations() -> bool {
     }
     enabled != 0
 }
+#[cfg(target_os = "macos")]
+fn animations() -> bool { native::animations_enabled() }
 /// 预览优先停在选区右侧，横向取景改用上下紧凑条。采集时面板和阴影都在框外。
 fn scroll_bar(screen: Area, selection: Area, dpi: f32) -> (Area, bool, f32) {
     let right = selection.x + selection.w;
@@ -351,6 +380,7 @@ fn dock_scroll(m: Area, selection: Area, k: f32) -> (Area, bool, f32) {
     local
 }
 /// 在目标中心和内侧四角核验顶层窗口，防止把其他窗口滚动内容拼进选区。
+#[cfg(windows)]
 fn scroll_window(r: Area) -> HWND {
     let at = |x, y| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
     let root = at(r.x + r.w / 2, r.y + r.h / 2);
@@ -364,6 +394,8 @@ fn scroll_window(r: Area) -> HWND {
     }
     root
 }
+#[cfg(target_os = "macos")]
+fn scroll_window(r: Area) -> HWND { native::scroll_target(r) }
 fn scroll_frame(screen: Area, selection: Area) -> io::Result<Canvas> {
     let mut mask = Canvas::new(screen.w, screen.h)?;
     let r = selection.shifted(-screen.x, -screen.y);
@@ -421,6 +453,7 @@ fn preview_slot(work: Area, panel: Area, height: i32, dpi: f32) -> Area {
 fn pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) < 0 }
 }
+#[cfg(windows)]
 fn track_leave(h: HWND) -> bool {
     let mut track = TRACKMOUSEEVENT {
         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -430,6 +463,8 @@ fn track_leave(h: HWND) -> bool {
     };
     unsafe { TrackMouseEvent(&mut track) != 0 }
 }
+#[cfg(target_os = "macos")]
+fn track_leave(h: HWND) -> bool { !h.is_null() }
 fn ask_number(title: &str, n: i32, min: i32, max: i32) -> Option<i32> {
     let text = input(&format!("{title}（{min}～{max}）"), &n.to_string(), false)?;
     let v = text.trim().parse::<i32>().ok().filter(|&v| v >= min && v <= max);
@@ -589,6 +624,7 @@ struct App {
     frame_pending: bool,
     frame_at: Instant,
     frame_period: Duration,
+    #[cfg(windows)]
     frame_clock: HANDLE,
     notified: u32,
     // 剪贴板读取串行进行，切换场景或暂停收集时废弃尚未提交的结果。
@@ -706,6 +742,7 @@ impl Drop for App {
             let _ = job.join();
         }
         unsafe {
+            #[cfg(windows)]
             if !self.frame_clock.is_null() {
                 CloseHandle(self.frame_clock);
             }
@@ -724,6 +761,7 @@ impl App {
         let def = s.rack().default;
         let h = window("晾衣架 · Rust", WS_EX_ACCEPTFILES)?;
         // 绘图主窗只用快捷键。搜索框和文字标注有各自的 EDIT 窗口，继续使用中文输入法。
+        #[cfg(windows)]
         unsafe {
             windows_sys::Win32::UI::Input::Ime::ImmAssociateContext(h, null_mut());
         }
@@ -796,6 +834,7 @@ impl App {
             frame_pending: false,
             frame_at: Instant::now(),
             frame_period: Duration::from_secs_f64(1. / 60.),
+            #[cfg(windows)]
             frame_clock: unsafe {
                 CreateWaitableTimerExW(
                     null(),
@@ -1393,6 +1432,7 @@ impl App {
         self.edge = None;
         self.pins.retain(|p| !p.preview);
         self.frame_pending = false;
+        #[cfg(windows)]
         if !self.frame_clock.is_null() {
             unsafe { CancelWaitableTimer(self.frame_clock) };
         }
@@ -1447,11 +1487,13 @@ impl App {
         };
         if page == Page::Rack {
             self.dpi = k.min(screen.w as f32 / 460.);
-            let mut mode: DEVMODEW = unsafe { zeroed() };
-            mode.dmSize = std::mem::size_of_val(&mode) as u16;
             let id = device(screen.x, screen.y);
             let offset =
                 self.s.displays.get(&id).map_or(0, |v| (v.top as f32 * self.dpi).round() as i32).min(screen.h / 5);
+            #[cfg(windows)]
+            let hz = {
+            let mut mode: DEVMODEW = unsafe { zeroed() };
+            mode.dmSize = std::mem::size_of_val(&mode) as u16;
             let display = wide(&id);
             let hz = if unsafe { EnumDisplaySettingsW(display.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0
                 && mode.dmDisplayFrequency > 1
@@ -1460,6 +1502,10 @@ impl App {
             } else {
                 60
             };
+hz
+};
+            #[cfg(target_os = "macos")]
+            let hz = native::refresh_rate(screen);
             self.frame_period = Duration::from_secs_f64(1. / f64::from(hz));
             self.area = rect(
                 screen.x,
@@ -1566,6 +1612,8 @@ impl App {
             && animations()
         {
             // 省电模式和电池供电时不触发环境帧。只在挂架展开初期使用已有消息泵。
+#[cfg(windows)]
+{
             use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
             let mut power: SYSTEM_POWER_STATUS = unsafe { zeroed() };
             if unsafe { GetSystemPowerStatus(&mut power) } != 0
@@ -1574,6 +1622,11 @@ impl App {
             {
                 self.ambient_start = Some(Instant::now());
             }
+}
+#[cfg(target_os = "macos")]
+{
+if native::external_power() { self.ambient_start = Some(Instant::now()); }
+}
         }
         self.timer(CACHE, 0);
         self.paint()?;
@@ -1588,6 +1641,7 @@ impl App {
         self.frame_pending = true;
     }
     /// 主循环与隔离验收共用同一个消息泵。仅动画期间等待单次高精度时钟，旧系统退回消息超时。
+    #[cfg(windows)]
     fn dispatch(&mut self, until: Option<Instant>) -> io::Result<bool> {
         // WM_TIMER 在持续输入时可能排在队尾。以单调时钟确定截止时间，消息泵最长只等到卡片到期。
         if self.shot_until.is_some_and(|t| t <= Instant::now()) {
@@ -3758,6 +3812,7 @@ impl App {
                     continue;
                 }
                 let path = item.path().to_owned();
+                #[cfg(windows)]
                 let task = std::thread::Builder::new().name("recycle".into()).spawn(move || unsafe {
                     if OleInitialize(null()) < 0 {
                         return false;
@@ -3766,6 +3821,8 @@ impl App {
                     OleUninitialize();
                     done
                 });
+                #[cfg(target_os="macos")]
+                let task=std::thread::Builder::new().name("recycle".into()).spawn(move||recycle(&path));
                 let job = match task {
                     Ok(t) => t,
                     Err(e) => {
@@ -5190,9 +5247,12 @@ impl App {
         let overlay = self.pins.iter().filter(|p| !p.preview).count();
         let conflicts = self.ui.conflicts.count_ones();
         let (working, private) = verify::memory();
+#[cfg(windows)]
         let (gdi, user) = unsafe {
             (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS))
         };
+#[cfg(target_os = "macos")]
+let (gdi,user) = native::resource_counts();
         let mut timing = self.ui.frame_times.iter().copied().collect::<Vec<_>>();
         timing.sort_unstable();
         let speed = if timing.is_empty() {
@@ -5207,13 +5267,14 @@ impl App {
         };
         format!(
             concat!(
-                "晾衣架 Rust {} · Windows x64\r\n显示器 {} 个，窗口缩放 {:.0}%\r\n",
+                "晾衣架 Rust {} · {}\r\n显示器 {} 个，窗口缩放 {:.0}%\r\n",
                 "全局快捷键{}，冲突 {} 项\r\n登录启动{}，截图目录监听{}\r\n",
                 "剪贴板图片收集{}，文字收集{}\r\n专注模式{}，每日备份{}，选区恢复{}\r\n",
                 "固定贴图 {} 张，缩略图缓存 {:.1} MiB\r\n",
-                "工作集 {:.1} MiB，私有提交 {:.1} MiB，GDI {}，USER {}\r\n挂架绘制 {}"
+                "工作集 {:.1} MiB，私有提交 {:.1} MiB，{} {}，{} {}\r\n挂架绘制 {}"
             ),
             env!("CARGO_PKG_VERSION"),
+            if cfg!(windows) { "Windows x64" } else { "macOS" },
             displays().len(),
             self.dpi * 100.,
             state(self.s.shortcuts),
@@ -5229,8 +5290,8 @@ impl App {
             self.ui.thumbs as f64 / 1048576.,
             working as f32 / 1024.,
             private as f32 / 1024.,
-            gdi,
-            user,
+            if cfg!(windows) { "GDI" } else { "窗口" },gdi,
+            if cfg!(windows) { "USER" } else { "计时器" },user,
             speed
         ) + &records::crash_summary(&self.root)
     }
@@ -6282,6 +6343,13 @@ impl App {
                 }
             }
             Act::Migrate => {
+                #[cfg(target_os="macos")]
+                let source = {
+                    let Some(path)=select_directory("选择 Windows 1.x 的 data 资料目录") else{return Ok(())};
+                    PathBuf::from(path)
+                };
+                #[cfg(windows)]
+                let source = {
                 let base = std::env::var_os("LOCALAPPDATA")
                     .map(PathBuf::from)
                     .ok_or_else(|| io::Error::other("找不到本机应用数据目录"))?;
@@ -6293,6 +6361,8 @@ impl App {
                     let Some(path) = directory() else { return Ok(()) };
                     source = PathBuf::from(path)
                 }
+                source
+                };
                 let path = records::legacy_file(&source, "state.json")?;
                 let old = State::read(&path, true)?;
                 if old.scenes.iter().any(|s| s.legacy_id.is_none()) {
@@ -6497,7 +6567,7 @@ impl App {
                 }
             }
             Act::License => {
-                let file = std::env::current_exe()?.with_file_name("LICENSE.txt");
+                let file = std::env::current_exe()?.with_file_name(if cfg!(target_os="macos") {"../Resources/LICENSE.txt"} else {"LICENSE.txt"});
                 if file.is_file() {
                     shell(&file.to_string_lossy(), None);
                 } else {
@@ -7917,6 +7987,7 @@ impl App {
     }
 
     /// 旧程序不理解新字段和新增主题。回退前必须另存一份可回到新版的资料，不在后台切换版本。
+    #[cfg(windows)]
     fn recover_version(&mut self) -> io::Result<()> {
         if self.updates.is_some() || self.pending_update.is_some() {
             self.flash("请先结束当前更新");
@@ -8095,6 +8166,11 @@ impl App {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            Ok(Downloaded(path,release)) => {
+                self.offer_macos_update(path,release)?;
+            }
+            #[cfg(windows)]
             Ok(Downloaded(path, release)) => {
                 let signer =
                     if update::signing(&path)? { "Windows 签名验证通过" } else { "未签名，请确认来源" };
@@ -9716,6 +9792,8 @@ impl App {
             return self.paint();
         }
         let center = POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+        #[cfg(windows)]
+        let ok = {
         let hwnd = unsafe { WindowFromPoint(center) };
         let point = ((center.y as u16 as u32) << 16 | center.x as u16 as u32) as isize;
         let ok = unsafe {
@@ -9734,6 +9812,10 @@ impl App {
                 && GetAncestor(hwnd, GA_ROOT) == *target
                 && SendMessageTimeoutW(hwnd, message, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, null_mut()) != 0
         };
+ok
+};
+        #[cfg(target_os = "macos")]
+        let ok = native::scroll_step(*target,center);
         if !ok {
             s.status = "自动滚动不可用，请手动滚动";
             self.scroll_auto = false;
@@ -12536,7 +12618,10 @@ fn parse_hotkey(value: &str, state: &State, index: usize) -> io::Result<(u32, u3
     let (mut code, mut mask) = (0, 0);
     for part in value.to_ascii_uppercase().split('+') {
         match part.trim() {
+            "CMD" | "COMMAND" if cfg!(target_os = "macos") => mask |= 2,
             "CTRL" => mask |= 2,
+            "OPTION" | "OPT" if cfg!(target_os = "macos") => mask |= 1,
+            "CONTROL" if cfg!(target_os = "macos") => mask |= 8,
             "ALT" => mask |= 1,
             "SHIFT" => mask |= 4,
             "WIN" => mask |= 8,

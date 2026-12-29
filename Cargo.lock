@@ -302,6 +302,7 @@ dependencies = [
 name = "clothesrack"
 version = "5.0.0"
 dependencies = [
+ "base64",
  "calamine",
  "chardetng",
  "chrono",
@@ -309,9 +310,11 @@ dependencies = [
  "croner",
  "csv",
  "encoding_rs",
+ "getrandom 0.4.4",
  "gif",
  "image-webp",
  "jsonschema",
+ "libc",
  "pinyin",
  "pulldown-cmark",
  "qrcode",
@@ -322,6 +325,7 @@ dependencies = [
  "rust_xlsxwriter",
  "serde",
  "serde_json",
+ "sha2",
  "similar",
  "snow",
  "sqlformat",

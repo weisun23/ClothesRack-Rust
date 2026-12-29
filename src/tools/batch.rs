@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{Read, Write},
-    os::windows::fs::MetadataExt,
 };
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+#[cfg(target_os="macos")]
+use crate::macos::MetadataExt;
 
 fn checked(stop: &AtomicUsize) -> io::Result<()> {
     if stop.load(Ordering::Relaxed) == usize::MAX {
@@ -419,12 +422,15 @@ fn plan(paths: &[&str], rule: &str, in_place: bool) -> io::Result<Vec<String>> {
     Ok(names)
 }
 /// MoveFileW 不替换已有文件。中途取消或失败时，按相反顺序恢复已完成的改名。
+#[cfg(windows)]
 pub(super) fn move_new(source: &str, dest: &str) -> io::Result<()> {
     if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(wide(source).as_ptr(), wide(dest).as_ptr()) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
+#[cfg(target_os = "macos")]
+pub(super) fn move_new(source:&str,dest:&str)->io::Result<()> {crate::macos::move_new(Path::new(source),Path::new(dest))}
 fn rename(paths: &[&str], names: &[String], dir: Option<&Path>, stop: &AtomicUsize) -> io::Result<String> {
     let mut text = String::new();
     let mut changed: Vec<(String, String)> = vec![];

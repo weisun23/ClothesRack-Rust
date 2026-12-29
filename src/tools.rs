@@ -8,6 +8,7 @@ use std::{
         Arc,
     },
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 pub(crate) mod batch;
@@ -418,6 +419,9 @@ impl App {
             122 | 127 => return self.open_recorder(i == 127),
             123..=125 => return self.demo(i as u32),
             126 => return self.desktop_note(None),
+            #[cfg(target_os="macos")]
+            32..=35 => return native::system_tool(i),
+            #[cfg(windows)]
             32..=35 => {
                 let file = ["calc.exe", "Magnify.exe", "notepad.exe", "charmap.exe"][i - 32];
                 let mut dir = [0u16; 32768];
@@ -463,11 +467,13 @@ const COUNT: usize = 8;
 pub(super) const SURFACE: *const u16 = w!("ClothesRack.Tools.Bitmap");
 pub(super) const DARK: *const u16 = w!("ClothesRack.Tools.Dark");
 pub(super) const WINDOW: *const u16 = w!("ClothesRack.Tools.Native");
+#[cfg(windows)]
 const WM_PRINTCLIENT_LOCAL: u32 = 0x0318;
 const EM_SEL: u32 = 0xb1;
 const EM_LIMIT: u32 = 0xc5;
 const EM_CUE: u32 = 0x1501;
 
+#[cfg(windows)]
 unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
         // 随手记与工具箱共用普通窗口的绘制和原生输入，只有随手记在失焦时收起。
@@ -788,6 +794,7 @@ impl Drop for Toolbox {
             RemovePropW(self.h, SURFACE);
             RemovePropW(self.h, DARK);
             DestroyWindow(self.h);
+            #[cfg(windows)]
             if !self.rich.is_null() {
                 FreeLibrary(self.rich);
             }
@@ -922,6 +929,7 @@ fn saved_bounds([left, top, right, bottom]: [i32; 4]) -> Option<RECT> {
 }
 
 /// 便签和工具窗都用这套消息过程承载多行输入框，复用字号、深色和输入事件。
+#[cfg(windows)]
 pub(super) fn register_editor(icon: HICON) -> io::Result<HINSTANCE> {
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -941,6 +949,8 @@ pub(super) fn register_editor(icon: HICON) -> io::Result<HINSTANCE> {
         Ok(instance)
     }
 }
+#[cfg(target_os = "macos")]
+pub(super) fn register_editor(_icon:HICON) -> io::Result<HINSTANCE>{ Ok(std::ptr::null_mut()) }
 
 impl Toolbox {
     fn new(icon: HICON, s: &State, separate: bool) -> io::Result<Self> {
@@ -968,7 +978,10 @@ impl Toolbox {
             let mut this = Self {
                 h,
                 initial_bounds: [0; 4],
+#[cfg(windows)]
                 rich: LoadLibraryExW(w!("Msftedit.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32),
+#[cfg(target_os="macos")]
+rich: native::rich_text(),
                 edit: [null_mut(); COUNT],
                 fonts: [null_mut(); 2],
                 font_size: (0, 0),
@@ -3517,6 +3530,7 @@ fn save_text(path: &Path, text: &str) -> io::Result<()> {
 }
 pub(crate) fn save_bytes(path: &Path, text: &[u8]) -> io::Result<()> {
     use std::io::Write;
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let temp = path.with_file_name(format!(".rack-{}-{}.tmp", std::process::id(), now()));
     let mut file = fs::File::create_new(&temp)?;
@@ -3524,6 +3538,8 @@ pub(crate) fn save_bytes(path: &Path, text: &[u8]) -> io::Result<()> {
         file.write_all(text)?;
         file.sync_all()?;
         drop(file);
+#[cfg(windows)]
+{
         if unsafe {
             MoveFileExW(
                 wide(&temp.to_string_lossy()).as_ptr(),
@@ -3534,6 +3550,11 @@ pub(crate) fn save_bytes(path: &Path, text: &[u8]) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
+}
+#[cfg(target_os = "macos")]
+{
+fs::rename(&temp,path)?;
+}
         Ok(())
     })();
     if result.is_err() {
@@ -5302,6 +5323,7 @@ impl Toolbox {
 }
 
 /// 隔离桌面直接打印客户区及原生输入框，始终不采集用户桌面。
+#[cfg(windows)]
 pub(super) fn snapshot_edits(h: HWND, frame: &Canvas, fields: &[HWND], path: &Path) -> io::Result<()> {
     let mut shot = Canvas::new(frame.w, frame.h)?;
     let dc = shot.screen_dc();
@@ -5327,6 +5349,8 @@ pub(super) fn snapshot_edits(h: HWND, frame: &Canvas, fields: &[HWND], path: &Pa
     }
     shot.save(path)
 }
+#[cfg(target_os = "macos")]
+pub(super) fn snapshot_edits(h:HWND,_frame:&Canvas,_fields:&[HWND],path:&Path)->io::Result<()> { native::snapshot(h,path) }
 
 impl Toolbox {
     pub(super) fn snapshot(&self, path: &Path) -> io::Result<()> {
@@ -5410,6 +5434,7 @@ pub(super) fn verify_return(app: &mut App, root: &Path) -> io::Result<()> {
 }
 
 /// 验收覆盖真实点击、搜索输入、窗口缩放和工作线程的返回路径，只使用合成内容。
+#[cfg(windows)]
 pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::Result<()> {
     use crate::verify::{assert_ok, pump};
     use std::io::Write;
@@ -6225,6 +6250,7 @@ pub(super) fn verify(app: &mut App, root: &Path, report: &mut fs::File) -> io::R
 }
 
 /// 仅由隔离窗口站验收调用，使用真实系统编辑框粘贴本次生成的合成内容。
+#[cfg(windows)]
 pub(super) fn verify_clip(app: &mut App, paste: impl Fn() -> String) -> io::Result<()> {
     use crate::verify::{assert_ok, pump};
     fn wait(app: &mut App) -> io::Result<()> {
@@ -6295,6 +6321,7 @@ pub(super) fn verify_clip(app: &mut App, paste: impl Fn() -> String) -> io::Resu
 }
 
 /// 连续打开关闭并切换运行中的任务。输入来自合成文本，实际文件和剪贴板不参与。
+#[cfg(windows)]
 pub(super) fn stress_tools(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     use crate::verify::{assert_ok, memory, pump};
     use std::io::Write;
@@ -6404,6 +6431,7 @@ pub(super) fn stress_tools(app: &mut App, report: &mut fs::File) -> io::Result<(
 }
 
 /// Windows OCR 可用时由专项验收调用，不给未安装语言包的电脑增加启动依赖。
+#[cfg(windows)]
 pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
     app.direct_tool(3)?;
     app.toolbox.as_mut().unwrap().open_path(path)?;
@@ -6532,6 +6560,7 @@ pub(super) fn verify_ocr(app: &mut App, path: &str) -> io::Result<()> {
 }
 
 /// 真实读取多图工作网格，确认相同首行在用户决定前不会删除。
+#[cfg(windows)]
 pub(super) fn check_ocr_table(app: &mut App) -> io::Result<()> {
     // 消息泵尚未交还时切换两次，保证覆盖“线程已返回但尚未接收”以及“仍在运行”两条路径。
     let token = app.toolbox.as_ref().unwrap().job.as_ref().unwrap().stop.clone();

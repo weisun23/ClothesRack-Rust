@@ -945,6 +945,7 @@ impl App {
     /// 系统演示模式和协助会话是明确的 Windows 信号。可按用户选择再匹配前台会议进程。
     /// 进入后仅允许用户手动退出，信号短暂中断不自动显示私人内容。
     pub(super) fn check_sharing(&mut self, foreground: HWND) -> io::Result<()> {
+        #[cfg(windows)]
         use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE};
         if !self.s.share_guard
             || self.s.presenting
@@ -955,11 +956,15 @@ impl App {
         {
             return Ok(());
         }
-        let mut state = 0;
+#[cfg(target_os="macos")]
+let system = native::in_presentation();
+#[cfg(windows)]
+let system = {        let mut state = 0;
         let system = unsafe {
             (SHQueryUserNotificationState(&mut state) >= 0 && state == QUNS_PRESENTATION_MODE)
                 || GetSystemMetrics(SM_REMOTECONTROL) != 0
         };
+system };
         let matched = system
             || !self.s.meeting_apps.is_empty() && {
                 let name = window_app(foreground);

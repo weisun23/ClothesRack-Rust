@@ -906,7 +906,9 @@ pub fn legacy_groups(source: &Path, scenes: &mut [crate::model::Scene]) -> io::R
 }
 /// 位图与位置分开保存。移动只更新小型索引，成功提交新索引后才清理旧索引里撤下的图片。
 pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin]) -> io::Result<()> {
+    #[cfg(windows)]
     use crate::model::wide;
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let dir = root.join("Pins");
     fs::create_dir_all(&dir)?;
@@ -963,6 +965,8 @@ pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin
         None
     };
     fs::write(&tmp, serde_json::to_vec(&(group, &rows))?)?;
+#[cfg(windows)]
+{
     if unsafe {
         MoveFileExW(
             wide(&tmp.to_string_lossy()).as_ptr(),
@@ -973,6 +977,9 @@ pub fn persist(root: &Path, pins: &mut [Pin], group: usize, deferred: &[SavedPin
     {
         return Err(io::Error::last_os_error());
     }
+}
+#[cfg(target_os="macos")]
+fs::rename(&tmp,&file)?;
     if let Some((_, old)) = previous {
         for p in old {
             if !rows.iter().any(|v| v.snapshot == p.snapshot) {

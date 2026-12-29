@@ -778,6 +778,9 @@ impl QuickNote {
     /// 跨屏落下时按新屏幕重算字号和换行，不销毁正在输入的控件及其选区。
     fn apply_scale(&mut self, s: &State, k: f32) -> io::Result<()> {
         let size = (17. * k * s.font_scale as f32 / 100.).round() as i32;
+#[cfg(target_os="macos")]
+{ self.line_height=native::edit_font(self.edit,size,false); self.k=k; }
+#[cfg(windows)]
         unsafe {
             let dc = GetDC(self.edit);
             if dc.is_null() {
@@ -834,6 +837,7 @@ impl QuickNote {
     }
 
     /// 输入法仍在组词时，把 Enter 与 Esc 还给输入法处理。
+    #[cfg(windows)]
     fn composing(&self) -> bool {
         use windows_sys::Win32::UI::Input::Ime::*;
         unsafe {
@@ -848,6 +852,8 @@ impl QuickNote {
     }
 
     /// 逻辑尺寸跨屏缩放时保持比例。小工作区只临时收窄，不改写用户记住的尺寸。
+    #[cfg(target_os="macos")]
+    fn composing(&self) -> bool { native::composing(self.edit) }
     fn size(&self) -> [i32; 2] {
         let [w, h] = self.manual_size.unwrap_or([NOTE_WIDTH, 0]);
         let width = w.clamp(MIN_NOTE_WIDTH, (self.work.w as f32 / self.k).floor() as i32);
@@ -1111,7 +1117,10 @@ impl QuickNote {
             let overflow = lines.saturating_mul(self.line_height) > body.h;
             let shown = GetWindowLongW(self.edit, GWL_STYLE) as u32 & WS_VSCROLL != 0;
             if shown != overflow {
+#[cfg(windows)]
                 windows_sys::Win32::UI::Controls::ShowScrollBar(self.edit, SB_VERT, overflow as i32);
+#[cfg(target_os="macos")]
+native::scrollbar(self.edit,overflow);
             }
             if let Some(index) = anchor {
                 let line = SendMessageW(self.edit, EM_LINEFROMCHAR, index, 0);
@@ -1763,6 +1772,7 @@ impl App {
 }
 
 /// 验收从实际便签窗口命中待办，关闭后复查记录，不读取用户剪贴板。
+#[cfg(windows)]
 pub(super) fn verify(app: &mut App, root: &Path) -> io::Result<()> {
     use crate::verify::assert_ok;
     let sample =

@@ -1,5 +1,6 @@
 //! 屏幕录制与裁剪。只有用户确认范围并按下开始后，才允许工作线程采集指定画面。
 use super::*;
+#[cfg_attr(target_os = "macos", path = "macos/media.rs")]
 pub(super) mod media;
 pub(super) mod trim;
 const ABORT: u8 = 3;
@@ -10,6 +11,7 @@ fn is_gif(path: &Path) -> bool {
     path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gif"))
 }
 
+#[cfg(windows)]
 pub(super) fn verify(root: &Path) -> io::Result<()> {
     let root = root.to_owned();
     std::thread::Builder::new()
@@ -91,6 +93,7 @@ impl Target {
         }
         Ok(r)
     }
+#[cfg(windows)]
     fn capture(&self, area: Area) -> io::Result<Canvas> {
         let Some((key, _)) = self.window else { return Canvas::capture(area) };
         let mut canvas = Canvas::new(area.w, area.h)?;
@@ -106,6 +109,10 @@ impl Target {
         }
         Ok(canvas)
     }
+#[cfg(target_os = "macos")]
+fn capture(&self,area:Area)->io::Result<Canvas> {
+crate::macos::record_frame(self.window.map(|v|v.0).unwrap_or(0),area)
+}
 }
 /// 输出使用同目录新建的工作文件，只有所有媒体流关闭后才原子交付。
 struct OutputFile {
@@ -132,7 +139,9 @@ impl OutputFile {
         Ok(Self { temp, path: path.into(), previous })
     }
     fn commit(self) -> io::Result<PathBuf> {
+        #[cfg(windows)]
         use windows_sys::Win32::Storage::FileSystem::*;
+        #[cfg(windows)]
         let mut flags = MOVEFILE_WRITE_THROUGH;
         // 用户确认覆盖与录制完成可能相隔数小时，期间被其他程序更换的文件不允许覆盖。
         let mut destination = self.path.clone();
@@ -140,13 +149,13 @@ impl OutputFile {
             crate::files::ordinary(&self.path)
                 .is_ok_and(|v| v.is_file() && v.len() == size && v.modified().ok() == Some(time))
         });
-        if unchanged {
-            flags |= MOVEFILE_REPLACE_EXISTING
-        } else if self.path.try_exists()? {
+if !unchanged && self.path.try_exists()? {
             // 目标在导出期间被占用时，封面副本也必须保留正确的 PNG 扩展名。
             destination.set_file_name(format!("录制副本-{}", now()));
             destination.set_extension(self.path.extension().unwrap_or_default());
         }
+#[cfg(windows)]
+{if unchanged { flags |= MOVEFILE_REPLACE_EXISTING; }
         if unsafe {
             MoveFileExW(
                 wide(&self.temp.to_string_lossy()).as_ptr(),
@@ -157,6 +166,9 @@ impl OutputFile {
         {
             return Err(io::Error::last_os_error());
         }
+}
+#[cfg(target_os="macos")]
+if unchanged { fs::rename(&self.temp,&destination)?; } else {crate::macos::move_new(&self.temp,&destination)?;}
         Ok(destination)
     }
 }
@@ -312,6 +324,7 @@ fn dark_frame(frame: &Canvas) -> bool {
     true
 }
 
+#[cfg(windows)]
 fn disk_free(file: &Path) -> Option<u64> {
     let folder = wide(&file.parent()?.to_string_lossy());
     let mut available = 0;
@@ -325,6 +338,8 @@ fn disk_free(file: &Path) -> Option<u64> {
     } != 0)
         .then_some(available)
 }
+#[cfg(target_os = "macos")]
+fn disk_free(file:&Path)->Option<u64>{crate::macos::space(file.parent()?).ok()}
 
 fn record_file(
     file: OutputFile,
@@ -335,6 +350,8 @@ fn record_file(
 ) -> io::Result<Option<Complete>> {
     let (w, h) = opts.size(target.bounds);
     let mut next_check = Duration::ZERO;
+#[cfg(target_os="macos")]
+let _capture=crate::macos::Recording::begin(target.bounds, target.window.map(|v|v.0).unwrap_or(0),opts.fps(),opts.system,opts.mic)?;
     let mut blank_since = None;
     let _rt = (!opts.gif).then(media::Runtime::start).transpose()?;
     let fps = opts.fps();
@@ -1355,6 +1372,7 @@ impl App {
 }
 
 /// 创建本进程合成窗口作为唯一输入；工作线程不接触用户桌面、剪贴板、设备或全局快捷键。
+#[cfg(windows)]
 pub(super) fn verify_panel(app: &mut App, root: &Path) -> io::Result<()> {
     use crate::verify::{assert_ok, pump};
     let mut p = Panel::new()?;

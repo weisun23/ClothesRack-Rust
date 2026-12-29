@@ -893,10 +893,10 @@ pub fn key_label(k: u32, m: u32) -> String {
     }
     format!(
         "{}{}{}{}{}",
-        if m & 2 != 0 { "Ctrl+" } else { "" },
+        if m & 2 != 0 { if cfg!(target_os="macos") {"Cmd+"} else {"Ctrl+"} } else { "" },
         if m & 1 != 0 { "Alt+" } else { "" },
         if m & 4 != 0 { "Shift+" } else { "" },
-        if m & 8 != 0 { "Win+" } else { "" },
+        if m & 8 != 0 { if cfg!(target_os="macos") {"Control+"} else {"Win+"} } else { "" },
         match k {
             32 => "Space".into(),
             44 => "PrtSc".into(),
@@ -6451,7 +6451,7 @@ impl Ui {
                         true,
                         false,
                     );
-                    c.text("Windows x64   ·   Rust   ·   MIT", rect(309, 201, 442, 30), 13, MUTED, false, false);
+                    c.text(if cfg!(windows) {"Windows x64   ·   Rust   ·   MIT"} else {"macOS    ·    Rust    ·    AppKit"}, rect(309, 201, 442, 30), 13, MUTED, false, false);
                     y = 262;
                 }
                 for (i, &(label, info, section)) in FLAGS.iter().enumerate() {
@@ -6719,7 +6719,7 @@ impl Ui {
                     let explain = match tab {
                         0 => {
                             if self.startup_disabled {
-                                "Windows 已禁用登录启动，点击开机启动查看系统设置。"
+                    if cfg!(windows) {"Windows 已禁用登录启动，点击开机启动查看系统设置。"} else {"请允许晾衣架在登录时打开。"}
                             } else {
                                 "拖动窗口右下角调整大小，双击该处恢复系统缩放。"
                             }

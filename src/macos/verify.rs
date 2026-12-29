@@ -1,0 +1,116 @@
+//! Mac 验收使用专属临时目录和合成图。禁用系统剪贴板监听、全局热键和截图目录监听。
+use super::*;
+use std::io::Write;
+extern "C" {fn cr_memory(resident:*mut usize,private:*mut usize);}
+pub(super) fn memory()->(usize,usize){let(mut a,mut b)=(0,0);unsafe{cr_memory(&mut a,&mut b)};(a,b)}
+pub(super) fn assert_ok(b: bool, name: &str) -> io::Result<()> {
+    if b {
+        Ok(())
+    } else {
+        Err(io::Error::other(name.to_owned()))
+    }
+}
+fn settle_dates(app: &mut App) -> io::Result<()> {
+    let start = Instant::now();
+    while app.date_reader.is_some() && start.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(6));
+        app.accept_dates()?
+    }
+    assert_ok(!app.ui.loading_dates && app.date_reader.is_none(), "日期筛选超时")
+}
+fn settle_thumbs(app: &mut App) -> io::Result<()> {
+    settle_dates(app)?;
+    let start = Instant::now();
+    while app.decoding.is_some() && start.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(8));
+        app.accept_thumbs()?
+    }
+    assert_ok(app.decoding.is_none() && app.ui.unreadable.is_empty(), "缩略图解码超时或失败")
+}
+pub(super) fn pump(app: &mut App, ms: u64) -> io::Result<()> {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        assert_ok(app.dispatch(Some(until))?, "窗口提前退出")?;
+    }
+    Ok(())
+}
+mod plus {
+    use super::*;
+pub(super) fn snap(app: &App, name: &str) -> io::Result<()> {
+    app.frame.as_ref().ok_or_else(|| io::Error::other("缺少窗口帧"))?.save(&app.root.join(format!("{name}.png")))
+}
+}
+include!("../verify_workspace.rs");
+pub fn run()->io::Result<()>{
+    let _rt=paint::Runtime::start()?;
+    let ico=icon();
+    init(ico)?;
+    let root=std::env::current_dir()?.join(format!("check-{}",std::process::id()));
+    fs::create_dir(&root)?;
+    let mut report=fs::File::create(root.join("results.txt"))?;
+    let mut app=App::new(root.clone(),ico)?;
+    assert_ok(!app.s.preview_files && !app.s.share_guard && !app.s.collect_image && !app.s.collect_text,"初始隐私开关异常")?;
+    app.s.watch=false;
+    app.s.update_notice=false;
+    app.s.reduce_motion=true;
+    app.s.shortcuts=false;
+    writeln!(report,"macOS · {} · 合成数据原生窗口验收",std::env::consts::ARCH)?;
+    for i in 0..9 {
+        let mut c = Canvas::new(660, 400)?;
+        c.clear(WHITE);
+        let col = [0xff176aaf, 0xff107d70, 0xffba6a39, 0xff725399][i % 4];
+        c.fill(rect(0, 0, 660, 69), col);
+        c.text(&format!("晾衣架     /     示例  {:02}", i + 1), rect(24, 10, 560, 49), 25, WHITE, true, false);
+        for row in 0..6 {
+            c.text(&format!("项目  {}", row + 1), rect(30, 85 + row * 46, 124, 41), 18, INK, false, false);
+            c.rounded(rect(158, 95 + row * 46, (i as i32 * 73 + row * 123) % 365 + 80, 20), 6, col);
+        }
+        let file = records::save_picture(&root, &c)?;
+        app.s.collect(file, true, true);
+    }
+    for name in ["工作资料", "常用工具"] {
+        app.s.rack_mut().rods.push(Rod {
+            marker: None,
+            rule: String::new(),
+            name: name.into(),
+            items: vec![],
+            pull_locked: false,
+            collapsed: false,
+        })
+    }
+    let files = app.s.images.clone();
+    for (i, p) in files.iter().enumerate() {
+        app.s.rack_mut().place(Item::Image(p.clone()), i % 3, usize::MAX);
+    }
+    for text in ["核对截图与挂架间距", "文字信封支持搜索", "工作场景保持独立"] {
+        app.s.add_text(text.into());
+    }
+    app.save()?;
+    verify_workspace(&mut app,&root,&mut report)?;
+    smoke(&mut app,&root,&mut report)?;
+    writeln!(report,"通过 macOS 应用级验证")?;
+    Ok(())
+}
+fn smoke(app:&mut App,root:&Path,report:&mut fs::File)->io::Result<()> {
+    for (page,label) in [(Page::Home,"首页"),(Page::Settings,"设置"),(Page::Images,"图片篮子"),(Page::Texts,"文字信封"),(Page::Search,"搜索"),(Page::Scenes,"工作场景")]{
+        app.open(page)?;
+        settle_thumbs(app)?;
+        app.paint()?;
+        plus::snap(app,label)?;
+    }
+    app.open(Page::Rack)?;
+    app.slide=None;
+    app.timer(PULSE,0);
+    settle_thumbs(app)?;
+    for i in 0..MATERIALS.len(){
+        app.s.theme=i;
+        app.paint()?;
+        assert_ok(app.ui.hits.iter().any(|(_,a)|matches!(a,Act::Card(..))),"切换主题后挂件不可用")?;
+    }
+    writeln!(report,"通过 {} 款主题与六个面板",MATERIALS.len())?;
+    let before=app.s.clone();
+    app.s.validate()?;
+    app.save()?;
+    assert_ok(records::load(root)?==app.s && app.s.images==before.images,"设置回读失败")?;
+    Ok(())
+}

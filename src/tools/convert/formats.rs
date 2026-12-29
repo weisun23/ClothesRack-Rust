@@ -613,6 +613,7 @@ fn xlsx_write(input: &str, sheet: &str, out: &mut Output, stop: &AtomicUsize) ->
         keys.join("\t")
     ))
 }
+#[cfg(windows)]
 fn chinese(text: &str, traditional: bool) -> io::Result<String> {
     use windows_sys::Win32::Globalization::*;
     let input = text.encode_utf16().collect::<Vec<_>>();
@@ -628,6 +629,8 @@ fn chinese(text: &str, traditional: bool) -> io::Result<String> {
     }
     Ok(String::from_utf16_lossy(&buf))
 }
+#[cfg(target_os = "macos")]
+fn chinese(text:&str, traditional:bool)->io::Result<String> {crate::macos::chinese(text,traditional)}
 fn replace_rules(text: &str, rules: &str, m: usize) -> io::Result<String> {
     let mut v = text.to_string();
     let mut report = String::new();

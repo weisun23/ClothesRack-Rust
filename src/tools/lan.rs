@@ -6,14 +6,18 @@ use std::time::SystemTime;
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
-    os::windows::fs::OpenOptionsExt,
     sync::{
         atomic::{AtomicBool, AtomicU64},
         mpsc::{self, Receiver, Sender},
     },
     thread,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, FILE_SHARE_READ};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(target_os="macos")]
+use crate::macos::{interfaces,check_attachment};
 type Local = (Ipv4Addr, Ipv4Addr);
 type Manifest = Vec<(String, u64)>;
 const BLOCK: usize = 48 * 1024;
@@ -37,6 +41,7 @@ fn on_lan((ip, mask): Local, peer: Ipv4Addr) -> bool {
 }
 
 /// 只列出本机已有的私有 IPv4 地址。打开工具页面不访问网络，也不扫描其他设备。
+#[cfg(windows)]
 fn interfaces() -> io::Result<Vec<Local>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::*;
     let mut size = 0;
@@ -98,6 +103,7 @@ fn validate(list: &[(String, u64)]) -> io::Result<u64> {
     Ok(total)
 }
 
+#[cfg(windows)]
 fn local_path(path: &Path) -> io::Result<()> {
     use std::path::{Component, Prefix};
     let mut parts = path.components();
@@ -119,6 +125,8 @@ fn local_path(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(target_os = "macos")]
+fn local_path(path:&Path)->io::Result<()> {crate::files::local_entry(path).map(|_|())}
 
 /// 清单与最后修改时间在同一次文件检查中取得，时间只在本机比对，绝不传给对方。
 fn manifest(paths: &[PathBuf]) -> io::Result<(Manifest, Vec<SystemTime>)> {
@@ -361,6 +369,7 @@ fn accept(listener: TcpListener, local: Local, state: &Control, timeout: Duratio
 }
 
 /// 交给 Windows 附件管理器执行本机策略。不把对方地址声明为可信站点。
+#[cfg(windows)]
 fn check_attachment(path: &Path, len: u64) -> io::Result<()> {
     use windows::{
         core::PCWSTR,
@@ -401,12 +410,16 @@ fn receive(pipe: &mut Pipe, base: &Path, list: &Manifest, control: &Control) -> 
     if !ordinary(base)?.is_dir() {
         return Err(problem("接收位置不是文件夹"));
     }
-    let mut available = 0;
+#[cfg(windows)]
+let available={    let mut available = 0;
     if unsafe { GetDiskFreeSpaceExW(wide(&base.to_string_lossy()).as_ptr(), &mut available, null_mut(), null_mut()) }
         == 0
     {
         return Err(io::Error::last_os_error());
     }
+available};
+#[cfg(target_os="macos")]
+let available=crate::macos::space(base)?;
     if available < total + 8 * 1024 * 1024 {
         return Err(problem("保存位置空间不足"));
     }
@@ -423,7 +436,10 @@ fn receive(pipe: &mut Pipe, base: &Path, list: &Manifest, control: &Control) -> 
             control.check()?;
             local_path(&stage)?;
             let temp = stage.join(format!(".rack-{id}-{i}.part"));
+#[cfg(windows)]
             let mut file = fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&temp)?;
+#[cfg(target_os = "macos")]
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
             created.push(temp);
             let mut left = *size;
             while left > 0 {
@@ -517,7 +533,10 @@ fn exchange(
         for ((path, (_, size)), stamp) in paths.iter().zip(&list).zip(&times) {
             state.check()?;
             local_path(path)?;
+#[cfg(windows)]
             let mut source = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
+#[cfg(target_os = "macos")]
+            let mut source = fs::OpenOptions::new().read(true).open(path)?;
             let meta = source.metadata()?;
             if !meta.is_file() || meta.len() != *size || meta.modified()? != *stamp {
                 return Err(problem("发送文件已变化，请重新选择"));
@@ -1066,6 +1085,7 @@ impl Toolbox {
 }
 
 /// 两个独立原生窗口和真实回环套接字走完整配对流程。只接收本次生成的样图，不触碰系统剪贴板。
+#[cfg(windows)]
 pub(super) fn verify_windows(sender: &mut Toolbox, root: &Path) -> io::Result<()> {
     use crate::verify::assert_ok;
     let keep = sender.lan.paths.clone();
