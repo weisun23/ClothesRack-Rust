@@ -127,7 +127,7 @@ static bool Candidate(NSDictionary *row) {
            [row[(__bridge NSString *)kCGWindowAlpha] doubleValue] > 0;
 }
 // 低位为一的标识仅代表系统窗口编号，不是对象地址，不能用于读取或派发原生对象。
-static void *Handle(NSDictionary *row) {
+static void *CRWindowHandle(NSDictionary *row) {
     uintptr_t wid = [row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
     return wid ? (void *)((wid << 1) | 1) : NULL;
 }
@@ -146,7 +146,7 @@ void *CRFront(void) {
         pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
         if (pid == getpid()) return NSThread.isMainThread ? (__bridge void *)NSApp.keyWindow : NULL;
         for (NSDictionary *row in WindowInfo()) {
-            if ([row[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid && Candidate(row)) return Handle(row);
+            if ([row[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid && Candidate(row)) return CRWindowHandle(row);
         }
         return NULL;
     }
@@ -172,7 +172,7 @@ CRBytes cr_candidates(CRRect screen) {
             CGRect box = CGRectIntersection(CRBox(screen), CRBox(Bounds(window)));
             if (CGRectIsNull(box) || box.size.width < 32 || box.size.height < 20) continue;
             CRRect b = CRBounds(box);
-            [result addObject:@[ @((uintptr_t)Handle(window)), @(b.x - screen.x), @(b.y - screen.y), @(b.w), @(b.h) ]];
+            [result addObject:@[ @((uintptr_t)CRWindowHandle(window)), @(b.x - screen.x), @(b.y - screen.y), @(b.w), @(b.h) ]];
             if (result.count >= 512) break;
         }
         return CRJSON(result);
@@ -226,7 +226,7 @@ void *cr_target(CRRect area) {
             if (!Candidate(window)) continue;
             CGRect b = CRBox(Bounds(window));
             if (!CGRectIntersectsRect(b, inside)) continue;
-            return CGRectContainsRect(b, inside) ? Handle(window) : NULL;
+            return CGRectContainsRect(b, inside) ? CRWindowHandle(window) : NULL;
         }
         return NULL;
     }
