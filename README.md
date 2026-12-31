@@ -17,7 +17,7 @@
 
 ![多根挂杆在屏幕上沿叠放，当前杆的图片放大显示](docs/images/rack-rainbow.png)
 
-适用于 **Windows 10 / 11 x64**。使用 Rust、Win32 和 GDI+ 实现。平时常驻托盘，无需浏览器运行时。当前正式版为 [5.0.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v5.0.0)。
+适用于 **Windows 10 / 11 x64**。使用 Rust、Win32 和 GDI+ 实现。平时常驻托盘，无需浏览器运行时。当前正式版为 [5.0.1](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v5.0.1)。
 
 ## 第一次使用
 
@@ -28,6 +28,10 @@
 5. 在托盘右键菜单打开「偏好设置」。按 **Ctrl+F** 可以找设置，快捷键冲突时可改成其他组合键。
 
 ![快捷操作页，首页的图片和文字默认隐藏](docs/images/首页.png)
+
+## 5.0.1 · 修复新建工作场景时的无响应
+
+从托盘打开「工作场景」后，点「新建场景」会显示名称输入框。按 Enter 确认并切换到新场景，按 Esc 取消后可继续操作原页面。[查看更新记录](CHANGELOG.md)
 
 ## 5.0.0 · 主题搭配、挂件整理与文件预览
 

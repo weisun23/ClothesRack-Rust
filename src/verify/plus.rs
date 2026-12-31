@@ -1225,6 +1225,92 @@ fn project(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     writeln!(report, "通过 编辑器真实命中、工程重开、批量批注、背景美化、屏幕尺子 3-4-5 长度")
 }
 
+/// 从设置侧栏实际点击新建。用隐藏方式启动全新进程，不能在此前打开其他带标题栏的窗口。
+pub(super) fn scenes(app: &mut App, report: &mut fs::File) -> io::Result<()> {
+    thread_local! {
+        static STEP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static OBSERVED: std::cell::Cell<Option<(bool, bool, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    unsafe extern "system" fn respond(owner: HWND, _: u32, timer: usize, _: u32) {
+        KillTimer(owner, timer);
+        // GetActiveWindow 找不到被隐藏的窗口。在独立桌面按精确标题查找，并且只操作本测试线程。
+        let frame = FindWindowW(w!("Static"), w!("新建工作场景"));
+        if frame.is_null() || GetWindowThreadProcessId(frame, null_mut()) != GetCurrentThreadId() {
+            PostThreadMessageW(GetCurrentThreadId(), WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            return;
+        }
+        let field = FindWindowExW(frame, null_mut(), w!("Edit"), null());
+        let ok = GetDlgItem(frame, IDOK);
+        let cancel = GetDlgItem(frame, IDCANCEL);
+        let visible = [frame, field, ok, cancel].iter().all(|&h| !h.is_null() && IsWindowVisible(h) != 0)
+            && IsIconic(frame) == 0
+            && !MonitorFromWindow(frame, MONITOR_DEFAULTTONULL).is_null();
+        let focus = !field.is_null() && GetFocus() == field && GetActiveWindow() == frame;
+        let modal = GetWindow(frame, GW_OWNER) == owner && IsWindowEnabled(owner) == 0;
+        OBSERVED.set(Some((visible, focus, modal)));
+        let step = STEP.get();
+        if !visible || !focus || step == 0 {
+            PostMessageW(frame, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        } else if step == 1 {
+            PostMessageW(frame, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+        } else if step == 3 || step == 4 {
+            SetWindowTextW(field, if step == 3 { w!("   ") } else { w!("键盘场景") });
+            PostMessageW(field, WM_KEYDOWN, VK_RETURN as usize, 1);
+        } else {
+            SetWindowTextW(field, w!("鼠标场景"));
+            let target = if step == 2 { cancel } else { ok };
+            PostMessageW(target, WM_LBUTTONDOWN, 1, 0x00050005);
+            PostMessageW(target, WM_LBUTTONUP, 0, 0x00050005);
+        }
+    }
+    let click = |app: &mut App, action| -> io::Result<()> {
+        let b = bounds(app, action)?;
+        for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            mouse(app, msg, false, b.x + b.w / 2, b.y + b.h / 2)?;
+        }
+        Ok(())
+    };
+    app.save()?;
+    app.open(Page::Home)?;
+    click(app, Act::Go(Page::Scenes))?;
+    let initial = app.s.clone();
+    for (step, expected) in [None, None, None, None, Some("键盘场景"), Some("鼠标场景")].into_iter().enumerate()
+    {
+        let count = app.s.scenes.len();
+        STEP.set(step as u32);
+        OBSERVED.set(None);
+        let timer = unsafe { SetTimer(app.h, 0x781, 125, Some(respond)) };
+        assert_ok(timer != 0, "输入框验收定时器启动失败")?;
+        let result = click(app, Act::AddScene);
+        unsafe { KillTimer(app.h, timer) };
+        result?;
+        let (visible, focus, modal) = OBSERVED.take().ok_or_else(|| io::Error::other("未找到新建场景窗口"))?;
+        writeln!(report, "新建场景 第{}次 可见={visible} 编辑焦点={focus} 所属窗口已禁用={modal}", step + 1)?;
+        assert_ok(visible && focus, "新建场景的输入框隐藏或未聚焦")?;
+        assert_ok(modal && unsafe { IsWindowEnabled(app.h) != 0 }, "场景输入期间或返回后窗口状态不正确")?;
+        let saved = records::load(&app.root)?;
+        if let Some(name) = expected {
+            assert_ok(
+                saved.scenes.len() == count + 1
+                    && saved.rack().name == name
+                    && saved == app.s
+                    && app.ui.page == Page::Rack,
+                "确认新场景未保存或未切换",
+            )?;
+            app.open(Page::Scenes)?;
+        } else {
+            assert_ok(app.ui.page == Page::Scenes && app.s == initial && saved == initial, "取消或空白输入改变了场景")?;
+            let (active, focused) = unsafe { (GetActiveWindow() == app.h, GetFocus() == app.h) };
+            assert_ok(active && focused, &format!("结束输入后焦点异常 主窗激活={active} 聚焦={focused}"))?;
+        }
+        click(app, Act::Go(Page::Settings))?;
+        click(app, Act::Go(Page::Scenes))?;
+        assert_ok(app.ui.page == Page::Scenes, "输入框关闭后侧栏无法继续使用")?;
+    }
+    assert_ok(app.s.scenes[1].id != app.s.scenes[2].id, "连续新建的场景编号重复")?;
+    writeln!(report, "通过 首次打开、Esc、标题栏关闭、取消、空白名称、回车与鼠标确认、切页和场景读回")
+}
+
 /// 在隔离桌面只给当前线程的确认框发回车，确认危险操作默认取消，且不影响主窗口。
 fn verify_cancel(app: &App, report: &mut fs::File) -> io::Result<()> {
     // 系统任务对话框会在返回前继续分发线程消息，测试结果不能借消息队列传回。

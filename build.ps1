@@ -120,6 +120,12 @@ if ($Verify) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 foreach ($name in @('ClothesRack','ClothesRackSetup')) {
     $exe = Join-Path $PSScriptRoot "releases/$name.exe"
     if ($Verify) {
+        if ($name -eq 'ClothesRack') {
+            # 隐藏启动后首次显示输入框的行为只能由新进程验证，主流程已打开过其他窗口。
+            $sceneDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'scene')).FullName
+            $scene = Start-Process -FilePath $exe -ArgumentList '--verify','--scene-test' -WorkingDirectory $sceneDir -WindowStyle Hidden -PassThru
+            if (-not $scene.WaitForExit(30000) -or $scene.ExitCode -ne 0) { throw "新建场景验收失败，请检查 $sceneDir" }
+        }
         $process = Start-Process -FilePath $exe -ArgumentList '--verify' -WorkingDirectory $dir -WindowStyle Hidden -PassThru
         if (-not $process.WaitForExit(150000)) { throw "验证未完成，请检查 $dir" }
         if ($process.ExitCode -ne 0) { throw "$name 验证失败，请检查 $dir" }

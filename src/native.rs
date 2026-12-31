@@ -1186,7 +1186,24 @@ fn text_dialog(
     password: bool,
 ) -> Option<(String, bool)> {
     unsafe {
-        let (area, ratio) = monitor(true);
+        // 只绑定本线程可交互的顶层窗口。托盘唤起时主窗可能已隐藏，不能让它连带隐藏输入框。
+        let active = GetActiveWindow();
+        let owner = if !active.is_null()
+            && IsWindowVisible(active) != 0
+            && IsIconic(active) == 0
+            && IsWindowEnabled(active) != 0
+        {
+            active
+        } else {
+            null_mut()
+        };
+        let focus = GetFocus();
+        let (area, ratio) = if owner.is_null() {
+            monitor(true)
+        } else {
+            let r = pos(owner);
+            screen(r.x + r.w / 2, r.y + r.h / 2, true)
+        };
         let w = ((if note || read_only { 536. } else { 430. }) * ratio) as i32;
         let h = ((if note || read_only {
             344.
@@ -1197,7 +1214,7 @@ fn text_dialog(
         }) * ratio) as i32;
         let pad = (14. * ratio) as i32;
         let frame = CreateWindowExW(
-            WS_EX_TOOLWINDOW | if record_keys || note { 0 } else { WS_EX_TOPMOST },
+            WS_EX_TOOLWINDOW | if owner.is_null() && !record_keys && !note { WS_EX_TOPMOST } else { 0 },
             w!("STATIC"),
             wide(&crate::lang::label(title)).as_ptr(),
             WS_CAPTION | WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
@@ -1205,7 +1222,7 @@ fn text_dialog(
             area.y + (area.h - h) / 2,
             w,
             h,
-            null_mut(),
+            owner,
             null_mut(),
             GetModuleHandleW(null()),
             null(),
@@ -1344,7 +1361,11 @@ fn text_dialog(
             GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
             utf(&buf)
         };
-        if edit.is_null() || button.is_null() {
+        if edit.is_null()
+            || button.is_null()
+            || !read_only && cancel.is_null()
+            || note && (save.is_null() || tidy.is_null())
+        {
             DestroyWindow(frame);
             return None;
         }
@@ -1352,7 +1373,21 @@ fn text_dialog(
         for h in [edit, button, cancel, save, tidy].into_iter().filter(|h| !h.is_null()) {
             SendMessageW(h, WM_SETFONT, font as usize, 1);
         }
-        ShowWindow(frame, SW_SHOW);
+        // 隐藏启动时，首个带标题栏的窗口可能继承 SW_HIDE。直接显示，避免等一个用户看不见的输入框。
+        // 非交互窗口站的桌面本身不可见，IsWindowVisible 会连同桌面一起判断。这里核对窗口自己的状态。
+        let shown = |h| GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        if SetWindowPos(frame, null_mut(), 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER) == 0
+            || !shown(frame)
+            || !shown(edit)
+        {
+            DestroyWindow(frame);
+            DeleteObject(font);
+            error("无法显示输入框，请重新打开后再试");
+            return None;
+        }
+        if !owner.is_null() {
+            EnableWindow(owner, 0);
+        }
         SetForegroundWindow(frame);
         SetFocus(edit);
         if !read_only {
@@ -1361,7 +1396,7 @@ fn text_dialog(
         let mut m: MSG = zeroed();
         let mut accept = false;
         let mut copy = false;
-        while IsWindow(frame) != 0 {
+        while shown(frame) {
             let res = GetMessageW(&mut m, null_mut(), 0, 0);
             if res <= 0 {
                 if res == 0 {
@@ -1369,7 +1404,9 @@ fn text_dialog(
                 }
                 break;
             }
-            if m.message == WM_KEYDOWN && m.wParam == 27 || !read_only && m.message == WM_LBUTTONUP && m.hwnd == cancel
+            if m.message == WM_KEYDOWN && m.wParam == 27
+                || !read_only && m.message == WM_LBUTTONUP && m.hwnd == cancel
+                || m.hwnd == frame && m.message == WM_CLOSE
             {
                 break;
             }
@@ -1449,15 +1486,23 @@ fn text_dialog(
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        if read_only {
-            if IsWindow(frame) != 0 {
-                DestroyWindow(frame);
+        let result = if read_only { Some((String::new(), false)) } else { accept.then(|| (body(), copy)) };
+        // 标题栏关闭可能在 DispatchMessageW 内同步销毁输入框，不能只依赖 Windows 自动还原焦点。
+        if !owner.is_null() && IsWindow(owner) != 0 {
+            EnableWindow(owner, 1);
+            if (GetActiveWindow() == frame || GetActiveWindow().is_null())
+                && IsWindowVisible(owner) != 0
+                && IsIconic(owner) == 0
+            {
+                SetActiveWindow(owner);
             }
-            DeleteObject(font);
-            return Some((String::new(), false));
         }
-        let result = accept.then(|| (body(), copy));
-        DestroyWindow(frame);
+        if IsWindow(frame) != 0 {
+            DestroyWindow(frame);
+        }
+        if !owner.is_null() && GetActiveWindow() == owner && (focus == owner || IsChild(owner, focus) != 0) {
+            SetFocus(focus);
+        }
         DeleteObject(font);
         result
     }

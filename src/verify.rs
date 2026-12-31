@@ -1207,6 +1207,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let thread = unsafe { GetWindowThreadProcessId(app.h, null_mut()) };
     assert_ok(thread != 0 && unsafe { GetThreadDesktop(thread) } == desk, "桌面隔离失败")?;
     writeln!(report, "创建隐藏窗口 {:?}，初始工作集与私有提交量 KiB {:?}", t.elapsed(), memory())?;
+    if std::env::args_os().nth(2).is_some_and(|s| s == "--scene-test") {
+        return plus::scenes(&mut app, &mut report);
+    }
     if std::env::args_os().nth(2).is_some_and(|s| s == "--record-test") {
         sticky::verify(&mut app, &root)?;
         writeln!(report, "通过 桌面便签原生点击、提醒、收起、外观保持、隐私演示、合并、撤销与关闭保留")?;

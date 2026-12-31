@@ -77,6 +77,7 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 | `--record-test` | 离屏合成窗口、MP4 与 GIF 编解码、多段时间轴、遮挡、封面、裁剪、便签和冻结对照，需要 Windows 媒体组件。不采集真实桌面及音频设备 |
 | `--workspace-test` | 主题包与搭配、场景往返、附注和分组、搜索、工具结果挂回、ZIP 校对、引导、操作历史、文件悬停与系统 PDF 翻页，使用合成样本 |
 | `--note-test` | 原生随手记窗口拖动与八向缩放、长文滚动、单击编辑、换杆、临时草稿、写入失败保护和窗口资源回收。复制行为另用 `--color-test` 在隔离剪贴板中核对 |
+| `--scene-test` | 在新进程首次打开场景名称输入框，核对焦点、取消、关闭、空白名称和连续新建。分别用 `-WindowStyle Hidden` 和 `-WindowStyle Normal` 启动 |
 | `--panel-test` | 侧边预览、保留规则、面板切换和窗口坐标 |
 | `--ocr-test` | 多图校对、跨页来源、文字定位、译稿失败保护、覆盖和检索，需要本机中文 OCR 语言包 |
 | `--scroll-test` | 隔离滚动控件和长图拼接 |

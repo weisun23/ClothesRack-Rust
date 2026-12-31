@@ -6152,7 +6152,8 @@ impl App {
                             scene.id += 1
                         }
                         self.s.scenes.push(scene);
-                        self.action(Act::Scene(self.s.scenes.len() - 1))?
+                        self.action(Act::Scene(self.s.scenes.len() - 1))?;
+                        records::log(&self.root, &format!("新建工作场景 数量={}", self.s.scenes.len()));
                     }
                 } else {
                     self.flash("最多可以创建八个场景")

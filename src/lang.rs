@@ -2130,6 +2130,7 @@ pub fn en(s: &str) -> &str {
         "动画速度 · 50 至 200%" => "Speed · 50 to 200%",
         "请输入 50 至 200 的整数" => "Enter a number from 50 to 200",
         "新建工作场景" => "New scene",
+        "无法显示输入框，请重新打开后再试" => "Could not display the input dialog. Please try again.",
         "新场景" => "New scene",
         "最多可以创建八个场景" => "Up to 8 scenes",
         "最近一次保存前" => "Before last save",
