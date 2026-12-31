@@ -513,6 +513,7 @@ pub(super) struct Panel {
     k: f32,
     opts: Options,
     target: Option<Target>,
+    previous: Option<Area>,
     view: Option<Canvas>,
     view_frame: Option<Canvas>,
     saving_cover: bool,
@@ -554,6 +555,7 @@ impl Panel {
             k,
             opts: Options::default(),
             target: None,
+            previous: None,
             view: None,
             view_frame: None,
             saving_cover: false,
@@ -810,6 +812,9 @@ impl Panel {
             }
         } else {
             c.text("屏幕录制", rect(28, 16, 225, 44), 22, INK, true, false);
+            if self.previous.is_some() {
+                self.button(&mut c, rect(344, 20, 152, 33), 15, "上次录制区域", false)
+            }
             self.button(&mut c, rect(518, 20, 36, 32), 99, "×", false);
             c.text("录制范围", rect(28, 75, 87, 38), 14, paint::MUTED, false, false);
             for (i, label) in CHOICES.iter().enumerate() {
@@ -1060,6 +1065,15 @@ impl Panel {
             14 => {
                 self.cut(None)?;
             }
+            15 => {
+                if let Some(bounds) = self.previous {
+                    let target = Target { bounds, display: self.screen, window: None };
+                    target.current()?;
+                    self.opts.kind = 0;
+                    self.target = Some(target);
+                    self.info = "已恢复上次区域，点击开始录制前请核对范围".into();
+                }
+            }
             30 | 31 => {
                 if let Some(path) = &self.finished {
                     if key == 30 {
@@ -1157,6 +1171,7 @@ impl Panel {
             self.view = None;
             self.view_frame = None;
             self.target = None;
+            self.previous = None;
             self.windows.clear();
             if unsafe { GetCapture() } == self.hwnd {
                 release_mouse()
@@ -1290,6 +1305,8 @@ impl App {
         self.close();
         self.dismiss_shot();
         let mut p = Panel::new()?;
+        // 上次录制只保留这一进程中的区域坐标，不恢复其他窗口句柄、声音或录制状态。
+        p.previous = self.record_area.filter(|(screen, _)| p.screen == *screen).map(|(_, area)| area);
         p.dark = dark_mode(self.s.appearance);
         p.accent = self.s.accent;
         if cut && !p.cut(None)? {
@@ -1339,7 +1356,14 @@ impl App {
             records::log(&self.root, &format!("录制面板操作 编号={key}"));
             match p.action(key) {
                 Ok(true) => self.recorder = None,
-                Ok(false) => {}
+                Ok(false) => {
+                    if p.opts.kind == 0 && p.active() {
+                        if let Some(target) = p.target.filter(|t| t.window.is_none()) {
+                            p.previous = Some(target.bounds);
+                            self.record_area = Some((target.display, target.bounds));
+                        }
+                    }
+                }
                 Err(err) => {
                     if p.task.as_ref().is_some_and(|t| t.worker.is_none()) {
                         let _ = p.finish();
@@ -1368,6 +1392,16 @@ pub(super) fn verify_panel(app: &mut App, root: &Path) -> io::Result<()> {
     assert_ok(p.target.is_some_and(|t| t.bounds == rect(-768, 52, 588, 378)), "跨屏框选位置错误")?;
     p.target = None;
     p.screen = initial;
+    let area = rect(initial.x + 10, initial.y + 14, 320, 184);
+    p.previous = Some(area);
+    p.action(15)?;
+    assert_ok(
+        p.target.is_some_and(|t| t.bounds == area) && !p.active() && !p.opts.mic && !p.opts.system,
+        "恢复上次录屏区域不应开始录制或开启音频",
+    )?;
+    p.target = None;
+    p.previous = None;
+    p.info.clear();
     trim::verify(root, &mut p)?;
     p.draw(Some(&root.join("录屏设置.png")))?;
     p.dark = true;

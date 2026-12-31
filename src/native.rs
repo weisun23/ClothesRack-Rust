@@ -465,6 +465,35 @@ pub fn icon() -> HICON {
         null_mut()
     }
 }
+
+pub const EXPLORER_ITEM: u32 = WM_APP + 45;
+thread_local! {
+    static SHELL_FILES:std::cell::RefCell<std::collections::VecDeque<String>>=const{std::cell::RefCell::new(std::collections::VecDeque::new())};
+}
+pub fn next_shell_file() -> Option<String> {
+    SHELL_FILES.with_borrow_mut(|v| v.pop_front())
+}
+/// Windows 在同步消息期间复制缓冲区，绝不异步使用发送方指针。
+pub fn forward_path(hwnd: HWND, path: &str) -> io::Result<()> {
+    let data = COPYDATASTRUCT { dwData: 0x5241434b, cbData: path.len() as u32, lpData: path.as_ptr() as *mut _ };
+    let mut received = 0;
+    if unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            0,
+            &data as *const _ as isize,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1500,
+            &mut received,
+        )
+    } == 0
+        || received != 1
+    {
+        return Err(io::Error::other("晾衣架正忙，请稍后再试"));
+    }
+    Ok(())
+}
 unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isize {
     // 分层主窗与挂架复用 HWND，任务栏切换和失焦消息由主循环处理，保留系统的焦点及最小化行为。
     if matches!(m, WM_ACTIVATE | WM_SIZE) && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW != 0 {
@@ -477,6 +506,26 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, a: usize, b: isize) -> isiz
         }
     }
     let event = match m {
+        WM_COPYDATA if b != 0 && GetWindow(h, GW_OWNER).is_null() => {
+            let data = &*(b as *const COPYDATASTRUCT);
+            if data.dwData != 0x5241434b || data.cbData == 0 || data.cbData > 32767 || data.lpData.is_null() {
+                return 0;
+            }
+            let Ok(path) = std::str::from_utf8(std::slice::from_raw_parts(data.lpData.cast(), data.cbData as usize))
+            else {
+                return 0;
+            };
+            if path.contains(['\0', '\r', '\n', '"']) || !Path::new(path).is_absolute() {
+                return 0;
+            }
+            return SHELL_FILES.with_borrow_mut(|q| {
+                if q.len() >= 16 || PostMessageW(h, EXPLORER_ITEM, 0, 0) == 0 {
+                    return 0;
+                }
+                q.push_back(path.into());
+                1
+            });
+        }
         WM_INPUT => {
             use windows_sys::Win32::UI::Input::*;
             let mut data: RAWINPUT = zeroed();

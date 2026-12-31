@@ -15,6 +15,12 @@ A native Windows 10/11 x64 tray app for screenshots, desktop pins, notes and sho
 3. Press **Ctrl+Alt+S** and select a region. Press **Enter** to copy, **F3** to pin it, or **L** to start scrolling inside the selected area. **F7** pauses scrolling and **F8** finishes.
 4. Press **Ctrl+Alt+T** to open the rack. Drag in images, files, folders or shortcuts. Drag along or between rods to reorder. Hover over an image for a larger preview. Use **Ctrl+Alt+Space** to search.
 
+## What's new in [5.1.0](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v5.1.0)
+
+Press **Ctrl+K** in the main panel and use **Tab** to switch between search, key bindings and clipboard history. Drop a folder on a key to open it from the current workspace. Right-click Tools on the rack to customize drop actions, assign up to five favorite tools, or enable text drops.
+
+You can now attach images to notes, select text on a static pin with **Y**, group annotations with **Ctrl+G**, and choose a direction before scrolling. Windows file search, clipboard source tracking, hot corners and the Explorer menu are opt-in. WAV transcription uses a local speech recognizer. Windows voice typing requires confirmation and uses an online service. [Desktop guide in Chinese](docs/使用手册.md#桌面工作流)
+
 ## What's new in [5.0.1](https://github.com/weisun23/ClothesRack-Rust/releases/tag/v5.0.1)
 
 After a background launch, **New scene** now shows the name field and gives it keyboard focus. Press Enter to create a scene or Esc to return to the previous window.
@@ -61,7 +67,7 @@ Upgrade through Settings or run the installer above. Your records, shortcuts and
 
 - Capture a region, review the recognized cells and export to XLSX, CSV or TSV. For translation, start with the built-in Chinese–English glossary or import your own TSV. Connecting to an OpenAI-compatible service requires explicit review before each request. Only the approved text and translation parameters are sent. Keys stay in Windows Credential Manager.
 - Record a region, window or monitor as MP4 or GIF. The microphone, system audio and shortcut overlay start off. Use the timeline and drag a crop box to save a separate clip.
-- Open a sticky note from the text history, check off tasks or set a reminder. The file shelf can collect files from different folders and copy or zip them together. Tools now offers 129 entries, including reusable workflows.
+- Open a sticky note from the text history, check off tasks or set a reminder. The file shelf can collect files from different folders and copy or zip them together. Tools now offers 139 entries, including reusable workflows.
 
 ![Changing rack layers and materials](docs/images/挂架演示-4.4.gif)
 

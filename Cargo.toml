@@ -1,6 +1,6 @@
 [package]
 name = "clothesrack"
-version = "5.0.1"
+version = "5.1.0"
 edition = "2021"
 description = "晾衣架，支持截图、长截图、贴图与屏幕上沿收纳的 Windows 原生工具"
 repository = "https://github.com/weisun23/ClothesRack-Rust"
@@ -36,6 +36,7 @@ windows = { version = "0.62", features = [
     "Data_Pdf", "Storage_Streams", "Win32_System_WinRT",
     "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
     "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Com", "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"
 ] }
 calamine = { version = "0.38", default-features = false }

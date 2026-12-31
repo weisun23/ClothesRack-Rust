@@ -125,6 +125,10 @@ foreach ($name in @('ClothesRack','ClothesRackSetup')) {
             $sceneDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'scene')).FullName
             $scene = Start-Process -FilePath $exe -ArgumentList '--verify','--scene-test' -WorkingDirectory $sceneDir -WindowStyle Hidden -PassThru
             if (-not $scene.WaitForExit(30000) -or $scene.ExitCode -ne 0) { throw "新建场景验收失败，请检查 $sceneDir" }
+            # 使用独立目录验证拖入、键位、图文便签、场景切换和长图，不占用用户的剪贴板和配置。
+            $desktopDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'desktop')).FullName
+            $desktop = Start-Process -FilePath $exe -ArgumentList '--verify','--desktop-test' -WorkingDirectory $desktopDir -WindowStyle Hidden -PassThru
+            if (-not $desktop.WaitForExit(90000) -or $desktop.ExitCode -ne 0) { throw "桌面功能验收失败，请检查 $desktopDir" }
         }
         $process = Start-Process -FilePath $exe -ArgumentList '--verify' -WorkingDirectory $dir -WindowStyle Hidden -PassThru
         if (-not $process.WaitForExit(150000)) { throw "验证未完成，请检查 $dir" }

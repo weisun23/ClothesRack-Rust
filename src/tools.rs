@@ -13,7 +13,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryExW
 pub(crate) mod batch;
 pub(crate) mod convert;
 mod flow;
-mod icons;
+pub(super) mod icons;
 mod lan;
 pub(crate) mod session;
 mod sheet;
@@ -21,9 +21,10 @@ mod translate;
 
 const GROUPS: [&str; 8] =
     ["常用工具", "我的收藏", "开发工具", "文本处理", "编码转换", "日常工具", "图像与屏幕", "系统工具"];
+pub(super) const DOCK_TOOLS: &[usize] = &[2, 3, 4, 18, 41, 53, 63, 79, 83, 109, 113, 120, 121, 128];
 const PICKS: [usize; 12] = [18, 40, 41, 24, 22, 53, 19, 38, 27, 13, 25, 26];
 /// 顺序用于保存收藏。图标、名称、用途和搜索别名同时供目录与工作区使用。
-pub(super) const CARDS: [(usize, &str, &str, &str, &str); 129] = [
+pub(super) const CARDS: [(usize, &str, &str, &str, &str); 139] = [
     (6, "▣", "区域截图", "框选、标注与固定", "snip"),
     (6, "↕", "滚动长图", "在选区内滚动", "scroll"),
     (6, "▧", "图片工具", "缩放、旋转、另存及批量处理", "webp jpg png"),
@@ -153,6 +154,16 @@ pub(super) const CARDS: [(usize, &str, &str, &str, &str); 129] = [
     (5, "贴", "桌面便签", "待办、提醒、颜色和 Markdown", "sticky note"),
     (6, "剪", "录屏裁剪", "调整录制片段起止时间和画面范围", "trim mp4 gif"),
     (7, "⇄", "局域网传输", "双方配对后发送文件，手动开启接收", "LAN WiFi 互传 接收 发送"),
+    (3, "声", "录音转文字", "选择 WAV 文件，使用 Windows 本机听写", "audio wav voice speech 语音 转写"),
+    (7, "键", "键位直达", "按场景绑定常用工具、应用和挂件", "keys launch 热键 启动"),
+    (7, "贴", "剪贴板浮窗", "搜索、管理、连续取用最近的内容", "clipboard clips 粘贴"),
+    (5, "日", "提醒与待办", "查看便签待办、日历和挂件提醒", "agenda clock 日程"),
+    (7, "时", "临时防休眠", "仅在指定时段内保持系统唤醒", "awake keep awake 电源"),
+    (3, "记", "随手记", "写图文便签，也可选择系统语音输入", "memo speech 笔记 语音"),
+    (7, "字", "实时字幕", "打开 Windows 实时字幕，首次使用可能需要语言包", "caption audio 字幕翻译"),
+    (7, "☷", "智能挂杆", "配置当前场景的动态内容", "smart shelf 今天 收藏"),
+    (7, "⌁", "自动化与触发角", "选择应用、时间和显示器规则", "automation corners"),
+    (7, "◎", "内存与缓存", "查看内存占用并回收空闲缓存", "memory performance"),
 ];
 
 /// 相同工具的处理方向放在编辑区上方切换，操作编号与工具箱中的顺序无关。
@@ -418,8 +429,20 @@ impl App {
             122 | 127 => return self.open_recorder(i == 127),
             123..=125 => return self.demo(i as u32),
             126 => return self.desktop_note(None),
-            32..=35 => {
-                let file = ["calc.exe", "Magnify.exe", "notepad.exe", "charmap.exe"][i - 32];
+            130 => return self.quick_view(1),
+            131 => return self.quick_view(2),
+            132 => return self.agenda(),
+            133 => return self.awake_menu(),
+            134 => return self.command(24),
+            136 => return self.workspace_menu(self.s.scene, 7),
+            137 => return self.automate(),
+            138 => return self.resources_menu(),
+            32..=35 | 135 => {
+                let file = if i == 135 {
+                    "LiveCaptions.exe"
+                } else {
+                    ["calc.exe", "Magnify.exe", "notepad.exe", "charmap.exe"][i - 32]
+                };
                 let mut dir = [0u16; 32768];
                 let n = unsafe {
                     windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
@@ -431,7 +454,11 @@ impl App {
                     || n >= dir.len()
                     || !shell(&format!(r"{}\{}", String::from_utf16_lossy(&dir[..n]), file), None)
                 {
-                    return Err(io::Error::other("无法打开该 Windows 组件"));
+                    return Err(io::Error::other(if i == 135 {
+                        "未找到实时字幕，请检查 Windows 版本和语言包，或按 Win+Ctrl+L"
+                    } else {
+                        "无法打开该 Windows 组件"
+                    }));
                 }
                 return Ok(());
             }
@@ -849,17 +876,20 @@ fn toolbox_catalog_has_english_labels() {
     assert!(gaps.is_empty(), "工具词表未覆盖 {} 项，首项为 {:?}", gaps.len(), gaps.first());
 }
 
+pub(super) fn workspace_tool(id: usize) -> bool {
+    id < CARDS.len() && !shortcut(id) && id != 128
+}
 fn shortcut(id: usize) -> bool {
-    matches!(id,0|1|5..=11|23|32..=35|78|86..=88|122..=127)
+    matches!(id,0|1|5..=11|23|32..=35|78|86..=88|122..=127|130..=138)
 }
 fn from_file(id: usize) -> bool {
-    matches!(id, 2..=4 | 30 | 68 | 74 | 79..=85 | 90 | 104..=113 | 128)
+    matches!(id, 2..=4 | 30 | 68 | 74 | 79..=85 | 90 | 104..=113 | 128 | 129)
 }
 fn can_reuse(id: usize) -> bool {
     matches!(id,12..=16|18..=22|38|39|40|42..=46|49|51|58)
 }
 fn manual(id: usize) -> bool {
-    matches!(id, 2..=4 | 27 | 30 | 52 | 53 | 55 | 56 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 91..=100 | 104..=114 | 117 | 119..=121 | 128)
+    matches!(id, 2..=4 | 27 | 30 | 52 | 53 | 55 | 56 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 91..=100 | 104..=114 | 117 | 119..=121 | 128 | 129)
 }
 
 pub(super) fn get_text(h: HWND) -> String {
@@ -1119,6 +1149,9 @@ impl Toolbox {
                 .chain(self.drafts.values().filter_map(|d| d.parked.as_ref()))
                 .any(|j| j.writing && !j.worker.is_finished())
     }
+    pub(super) fn pixel_bytes(&self) -> usize {
+        self.frame.iter().chain(&self.image).map(|pic| pic.pixels().len() * 4).sum()
+    }
     pub(super) fn has_input(&self) -> bool {
         self.busy()
             || self.lan.active()
@@ -1253,7 +1286,7 @@ impl Toolbox {
             }
             // 随机生成、抽签和用户选择的文件结果不能在切回时悄悄重算。
             if draft.parked.is_none()
-                && !matches!(old, 3 | 4 | 27 | 30 | 52 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 100 | 108..=113 | 119..=121 | 128)
+                && !matches!(old, 3 | 4 | 27 | 30 | 52 | 59 | 61 | 68 | 74 | 79..=85 | 90 | 100 | 108..=113 | 119..=121 | 128 | 129)
             {
                 draft.result = String::new();
                 draft.invalid = false;
@@ -2002,7 +2035,7 @@ impl Toolbox {
         c.text(title, rect(x, 14, w - 370, 40), 24, INK, true, false);
         let help = if self.query.is_empty() {
             if self.group < 2 {
-                local("拖动卡片调整顺序，点击星标收藏。", "Drag to reorder. Select a star to save.")
+                local("拖动排序 · 星标收藏 · 右键绑定到键位或挂架", "Drag to sort, star to save, right-click to bind.")
             } else {
                 local("点击星标收藏，右键挂架工具箱可以直接打开。", "Star tools for quick access from the rack.")
             }
@@ -3616,6 +3649,11 @@ impl App {
             (2, "快捷启动", false),
             (3, "运行工具组合…", false),
             (4, "文件中转站", false),
+            (5, "自定义工具挂件…", !self.s.rack().tool_dock.is_empty()),
+            (6, "拖动时显示智能投放区", self.s.drop_bar),
+            (7, "接受从其他应用拖来的文字", self.s.drop_text),
+            (8, "键位直达", false),
+            (9, "剪贴板浮窗", false),
             (0, "", false),
         ];
         let list = if self.s.favorite_tools.is_empty() { &PICKS[..8] } else { &self.s.favorite_tools };
@@ -3627,9 +3665,180 @@ impl App {
             2 => self.launcher(),
             3 => self.flow_menu(),
             4 => self.direct_tool(113),
+            5 => self.configure_dock(),
+            n @ (6 | 7) => {
+                if n == 6 {
+                    self.s.drop_bar = !self.s.drop_bar
+                } else {
+                    self.s.drop_text = !self.s.drop_text
+                }
+                self.change()
+            }
+            8 => self.quick_view(1),
+            9 => self.quick_view(2),
             n if n >= 10 => self.direct_tool(n as usize - 10),
             _ => Ok(()),
         }
+    }
+
+    /// 只改变当前场景的工具挂件。右键移除工具，不会删除用户资料或正在运行的任务。
+    pub(super) fn configure_dock(&mut self) -> io::Result<()> {
+        let dock = &self.s.rack().tool_dock;
+        let mut menu = DOCK_TOOLS.iter().map(|&id| (id as u32, CARDS[id].2, dock.contains(&id))).collect::<Vec<_>>();
+        menu.extend([(0, "", false), (201, "清空工具挂件", false)]);
+        let choice = popup(self.h, &menu) as usize;
+        if choice == 0 {
+            return Ok(());
+        }
+        let dock = &mut self.s.rack_mut().tool_dock;
+        if choice == 201 {
+            dock.clear()
+        } else if dock.contains(&choice) {
+            dock.retain(|id| *id != choice)
+        } else if dock.len() < 5 && DOCK_TOOLS.contains(&choice) {
+            dock.push(choice)
+        } else {
+            self.flash("每个场景最多固定五个工具");
+            return Ok(());
+        }
+        records::log(&self.root, &format!("自定义工具挂件 数量={}", dock.len()));
+        self.change()
+    }
+    pub(super) fn drop_note(&mut self, text: String, row: usize, slot: usize, temp: bool) -> io::Result<()> {
+        if !self.s.drop_text || text.trim().is_empty() || row >= self.s.rack().rods.len() {
+            return Ok(());
+        }
+        if self.s.rack().rods[row].items.len() >= CAPACITY {
+            return Err(io::Error::other("目标杆已满"));
+        }
+        if let Some(item) = self.s.texts.iter().find(|n| n.content == text).map(|n| Item::Note(n.id.clone())) {
+            if self.s.rack().locate(&item).is_some() {
+                self.flash("同文便签已在挂架上");
+                return Ok(());
+            }
+        }
+        let old = self.s.clone();
+        let id = self.s.add_text(text).ok_or_else(|| io::Error::other("文字为空或超过上限"))?;
+        let it = Item::Note(id);
+        if !self.s.rack_mut().place(it.clone(), row, slot) {
+            self.s = old;
+            return Err(io::Error::other("目标杆已满"));
+        }
+        if temp {
+            let start = now();
+            self.s.rack_mut().temporary.push(model::Temporary { item: it, start, until: start + 3600000 });
+        }
+        self.remember(old);
+        self.ui.row = row;
+        self.change()
+    }
+    /// 外部拖入与架内拖动在释放时共用工具处理。预览和跨越投放区均没有写入副作用。
+    pub(super) fn external_tool(&mut self, id: usize, data: transfer::Content) -> io::Result<()> {
+        let row = self.ui.row.min(self.s.rack().rods.len() - 1);
+        let items = match data {
+            transfer::Content::Text(text) if self.s.drop_text => {
+                return match id {
+                    200 | 203 => self.drop_note(text, row, usize::MAX, id == 200),
+                    18 | 53 | 121 => self.send_text(id, text, None),
+                    _ => Err(io::Error::other("请投放到文字工具")),
+                }
+            }
+            transfer::Content::Files(files) => files.into_iter().map(Item::from_file).collect::<Vec<_>>(),
+            transfer::Content::Url(url) => vec![Item::Link(url)],
+            _ => return Ok(()),
+        };
+        if id == 200 {
+            let before =
+                self.s.rack().rods.iter().flat_map(|r| &r.items).cloned().collect::<std::collections::HashSet<_>>();
+            if let [it @ Item::Link(_)] = &items[..] {
+                self.mount_result(it.clone())?;
+            } else {
+                let paths =
+                    items.iter().filter(|it| !before.contains(it)).map(|it| it.path().to_owned()).collect::<Vec<_>>();
+                if paths.is_empty() {
+                    self.flash("项目已在挂架上，保留原计时");
+                    return Ok(());
+                }
+                self.add_paths(paths, row, usize::MAX)?;
+            }
+            let added =
+                self.s.rack().rods.iter().flat_map(|r| &r.items).filter(|it| !before.contains(it)).cloned().collect();
+            return self.dock_items(id, added);
+        }
+        self.dock_items(id, items)
+    }
+    pub(super) fn dock_items(&mut self, id: usize, items: Vec<Item>) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let kind = desk::drop_kind(&items);
+        records::log(&self.root, &format!("挂架投放 操作={id} 类别={kind} 数量={}", items.len()));
+        match id {
+            200 => {
+                let old = self.s.clone();
+                let start = now();
+                let scene = self.s.rack_mut();
+                for it in items {
+                    if scene.locked.contains(&it) || scene.locate(&it).is_none() {
+                        continue;
+                    }
+                    scene.temporary.retain(|v| v.item != it);
+                    scene.temporary.push(model::Temporary { item: it, start, until: start + 3600000 });
+                }
+                if self.s == old {
+                    self.flash("已锁定或已挂载，保留原计时");
+                    return self.paint();
+                }
+                self.remember(old);
+                return self.change();
+            }
+            201 if items.len() == 1 => return self.pin_item(items[0].clone(), false),
+            202 if kind == 3 => {
+                let it = items[0].clone();
+                let row = self.s.rack().default;
+                if self.s.rack().locate(&it).is_none() && self.s.rack().rods[row].items.len() >= CAPACITY {
+                    return Err(io::Error::other("目标杆已满"));
+                }
+                self.mount_result(it.clone())?;
+                self.s.favorites.insert(it);
+                return self.change();
+            }
+            203 if kind == 4 => return self.edit_note(&items[0]),
+            41 | 63 if kind == 6 => {
+                return self.send_text(id, items[0].name(&self.s).into(), Some(items[1].name(&self.s).into()))
+            }
+            18 | 53 | 121 if matches!(kind, 3 | 4 | 6) => return self.send_text(id, self.text_for(&items), None),
+            2..=4 | 121 if kind == 2 => {
+                self.direct_tool(id)?;
+                if let Some(t) = self.toolbox.as_mut().filter(|t| t.selected == Some(id)) {
+                    t.open_path(items[0].path())?;
+                    t.draft.source_item = self.s.rack().locate(&items[0]).map(|_| (self.s.rack().id, items[0].clone()));
+                    return t.render();
+                }
+            }
+            83 | 120 if matches!(kind, 2 | 5) => {}
+            79 | 109 | 113 | 128 if matches!(kind, 1 | 2 | 5) => {}
+            _ => return Err(io::Error::other("此工具不支持当前内容，请换一个投放区")),
+        }
+        let paths = items.iter().map(|it| it.path().to_owned()).collect::<Vec<_>>();
+        if id == 83 {
+            return self.picture_export(id, paths);
+        }
+        self.direct_tool(id)?;
+        if let Some(t) = self.toolbox.as_mut().filter(|t| t.selected == Some(id)) {
+            if id == 128 {
+                t.lan_files(paths)?
+            } else if id == 120 {
+                return t.identify_table(paths, None);
+            } else {
+                if id == 109 {
+                    t.draft.mode = 0
+                }
+                t.batch_paths(id, paths)?
+            }
+            t.render()?;
+        }
+        Ok(())
     }
     pub(super) fn direct_tool(&mut self, id: usize) -> io::Result<()> {
         if self.s.presenting || id >= CARDS.len() {
@@ -4448,7 +4657,7 @@ impl App {
             }
             Action::Tool(i) if shortcut(i) => {
                 t.mark(i);
-                if !matches!(i, 32..=35 | 23) {
+                if !matches!(i, 32..=35 | 23 | 132 | 133 | 135..=138) {
                     unsafe {
                         ShowWindow(t.h, SW_MINIMIZE);
                     }
@@ -4592,6 +4801,7 @@ impl App {
                         match ext.as_str() {
                             "xlsx" => 68,
                             "svg" => 105,
+                            "wav" => 129,
                             "zip" => 109,
                             "rackparts" => 82,
                             "json" => 18,
@@ -6582,5 +6792,28 @@ pub(super) fn check_ocr_table(app: &mut App) -> io::Result<()> {
     app.direct_tool(120)?;
     crate::verify::assert_ok(app.toolbox.as_ref().unwrap().image.is_some(), "切换标签后丢失表格原图")?;
     app.toolbox = None;
+    Ok(())
+}
+
+pub(super) fn verify_voice(app: &mut App, path: &Path, root: &Path) -> io::Result<()> {
+    if !path.starts_with(root.parent().and_then(|v| v.parent()).unwrap_or(root))
+        || path.file_name().is_none_or(|s| s != "双句.wav")
+    {
+        return Err(io::Error::other("请使用隔离预置语音样本"));
+    }
+    app.direct_tool(129)?;
+    let t = app.toolbox.as_mut().unwrap();
+    t.open_path(path.to_str().unwrap())?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while t.busy() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        t.finish()?;
+    }
+    verify::assert_ok(
+        t.draft.result.lines().count() >= 2 && t.draft.result.contains("开会"),
+        "离线听写未覆盖两段语音",
+    )?;
+    t.render()?;
+    t.snapshot(&root.join("录音转文字.png"))?;
     Ok(())
 }

@@ -35,7 +35,7 @@ fn settle_dates(app: &mut App) -> io::Result<()> {
     }
     assert_ok(!app.ui.loading_dates && app.date_reader.is_none(), "日期筛选超时")
 }
-fn settle_thumbs(app: &mut App) -> io::Result<()> {
+pub(super) fn settle_thumbs(app: &mut App) -> io::Result<()> {
     settle_dates(app)?;
     let start = Instant::now();
     while app.decoding.is_some() && start.elapsed() < Duration::from_secs(12) {
@@ -622,6 +622,16 @@ fn verify_color() -> io::Result<()> {
         app.key(13)?;
         assert_ok(app.ui.page == Page::Hidden && paste() == "两行文字\r\n剪贴板编辑", "快速搜索回车未复制原文")?;
         writeln!(report, "通过 纯文本、分类和标题过滤、置顶顺序、连续粘贴两条与快速查找")?;
+        app.quick_view(2)?;
+        SetWindowTextW(app.search_field.unwrap().0, wide("报告名称").as_ptr());
+        app.search_tick()?;
+        assert_ok(app.ui.launcher.as_ref().is_some_and(|v| v.rows.len() == 1), "剪贴板浮窗筛选不正确")?;
+        app.quick_filter(9)?;
+        app.quick_key(49, true)?;
+        assert_ok(paste() == "两行文字\r\n剪贴板编辑" && app.ui.quick_find, "固定浮窗快捷操作未写入或意外关闭")?;
+        app.quick_key(27, false)?;
+        assert_ok(app.ui.page == Page::Hidden, "浮窗 Esc 没有退出")?;
+        writeln!(report, "通过 独立剪贴板验证浮窗查询、固定、数字键复制和取消")?;
         app.close();
         writeln!(report, "通过 仅保存、保存并复制、当前剪贴板编辑取消、挂载引用和多行文本粘贴")?;
         let mut photo = Canvas::new(800, 600)?;
@@ -1207,6 +1217,9 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
     let thread = unsafe { GetWindowThreadProcessId(app.h, null_mut()) };
     assert_ok(thread != 0 && unsafe { GetThreadDesktop(thread) } == desk, "桌面隔离失败")?;
     writeln!(report, "创建隐藏窗口 {:?}，初始工作集与私有提交量 KiB {:?}", t.elapsed(), memory())?;
+    if std::env::args_os().nth(2).is_some_and(|s| s == "--desktop-test") {
+        return plus::desktop(&mut app, &mut report);
+    }
     if std::env::args_os().nth(2).is_some_and(|s| s == "--scene-test") {
         return plus::scenes(&mut app, &mut report);
     }
@@ -1335,6 +1348,17 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
             result.text.contains("\t2026") && result.text.contains("\t3690") && result.text.lines().count() == 2,
             "选区表格未还原行列",
         )?;
+        let mut pin = Pin::new(table.crop(table.area())?, None, false, 80, 0, None)?;
+        pin.scan_words()?;
+        let until = Instant::now() + Duration::from_secs(40);
+        while pin.scanning.is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            pin.finish_words()?;
+        }
+        assert_ok(pin.words.is_some(), "贴图文字识别未完成")?;
+        pin.verify_words(&root)?;
+        drop(pin);
+        writeln!(report, "通过 真实贴图选字、三档缩放命中、三击选行、跨行拖选与旋转失效")?;
         let sample = root.join("表格截图.png");
         table.save(&sample)?;
         app.direct_tool(120)?;
@@ -1610,9 +1634,12 @@ fn verify_ui(desk: HDESK) -> io::Result<()> {
         assert_ok(
             children == 7
                 && count <= 24
-                && [2, 3, 26, 5, 63, 7, 8, 17, 20, 18, 66, 67, 70, 75, 77, 78, 79, 80, 86, 87, 88, 89, 90, 100]
-                    .iter()
-                    .all(|i| ids.contains(i)),
+                && [
+                    2, 3, 26, 5, 63, 7, 8, 17, 20, 18, 66, 67, 70, 75, 77, 78, 79, 80, 86, 87, 88, 89, 90, 100, 170,
+                    171, 172, 173,
+                ]
+                .iter()
+                .all(|i| ids.contains(i)),
             "托盘分组缺少常用命令",
         )?;
         assert_ok(

@@ -54,6 +54,24 @@ pub struct Layout {
     due: bool,
 }
 impl Layout {
+    pub(super) fn restore_layout(&mut self, saved: &Self) {
+        self.position = saved.position;
+        self.paper = saved.paper;
+        self.font = saved.font;
+        self.alpha = saved.alpha;
+        self.folded = saved.folded;
+    }
+    pub(super) fn reminder(&self) -> u64 {
+        if self.due {
+            1
+        } else {
+            self.alarm
+        }
+    }
+    pub(super) fn disarm(&mut self) {
+        self.alarm = 0;
+        self.due = false
+    }
     pub fn normalize(&mut self) {
         self.paper = self.paper.min(PAPER.len() - 1);
         self.font = self.font.clamp(13, 28);
@@ -541,6 +559,11 @@ pub(super) struct NoteDraft {
     row: usize,
     rod: String,
     selection: (u32, u32),
+    paths: Vec<String>,
+    pictures: Vec<std::rc::Rc<Vec<u8>>>,
+    category: String,
+    reminder: Option<u64>,
+    extra: bool,
 }
 
 /// 相同文字已挂在另一杆或原文已变化时，普通回车不能代替用户的明确决定。
@@ -550,6 +573,71 @@ enum Pending {
     Separate,
 }
 
+/// 金额按分累计，不对普通说明行、日期和待办内容猜测数值。格式错误会明确指出行号。
+fn money_total(input: &str) -> io::Result<String> {
+    let mut total = 0i64;
+    let mut count = 0;
+    for (i, row) in input.lines().enumerate() {
+        let row = row.trim();
+        if row.is_empty() || row.starts_with(['#', '>']) || row.starts_with("合计") || task_line(row).is_some() {
+            continue;
+        }
+        let bad = || io::Error::other(format!("第 {} 行请输入金额或单价 × 件数", i + 1));
+        let (source, units) = if let Some((left, right)) = row.rsplit_once(['*', '×']) {
+            (left, right.trim().parse::<i64>().ok().filter(|i| *i > 0).ok_or_else(bad)?)
+        } else {
+            (row, 1)
+        };
+        let literal = source.split_whitespace().next_back().ok_or_else(bad)?.trim_start_matches(['¥', '￥']);
+        let negative = literal.starts_with('-');
+        let value = literal.strip_prefix(['-', '+']).unwrap_or(literal);
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        if whole.is_empty() || fraction.len() > 2 || !whole.bytes().chain(fraction.bytes()).all(|v| v.is_ascii_digit())
+        {
+            return Err(bad());
+        }
+        let minor = format!("{whole}{fraction:0<2}").parse::<i64>().map_err(|_| bad())?;
+        let amount = minor.checked_mul(units).ok_or_else(bad)?;
+        total = total.checked_add(if negative { -amount } else { amount }).ok_or_else(bad)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(io::Error::other("例：咖啡 12.50 × 3，每项一行"));
+    }
+    let val = total.unsigned_abs();
+    Ok(format!("{}{}.{:02}", if total < 0 { "-" } else { "" }, val / 100, val % 100))
+}
+
+/// 用户确认且原生正文编辑器仍有焦点时才调用系统语音键入。不记录输入音频。
+fn voice(hwnd: HWND, edit: HWND) -> io::Result<()> {
+    if !confirm("将打开 Windows 语音键入（Win+H），需要麦克风和网络，语音由微软在线识别。现在打开吗？")
+    {
+        return Ok(());
+    }
+    unsafe {
+        SetForegroundWindow(hwnd);
+        SetFocus(edit);
+        if GetForegroundWindow() != hwnd
+            || GetFocus() != edit
+            || pressed(17)
+            || pressed(18)
+            || pressed(16)
+            || pressed(91)
+            || pressed(92)
+        {
+            return Err(io::Error::other("请在正文放置光标并按 Win+H"));
+        }
+        let keys =
+            [(VK_LWIN, 0), (72, 0), (72, KEYEVENTF_KEYUP), (VK_LWIN, KEYEVENTF_KEYUP)].map(|(key, flags)| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..zeroed() } },
+            });
+        if SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32) != 4 {
+            return Err(io::Error::other("无法启动系统语音键入，请在正文按 Win+H"));
+        }
+    }
+    Ok(())
+}
 /// 随手记独立于设置面板及桌面便签，共用现有窗口位置表。
 const NOTE_POSITION: &str = "quick_note";
 /// 使用与位置相同的本机配置表。尺寸为逻辑像素，高度为零表示只拉宽、仍随正文增高。
@@ -678,6 +766,9 @@ pub(super) struct QuickNote {
     changed: bool,
     previous: HWND,
     has_drafts: bool,
+    cover_pic: Option<Canvas>,
+    preview: bool,
+    preview_offset: usize,
 }
 
 impl Drop for QuickNote {
@@ -741,6 +832,9 @@ impl QuickNote {
                 changed: false,
                 previous,
                 has_drafts: false,
+                cover_pic: None,
+                preview: false,
+                preview_offset: 0,
             };
             let edit = CreateWindowExW(
                 0,
@@ -764,6 +858,7 @@ impl QuickNote {
                 return Err(io::Error::last_os_error());
             }
             note.edit = edit;
+            windows_sys::Win32::UI::Shell::DragAcceptFiles(h, 1);
             note.apply_scale(s, k)?;
             SendMessageW(edit, 0xc5, 4_000_000, 0);
             SendMessageW(edit, 0xd3, 3, 0);
@@ -805,8 +900,259 @@ impl QuickNote {
         Ok(())
     }
 
+    /// 插入 Markdown 时使用 EDIT 自带的撤销栈。选中文字时只替换当前选区。
+    fn decorate(&mut self, action: usize) {
+        use windows_sys::Win32::UI::Controls::EM_GETSEL;
+        let (mut a, mut b) = (0u32, 0u32);
+        unsafe {
+            SendMessageW(self.edit, EM_GETSEL, (&mut a as *mut u32) as usize, (&mut b as *mut u32) as isize);
+        }
+        let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(self.edit) } as usize + 1];
+        let len = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) } as usize;
+        let content = String::from_utf16_lossy(&buf[..len]);
+        let selection = String::from_utf16_lossy(buf.get(a as usize..b as usize).unwrap_or_default());
+        let v = match action {
+            1 => format!("# {selection}"),
+            2 => format!("**{selection}**"),
+            3 => format!("*{selection}*"),
+            4 => format!("> {selection}"),
+            5 => format!("~~~\r\n{selection}\r\n~~~"),
+            6 => format!("- [ ] {selection}"),
+            7 => date(now()),
+            8 => match money_total(if selection.is_empty() { &content } else { &selection }) {
+                Ok(value) => {
+                    unsafe {
+                        SendMessageW(self.edit, 0xb1, len, len as isize);
+                    }
+                    format!("\r\n合计  ￥{value}")
+                }
+                Err(e) => {
+                    self.warning = e.to_string();
+                    return;
+                }
+            },
+            _ => return,
+        };
+        unsafe {
+            SendMessageW(self.edit, 0xc2, 1, wide(&v).as_ptr() as isize);
+            if selection.is_empty() && matches!(action, 2 | 3 | 5) {
+                let pos = a + match action {
+                    5 => 5,
+                    2 => 2,
+                    _ => 1,
+                };
+                SendMessageW(self.edit, 0xb1, pos as usize, pos as isize);
+            }
+        }
+    }
+
+    fn add_attachments(&mut self, paths: Vec<String>) -> io::Result<()> {
+        let mut next = self.draft.paths.clone();
+        for path in paths {
+            if !files::local_entry(Path::new(&path))?.is_file() {
+                return Err(io::Error::other("附件只接受本机文件"));
+            }
+            if !next.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                next.push(path)
+            }
+        }
+        if next.len() + self.draft.pictures.len() > 16 {
+            return Err(io::Error::other("每条便签最多 16 个附件"));
+        }
+        self.draft.paths = next;
+        self.cover();
+        self.draft.extra = true;
+        Ok(())
+    }
+
+    /// 图片先留在本次草稿内，取消、退出或清空草稿不会在用户目录留下 PNG。
+    fn add_picture(&mut self, pic: &Canvas) -> io::Result<()> {
+        if self.draft.pictures.len() + self.draft.paths.len() >= 16 || pic.pixels().len() > 16_000_000 {
+            return Err(io::Error::other("每条最多 16 个附件，单张粘贴图片最多 1600 万像素"));
+        }
+        let data = pic.png()?;
+        if data.len() + self.draft.pictures.iter().map(|v| v.len()).sum::<usize>() > 24 * 1024 * 1024 {
+            return Err(io::Error::other("本条待保存图片超过 24 MiB，请改用文件附件"));
+        }
+        self.draft.pictures.push(std::rc::Rc::new(data));
+        if self.cover_pic.is_none() {
+            self.cover()
+        }
+        self.draft.extra = true;
+        Ok(())
+    }
+    fn cover(&mut self) {
+        self.cover_pic = self
+            .draft
+            .paths
+            .iter()
+            .find(|p| model::is_image(p))
+            .filter(|p| files::local_entry(Path::new(p)).is_ok())
+            .and_then(|p| Canvas::load_size(p, 96, 24_000_000).ok().map(|v| v.0))
+            .or_else(|| self.draft.pictures.first().and_then(|b| Canvas::memory(b, 96).ok()));
+    }
+    fn paste_picture(&mut self) -> io::Result<()> {
+        let Some(Clip::Image(pic)) = read_clip(false, true, false) else {
+            return Err(io::Error::other("剪贴板没有可读取的图片"));
+        };
+        self.add_picture(&pic)
+    }
+    /// 只在用户主动导出时写出本机附件链接。正文和附件的外部原件不会被覆盖。
+    fn export_markdown(&self) -> io::Result<()> {
+        if !self.draft.pictures.is_empty() {
+            return Err(io::Error::other("请先保存粘贴的图片，再导出 Markdown"));
+        }
+        let Some(path) = choose(true, "md") else { return Ok(()) };
+        if Path::new(&path).extension().is_none_or(|e| !e.eq_ignore_ascii_case("md")) {
+            return Err(io::Error::other("请选择 .md 文件名"));
+        }
+        let mut body = tools::get_text(self.edit);
+        if !self.draft.paths.is_empty() && confirm("是否在文末附加本机文件链接？链接会包含完整路径，选择否仅导出正文。")
+        {
+            for (i, path) in self.draft.paths.iter().enumerate() {
+                let dest = path
+                    .replace('\\', "/")
+                    .replace('%', "%25")
+                    .replace(' ', "%20")
+                    .replace('#', "%23")
+                    .replace('(', "%28")
+                    .replace(')', "%29");
+                let prefix = if model::is_image(path) { "!" } else { "" };
+                body.push_str(&format!("\n\n{prefix}[附件 {}](file:///{dest})", i + 1))
+            }
+        }
+        use std::io::Write;
+        fs::File::create_new(path)?.write_all(body.as_bytes())
+    }
+    fn extra(&mut self, action: usize, s: &State) -> io::Result<()> {
+        let n = if action == 0 {
+            let mut list = vec![
+                (1, "标题", false),
+                (2, "加粗    Ctrl+B", false),
+                (3, "斜体    Ctrl+I", false),
+                (4, "引用", false),
+                (5, "代码块", false),
+                (6, "待办清单", false),
+                (7, "今天的日期", false),
+                (8, "合计金额 · 每行末尾金额或单价 × 数量", false),
+                (0, "", false),
+                (9, "附加本机文件…", false),
+                (10, "粘贴剪贴板图片", false),
+                (11, "关联篮子中的截图…", false),
+                (12, "设置便签分组…", !self.draft.category.is_empty()),
+                (13, "提醒时间…", self.draft.reminder.is_some_and(|t| t != 0)),
+                (14, "导出 Markdown…", false),
+                (15, "语音输入…", false),
+                (16, "预览图文…", false),
+            ];
+            let paths = self
+                .draft
+                .paths
+                .iter()
+                .map(|p| Path::new(p).file_name().unwrap_or_default().to_string_lossy().to_string())
+                .chain((0..self.draft.pictures.len()).map(|i| format!("待保存图片 {}", i + 1)))
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                list.push((0, "", false))
+            }
+            list.extend(paths.iter().enumerate().map(|(i, v)| (100 + i as u32, v.as_str(), false)));
+            popup(self.h, &list) as usize
+        } else {
+            action
+        };
+        match n {
+            1..=8 => self.decorate(n),
+            9 => self.add_attachments(choose_many(false)?)?,
+            10 => self.paste_picture()?,
+            11 => {
+                let names = s
+                    .images
+                    .iter()
+                    .filter(|p| s.screenshots.contains(*p))
+                    .take(24)
+                    .map(|p| (Path::new(p).file_name().unwrap_or_default().to_string_lossy(), p))
+                    .collect::<Vec<_>>();
+                if names.is_empty() {
+                    return Err(io::Error::other("图片篮子中没有截图"));
+                }
+                let rows = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| (i as u32 + 1, name.as_ref(), false))
+                    .collect::<Vec<_>>();
+                let id = content_menu(self.h, &rows);
+                if id > 0 {
+                    self.add_attachments(vec![names[id as usize - 1].1.clone()])?
+                }
+            }
+            12 => {
+                if let Some(v) = input("便签分组 · 留空取消", &self.draft.category, false) {
+                    if v.trim().chars().count() > 40 {
+                        return Err(io::Error::other("分组名最多 40 个字符"));
+                    }
+                    self.draft.category = v.trim().to_owned();
+                    self.draft.extra = true
+                }
+            }
+            13 => {
+                if let Some(t) = pick_alarm(self.h, self.draft.reminder.unwrap_or(0))? {
+                    self.draft.reminder = Some(t);
+                    self.draft.extra = true
+                }
+            }
+            14 => self.export_markdown()?,
+            15 => voice(self.h, self.edit)?,
+            16 => return self.preview(s),
+            i if i >= 100 => {
+                let i = i - 100;
+                let path = self.draft.paths.get(i);
+                let mut items = vec![(1, "移除附件 · 保留原件", false)];
+                if path.is_some_and(|p| model::is_image(p)) {
+                    items.push((2, "设为封面", i == 0))
+                }
+                if path.is_some() {
+                    items.push((3, "打开所在位置", false))
+                }
+                match popup(self.h, &items) {
+                    1 => {
+                        if path.is_some() {
+                            self.draft.paths.remove(i);
+                        } else {
+                            self.draft.pictures.remove(i - self.draft.paths.len());
+                        }
+                    }
+                    2 => self.draft.paths.swap(0, i),
+                    3 => {
+                        if let Some(p) = path {
+                            shell("explorer.exe", Some(&format!("/select,\"{p}\"")));
+                        }
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                }
+                self.cover();
+                self.draft.extra = true
+            }
+            _ => return Ok(()),
+        }
+        self.resize_text(s);
+        self.draw(s)
+    }
+
+    fn preview(&mut self, s: &State) -> io::Result<()> {
+        let edit_visible = !self.preview;
+        self.preview = edit_visible;
+        unsafe {
+            ShowWindow(self.edit, if self.preview { SW_HIDE } else { SW_SHOW });
+            SetFocus(if self.preview { self.h } else { self.edit });
+        }
+        self.draw(s)
+    }
     fn dirty(&self) -> bool {
         let text = tools::get_text(self.edit);
+        if self.draft.extra {
+            return true;
+        }
         if self.draft.id.is_none() {
             !text.trim().is_empty()
         } else {
@@ -872,8 +1218,10 @@ impl QuickNote {
     fn resize_text(&mut self, s: &State) -> bool {
         use windows_sys::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETMODIFY};
         let lines = unsafe { SendMessageW(self.edit, EM_GETLINECOUNT, 0, 0) as i32 };
-        let empty = unsafe { GetWindowTextLengthW(self.edit) == 0 };
-        let changed = unsafe { SendMessageW(self.edit, EM_GETMODIFY, 0, 0) != 0 };
+        let empty = unsafe { GetWindowTextLengthW(self.edit) == 0 }
+            && self.draft.paths.is_empty()
+            && self.draft.pictures.is_empty();
+        let changed = self.draft.extra || unsafe { SendMessageW(self.edit, EM_GETMODIFY, 0, 0) != 0 };
         let max = (self.work.h as f32 / self.k) as i32 - 182;
         let height = ((lines.clamp(4, 16) * self.line_height) as f32 / self.k).ceil() as i32 + 12;
         let fixed = self.size()[1];
@@ -1013,7 +1361,68 @@ impl QuickNote {
                 self.hits.push((dest, Act::Target));
             }
         }
-        c.text("Enter 换行", rect(w - 122, y, 106, 32), 12, MUTED, false, true);
+        let total = self.draft.paths.len() + self.draft.pictures.len();
+        let more = rect(w - 121, y, 102, 32);
+        c.rounded(more, 8, if self.hot == Act::File { PALE } else { 0xfff2f6fb });
+        let menu_label = if self.preview {
+            "返回编辑".to_string()
+        } else if total > 0 {
+            format!("附件 {total}  ▾")
+        } else {
+            "图文工具  ▾".to_owned()
+        };
+        let gap = if let Some(pic) = &self.cover_pic {
+            c.blit(pic, rect(more.x + 4, y + 4, 24, 24).fit(pic.w, pic.h));
+            26
+        } else {
+            0
+        };
+        c.text(&menu_label, rect(more.x + gap, y, more.w - gap, more.h), 12, BLUE, true, true);
+        self.hits.push((more, Act::File));
+        if self.preview {
+            let picture = &self.cover_pic;
+            let ww = if picture.is_some() { ((w - 42) / 3).clamp(70, 202) } else { 0 };
+            if let Some(pic) = picture {
+                c.blit(pic, rect(18, 60, ww, (y - 70).max(24)).fit(pic.w, pic.h));
+            }
+            let label_width = (w - 48 - ww).max(96);
+            let text = tools::get_text(self.edit);
+            let mut pen = 57;
+            for line in text.lines().skip(self.preview_offset) {
+                let heading = line.starts_with('#');
+                let bold = line.contains("**");
+                let mut body = self::label(line);
+                if task_line(line).is_some() {
+                    body = if task_line(line) == Some(true) {
+                        format!("☑  {}", body.trim_start_matches("[x]"))
+                    } else {
+                        format!("☐  {}", body.trim_start_matches("[ ]"))
+                    }
+                }
+                if body.is_empty() {
+                    pen += 10;
+                    continue;
+                }
+                let n = (label_width / (if heading { 17 } else { 14 })).max(2) as usize;
+                for part in body.chars().collect::<Vec<_>>().chunks(n) {
+                    if pen + 23 > y - 6 {
+                        break;
+                    }
+                    c.literal(
+                        &part.iter().collect::<String>(),
+                        rect(25 + ww, pen, label_width, 23),
+                        if heading { 16 } else { 13 },
+                        if heading { BLUE } else { INK },
+                        heading || bold,
+                        false,
+                    );
+                    pen += 23;
+                }
+                if pen + 23 > y - 6 {
+                    break;
+                }
+            }
+        }
         c.fill(rect(1, y + 43, w - 2, 1), HAIR);
         let cancel = rect(12, y + 56, 123, 35);
         let sw = (w - 171).min(218);
@@ -1188,6 +1597,10 @@ impl App {
         q.target(&self.s, row);
         q.draft.id = id;
         q.draft.original = original;
+        if let Some(note) = self.s.texts.iter().find(|n| Some(&n.id) == q.draft.id.as_ref()) {
+            q.draft.paths.clone_from(&note.attachments);
+            q.draft.category.clone_from(&note.category);
+        }
         if let Some(i) = pending {
             q.draft = self.note_drafts[i].clone();
             // 杆名可能已变或场景已经切换。显示实际目标，让用户决定是否提交。
@@ -1207,6 +1620,7 @@ impl App {
             let len = q.draft.text.encode_utf16().count() as u32 + q.draft.text.matches('\n').count() as u32;
             q.draft.selection = (len, len);
         }
+        q.cover();
         q.draft.source_row = place.map(|p| p.0);
         tools::set_text(q.edit, &q.draft.text);
         if tools::get_text(q.edit) != q.draft.text {
@@ -1265,7 +1679,11 @@ impl App {
     /// 写盘前重新按编号查找。首次确认同文跨杆时只提示，不重复创建、不静默移走原挂件。
     fn commit_note(&mut self, clicked: bool) -> io::Result<()> {
         let Some(q) = &mut self.composer else { return Ok(()) };
-        let text = tools::get_text(q.edit);
+        let mut text = tools::get_text(q.edit);
+        if text.trim().is_empty() && (!q.draft.paths.is_empty() || !q.draft.pictures.is_empty()) {
+            let label = q.draft.paths.first().and_then(|p| Path::new(p).file_name()?.to_str()).unwrap_or("插图");
+            text = format!("{} · {label}", local_stamp(now()));
+        }
         let row = q.draft.row;
         let rack = self.s.rack();
         if rack.id != q.draft.scene || rack.rods.get(row).is_none_or(|r| r.name != q.draft.rod) {
@@ -1322,6 +1740,18 @@ impl App {
             q.warning = "已有同文便签，请修改正文后另存".into();
             return q.draw(&self.s);
         }
+        if !editing && id.is_some() && q.draft.extra {
+            q.warning = "已有同文记录，请修改标题后保存新附件或分组".into();
+            return q.draw(&self.s);
+        }
+        if q.draft.reminder.is_some_and(|v| v != 0)
+            && (text.len() > 64000
+                || text.lines().count() > 3000
+                || self.s.stickies.len() >= 24 && !self.s.stickies.iter().any(|n| Some(&n.id) == id.as_ref()))
+        {
+            q.warning = "提醒需要桌面便签位置和 64 KB 以内的正文".into();
+            return q.draw(&self.s);
+        }
         let current = id.as_ref().and_then(|id| rack.locate(&Item::Note(id.clone())));
         if editing && current.map(|p| p.0) != q.draft.source_row {
             q.draft.source_row = current.map(|p| p.0);
@@ -1348,6 +1778,19 @@ impl App {
             }
         }
         let changed = editing && text != q.draft.original;
+        let extra = q.draft.extra;
+        let alarm = q.draft.reminder;
+        if !q.draft.pictures.is_empty() {
+            // 仅在所有输入和挂点通过校验后写入。保存配置失败时复用已写文件，避免再次生成。
+            let dir = self.root.join("NoteImages");
+            fs::create_dir_all(&dir)?;
+            files::local_entry(&dir)?;
+            while let Some(png) = q.draft.pictures.first() {
+                let file = records::store_png_in(&dir, png)?;
+                q.draft.paths.push(file);
+                q.draft.pictures.remove(0);
+            }
+        }
         let expanded = rack.rods[row].collapsed;
         let origin = pos(q.h);
         let id = match id {
@@ -1360,6 +1803,32 @@ impl App {
                 }
             },
         };
+        if extra {
+            let note =
+                self.s.texts.iter_mut().find(|n| n.id == id).ok_or_else(|| io::Error::other("未找到待保存的便签"))?;
+            note.attachments.clone_from(&q.draft.paths);
+            note.category.clone_from(&q.draft.category);
+            note.edited = Some(now());
+            records::log(&self.root, &format!("随手记附件 数量={}", note.attachments.len()));
+        }
+        if let Some(at) = alarm {
+            if let Some(n) = self.s.stickies.iter_mut().find(|n| n.id == id) {
+                n.alarm = at;
+                n.due = false;
+            } else if at != 0 {
+                let (work, k) = monitor(true);
+                self.s.stickies.push(Layout {
+                    id: id.clone(),
+                    position: [work.x + work.w - (390. * k) as i32, work.y + 65],
+                    paper: 0,
+                    font: 17,
+                    alpha: 255,
+                    folded: false,
+                    alarm: at,
+                    due: false,
+                });
+            }
+        }
         let item = Item::Note(id);
         // 先核对容量再写正文；同杆编辑不调用 place，避免更新后跑到末尾。
         if place && !self.s.rack_mut().place(item.clone(), row, usize::MAX) {
@@ -1367,7 +1836,7 @@ impl App {
             return Err(io::Error::other("挂载失败，草稿已保留"));
         }
         self.s.rack_mut().rods[row].collapsed = false;
-        if changed || place || expanded {
+        if changed || extra || place || expanded {
             self.ui.remember_selection();
             self.invalidate_undo();
             if let Err(e) = self.save() {
@@ -1596,6 +2065,9 @@ impl App {
             }
         }
         match m.message {
+            WM_KEYDOWN if q.preview && m.wParam == 27 => {
+                q.preview(&self.s)?;
+            }
             WM_KEYDOWN if m.wParam == 27 || m.wParam == 13 && unsafe { GetKeyState(17) < 0 } => {
                 if q.composing() {
                     return Ok(false);
@@ -1605,6 +2077,32 @@ impl App {
                 } else if m.lParam & (1 << 30) == 0 {
                     action = Act::Save
                 }
+            }
+            DROP => {
+                let (_, paths) = drop_files(m.wParam);
+                q.add_attachments(paths)?;
+                q.resize_text(&self.s);
+                q.draw(&self.s)?;
+            }
+            WM_KEYDOWN if edit && pressed(17) && matches!(m.wParam, 66 | 73) && !q.composing() => {
+                q.extra(if m.wParam == 66 { 2 } else { 3 }, &self.s)?;
+            }
+            WM_KEYDOWN if edit && pressed(17) && m.wParam == 86 && !q.composing() => {
+                let text =
+                    unsafe { IsClipboardFormatAvailable(windows_sys::Win32::System::Ole::CF_UNICODETEXT as u32) != 0 };
+                if ((!text && native::image_offer(&[]).is_some()) || pressed(16)) && !q.preview {
+                    q.extra(10, &self.s)?
+                } else {
+                    return Ok(false);
+                }
+            }
+            WM_MOUSEWHEEL if q.preview => {
+                let n = tools::get_text(q.edit).lines().count();
+                q.preview_offset = q
+                    .preview_offset
+                    .saturating_add_signed(if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 })
+                    .min(n.saturating_sub(1));
+                q.draw(&self.s)?;
             }
             WM_KEYDOWN if edit && m.wParam == 65 && unsafe { GetKeyState(17) < 0 } => unsafe {
                 SendMessageW(q.edit, 0xb1, 0, -1);
@@ -1755,6 +2253,19 @@ impl App {
                     SetFocus(q.edit);
                 }
             }
+            Act::File => {
+                let Some(q) = self.composer.as_mut() else { return Ok(true) };
+                if q.preview {
+                    q.preview(&self.s)?
+                } else {
+                    q.extra(0, &self.s)?;
+                }
+                if !q.preview {
+                    unsafe {
+                        SetFocus(q.edit);
+                    }
+                }
+            }
             Act::Save => self.commit_note(m.message == WM_LBUTTONUP)?,
             _ => (),
         }
@@ -1886,4 +2397,77 @@ mod note_position_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    #[test]
+    fn money_checked_and_excludes_todos() {
+        assert_eq!(money_total("饮品 ￥15.90 × 2\n[ ] 买牛奶\n# 记账\n车费 7.7\n退还 -5.20").unwrap(), "34.30");
+        assert_eq!(money_total("0.10\n0.20").unwrap(), "0.30");
+        assert!(money_total("价款 5.569").is_err());
+        assert!(money_total("未知 2x4").is_err());
+        assert!(money_total("9223372036854775800 * 100").is_err())
+    }
+}
+
+pub(super) fn verify_rich(app: &mut App, root: &Path) -> io::Result<()> {
+    use crate::verify::assert_ok;
+    let img = root.join("蓝色示例.png");
+    let mut c = Canvas::new(320, 170)?;
+    c.clear(0xff5b83b4);
+    c.text("SPRING", rect(20, 45, 280, 70), 28, WHITE, true, true);
+    app.quick_note(None, 0)?;
+    let q = app.composer.as_mut().unwrap();
+    tools::set_text(q.edit, "# 周末采购\n咖啡 12.50 × 3\n- [ ] 带上帆布袋");
+    q.add_attachments(vec![img.to_string_lossy().to_string()])?;
+    q.add_picture(&c)?;
+    q.draft.category = "本地样例".into();
+    q.resize_text(&app.s);
+    q.draw(&app.s)?;
+    q.preview(&app.s)?;
+    q.frame.as_ref().unwrap().save(&root.join("随手记图文.png"))?;
+    assert_ok(!root.join("NoteImages").exists(), "保存前生成了图片副本")?;
+    app.fold_note(true, false);
+    assert_ok(app.unsaved_notes(), "有附件的未完成草稿丢失")?;
+    app.quick_note(None, 0)?;
+    app.commit_note(true)?;
+    let s = records::load(root)?;
+    let note = &s.texts[0];
+    assert_ok(
+        note.category == "本地样例"
+            && note.attachments.len() == 2
+            && note.attachments.iter().all(|p| Path::new(p).exists()),
+        "附件或便签分组未写回",
+    )?;
+    let id = note.id.clone();
+    app.quick_note(Some(id.clone()), 0)?;
+    assert_ok(app.composer.as_ref().unwrap().cover_pic.is_some(), "重新打开未加载封面")?;
+    app.fold_note(false, false);
+    app.s.rack_mut().smart_lane = 5;
+    app.open(Page::Rack)?;
+    app.slide = None;
+    app.timer(PULSE, 0);
+    app.paint()?;
+    crate::verify::settle_thumbs(app)?;
+    assert_ok(app.ui.lane.contains(&Item::Note(id)), "智能挂杆丢失最近便签")?;
+    app.frame.as_ref().unwrap().save(&root.join("智能挂杆.png"))?;
+    let original = app.s.rack().rods[0].items.clone();
+    app.s.rack_mut().workspace.search = "样例".into();
+    app.s.searches.push(model::SavedSearch {
+        name: "样例".into(),
+        query: "咖啡".into(),
+        kind: 0,
+        days: 0,
+        stars: false,
+        file_date: false,
+    });
+    app.restore_workspace(0)?;
+    assert_ok(
+        app.ui.query == "咖啡" && app.ui.page == Page::Search && app.s.rack().rods[0].items == original,
+        "工作区恢复未还原筛选或改写了手动挂件",
+    )?;
+    app.close();
+    Ok(())
 }

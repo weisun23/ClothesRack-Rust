@@ -796,25 +796,36 @@ impl App {
             self.paint()?
         }
         if self.s.focused()
+            || self.s.suspend_rules
             || self.file_job.is_some()
             || self.ui.page != Page::Hidden
             || self.composer.is_some()
-            || self.s.scenes.iter().all(|s| s.foreground.is_empty())
+            || self
+                .s
+                .scenes
+                .iter()
+                .all(|s| s.foreground.is_empty() && s.clock_rule.is_none() && s.screen_rule.is_empty())
         {
             return Ok(());
         }
         let current = unsafe { GetForegroundWindow() };
-        if current.is_null() || current == self.last_app {
-            return Ok(());
-        }
+        let new_app = current != self.last_app;
         self.last_app = current;
-        let name = window_app(current);
-        if let Some(i) =
-            self.s.scenes.iter().position(|s| !s.foreground.is_empty() && s.foreground.eq_ignore_ascii_case(&name))
+        if self.s.scenes.iter().any(|s| !s.screen_rule.is_empty())
+            && self.last_screen_check.elapsed() >= Duration::from_secs(2)
         {
-            if self.s.scene != i {
+            self.last_screen_check = Instant::now();
+            self.connected_screens = displays().into_iter().map(|v| v.0).collect();
+        }
+        let time = local_time(at);
+        let name =
+            if self.s.scenes.iter().any(|s| !s.foreground.is_empty()) { window_app(current) } else { String::new() };
+        let chosen = matching_scene(&self.s, &name, time.wHour * 60 + time.wMinute, &self.connected_screens);
+        if chosen != self.last_trigger || (new_app && chosen.is_some_and(|(_, why)| why == 3)) {
+            self.last_trigger = chosen;
+            if let Some((i, why)) = chosen.filter(|(i, _)| *i != self.s.scene) {
                 self.select_scene(i, false)?;
-                records::log(&self.root, &format!("自动切换场景 编号={i}"))
+                self.rule_event(&format!("自动切换至场景 {} · {}", i + 1, ["", "时段", "显示器", "前台应用"][why]));
             }
         }
         Ok(())
@@ -827,11 +838,13 @@ impl App {
         self.read_cancelled = true;
         self.discard_scan = true;
         self.s.switch_view(i);
+        self.ui.lane_offset = 0;
         self.ui.reset_sprites();
         self.group = self.s.rack().active_group.unwrap_or_default();
         self.ui.row = self.s.rack().default;
         self.invalidate_undo();
         self.save()?;
+        self.sync_bindings();
         self.switch_pins();
         if show_rack {
             self.open(Page::Rack)?
@@ -933,6 +946,7 @@ impl App {
                 _ => return Ok(()),
             };
             self.last_app = null_mut();
+            self.last_trigger = None;
             self.s.scenes[i].foreground = name;
         }
         self.invalidate_undo();
@@ -1354,6 +1368,16 @@ impl App {
         self.paint()
     }
     pub(super) fn used_set(&mut self, items: &[Item]) -> io::Result<()> {
+        if self.s.rack().smart_lane == 2 && !self.s.focused() {
+            for it in items {
+                if let Item::File(p) = it {
+                    self.s.recent_files.retain(|name| name != p);
+                    self.s.recent_files.insert(0, p.clone());
+                    self.s.recent_files.truncate(32);
+                    self.recent_changed = true;
+                }
+            }
+        }
         if let Some(last) = items.last() {
             self.ui.last_used = Some((last.clone(), Instant::now()))
         }
@@ -1420,5 +1444,693 @@ mod tests {
         assert_ne!(date(t - 1), date(t));
         assert!(expand_template("{{日期}} {{time}}").starts_with(&date(now())));
         assert_eq!(expand_template("{{other}}"), "{{other}}");
+    }
+}
+
+/// 时间范围允许跨午夜，到结束分钟即失效。
+fn range(when: &str) -> Option<(u16, u16)> {
+    let minutes = |v: &str| {
+        let (h, m) = v.trim().split_once(':')?;
+        let h = h.parse::<u16>().ok()?;
+        let m = m.parse::<u16>().ok()?;
+        (h < 24 && m < 60).then(|| h * 60 + m)
+    };
+    let (a, b) = when.split_once('-')?;
+    let (a, b) = (minutes(a)?, minutes(b)?);
+    (a != b).then_some((a, b))
+}
+fn matching_scene(state: &State, name: &str, minute: u16, screens: &[String]) -> Option<(usize, usize)> {
+    state
+        .scenes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let reason = if !s.foreground.is_empty() && s.foreground.eq_ignore_ascii_case(name) {
+                3
+            } else if !s.screen_rule.is_empty() && screens.contains(&s.screen_rule) {
+                2
+            } else if s
+                .clock_rule
+                .is_some_and(|(a, b)| if a < b { (a..b).contains(&minute) } else { minute >= a || minute < b })
+            {
+                1
+            } else {
+                return None;
+            };
+            Some((i, reason))
+        })
+        .max_by_key(|&(i, why)| (state.scenes[i].priority, why, std::cmp::Reverse(i)))
+}
+
+pub(super) const QUIET_EDGE: u32 = 1 << 27;
+pub(super) const QUIET_DIRECT: u32 = 1 << 28;
+pub(super) const QUIET_SCENE: u32 = 1 << 29;
+pub(super) const QUIET_NOTIFY: u32 = 1 << 30;
+
+impl App {
+    fn rule_event(&mut self, text: &str) {
+        self.rule_events.push_front(format!("{}    {text}", local_stamp(now())));
+        self.rule_events.truncate(32);
+        records::log(&self.root, &format!("自动化 {text}"));
+    }
+    /// 只在前台进程或全屏状态改变时切换快捷键注册，避免空闲重复注册全局键。
+    pub(super) fn check_quiet(&mut self) {
+        let enabled = !self.s.suspend_rules && (!self.s.silenced.is_empty() || self.s.quiet_fullscreen);
+        if !enabled && self.ui.quiet == 0 {
+            return;
+        }
+        let current = unsafe { GetForegroundWindow() };
+        let full = enabled && self.s.quiet_fullscreen && !current.is_null() && current != self.h && {
+            let a = pos(current);
+            let r = screen(a.x + a.w / 2, a.y + a.h / 2, false).0;
+            let mut cls = [0u16; 64];
+            let len = unsafe { GetClassNameW(current, cls.as_mut_ptr(), 64) }.max(0) as usize;
+            a.x <= r.x
+                && a.y <= r.y
+                && a.x + a.w >= r.x + r.w
+                && a.y + a.h >= r.y + r.h
+                && !matches!(String::from_utf16_lossy(&cls[..len]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
+        };
+        if enabled && current == self.quiet_app && full == self.full_screen {
+            return;
+        }
+        self.quiet_app = current;
+        self.full_screen = full;
+        let mut mask = if enabled { self.s.silenced.get(&window_app(current)).copied().unwrap_or(0) } else { 0 };
+        if full {
+            mask |= QUIET_EDGE | QUIET_NOTIFY
+        }
+        if mask != self.ui.quiet {
+            self.ui.quiet = mask;
+            self.register_keys();
+            if mask & QUIET_NOTIFY != 0 {
+                self.dismiss_shot()
+            }
+            if mask & QUIET_EDGE != 0 && self.ui.page == Page::Rack && !self.ui.stay_open && self.down.is_none() {
+                self.close()
+            }
+            self.rule_event(if mask == 0 {
+                "恢复快捷键和通知"
+            } else {
+                "按当前应用让出快捷键或暂停提示"
+            });
+        }
+    }
+    pub(super) fn automate(&mut self) -> io::Result<()> {
+        let mut choices = vec![
+            (1, "暂停自动化", self.s.suspend_rules),
+            (2, "全屏时暂停上沿触发和通知", self.s.quiet_fullscreen),
+            (3, "指定应用让出快捷键与上沿…", !self.s.silenced.is_empty()),
+            (4, "屏幕四角…", self.s.corners != [0; 4]),
+            (5, "自动化执行记录…", false),
+            (6, "会议与演示保护…", self.s.share_guard),
+            (0, "", false),
+        ];
+        for (i, scene) in self.s.scenes.iter().enumerate() {
+            choices.push((10 + i as u32, &scene.name, i == self.s.scene))
+        }
+        match popup(self.h, &choices) {
+            1 => self.s.suspend_rules = !self.s.suspend_rules,
+            2 => self.s.quiet_fullscreen = !self.s.quiet_fullscreen,
+            3 => return self.quiet_menu(),
+            4 => return self.corners_menu(),
+            5 => {
+                let content = if self.rule_events.is_empty() {
+                    "本次启动后还没有自动化记录".into()
+                } else {
+                    self.rule_events.iter().cloned().collect::<Vec<_>>().join("\n")
+                };
+                unsafe {
+                    MessageBoxW(
+                        self.h,
+                        wide(&content).as_ptr(),
+                        w!("最近自动化记录 · 仅本次会话"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                return Ok(());
+            }
+            6 => return self.share_settings(),
+            n if n >= 10 => return self.right(Act::Scene(n as usize - 10)),
+            _ => return Ok(()),
+        }
+        self.last_trigger = None;
+        self.quiet_app = null_mut();
+        self.change()?;
+        self.check_quiet();
+        Ok(())
+    }
+    fn quiet_menu(&mut self) -> io::Result<()> {
+        let mut apps = self.s.silenced.keys().collect::<Vec<_>>();
+        apps.sort();
+        let mut list = vec![(1, "添加应用…", false)];
+        list.extend(apps.iter().enumerate().map(|(i, v)| (10 + i as u32, v.as_str(), false)));
+        let name = match popup(self.h, &list) {
+            1 => {
+                let Some(path) = choose(false, "exe") else { return Ok(()) };
+                let name = Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                if name.is_empty() || name == "clothesrack" || name.len() > 260 || self.s.silenced.len() >= 48 {
+                    return Err(io::Error::other("请添加其他程序，最多 48 个"));
+                }
+                name
+            }
+            n if n >= 10 => apps[n as usize - 10].to_owned(),
+            _ => return Ok(()),
+        };
+        let mut mask = self.s.silenced.get(&name).copied().unwrap_or(0);
+        loop {
+            let mut menu = vec![
+                (1, "完成并保存", false),
+                (2, "移除此规则", false),
+                (3, "暂停上沿与四角", mask & QUIET_EDGE != 0),
+                (4, "暂停场景键", mask & QUIET_SCENE != 0),
+                (5, "暂停键位直达组合", mask & QUIET_DIRECT != 0),
+                (6, "静音截图与复制通知", mask & QUIET_NOTIFY != 0),
+                (0, "", false),
+            ];
+            menu.extend(
+                SHORTCUTS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.s.hotkey(*i).0 != 0)
+                    .map(|(i, (title, _))| (100 + i as u32, *title, mask & (1 << i) != 0)),
+            );
+            match popup(self.h, &menu) {
+                1 => break,
+                2 => {
+                    mask = 0;
+                    break;
+                }
+                3 => mask ^= QUIET_EDGE,
+                4 => mask ^= QUIET_SCENE,
+                5 => mask ^= QUIET_DIRECT,
+                6 => mask ^= QUIET_NOTIFY,
+                k if k >= 100 => mask ^= 1 << (k - 100),
+                _ => return Ok(()),
+            }
+        }
+        if mask == 0 {
+            self.s.silenced.remove(&name);
+        } else {
+            self.s.silenced.insert(name, mask);
+        }
+        self.quiet_app = null_mut();
+        self.change()?;
+        self.check_quiet();
+        Ok(())
+    }
+    pub(super) fn corners_menu(&mut self) -> io::Result<()> {
+        let sides = ["左上", "右上", "左下", "右下"];
+        let rows = sides
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{s}   ·   {}", self.s.corners[i].checked_sub(1).map_or("关闭", |n| SHORTCUTS[n].0)))
+            .collect::<Vec<_>>();
+        let mut list = rows.iter().enumerate().map(|(i, s)| (i as u32 + 1, s.as_str(), false)).collect::<Vec<_>>();
+        list.extend([
+            (5, "设置停留时间…", false),
+            (6, "排除显示器…", !self.s.corner_skip.is_empty()),
+            (7, "全部关闭", false),
+        ]);
+        match popup(self.h, &list) {
+            n @ 1..=4 => {
+                let i = n as usize - 1;
+                let mut menu = vec![(1, "关闭此角", self.s.corners[i] == 0)];
+                for j in [25, 26, 21, 20, 24, 0, 1, 2, 3, 4, 10, 12, 14, 16, 19, 22] {
+                    menu.push((j as u32 + 2, SHORTCUTS[j].0, self.s.corners[i] == j + 1))
+                }
+                let choice = popup(self.h, &menu);
+                if choice == 0 {
+                    return Ok(());
+                }
+                self.s.corners[i] = choice as usize - 1;
+            }
+            5 => {
+                if let Some(k) = ask_number("停留时间 · 毫秒", self.s.corner_ms as i32, 150, 2000) {
+                    self.s.corner_ms = k as u32
+                }
+            }
+            6 => {
+                let screens = displays();
+                let mut menu = screens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| (i as u32 + 1, name.as_str(), self.s.corner_skip.contains(name)))
+                    .collect::<Vec<_>>();
+                menu.push((99, "清除排除列表", false));
+                let k = popup(self.h, &menu);
+                if k == 99 {
+                    self.s.corner_skip.clear()
+                } else if k > 0 {
+                    let name = &screens[k as usize - 1].0;
+                    if !self.s.corner_skip.remove(name) {
+                        self.s.corner_skip.insert(name.clone());
+                    }
+                }
+            }
+            7 => self.s.corners = [0; 4],
+            _ => return Ok(()),
+        }
+        self.corner = None;
+        self.change()
+    }
+    pub(super) fn corner_tick(&mut self, x: i32, y: i32, down: bool) -> io::Result<bool> {
+        if self.s.corners == [0; 4]
+            || down
+            || self.s.focused()
+            || self.s.suspend_rules
+            || self.ui.quiet & QUIET_EDGE != 0
+            || self.recorder.as_ref().is_some_and(record::Panel::active)
+        {
+            self.corner = None;
+            return Ok(false);
+        }
+        let (rect, _) = screen(x, y, false);
+        let right = x >= rect.x + rect.w - 2;
+        let bottom = y >= rect.y + rect.h - 2;
+        let i = usize::from(right) + usize::from(bottom) * 2;
+        let slot = self.s.corners[i];
+        if !rect.hit(x, y)
+            || !right && x > rect.x + 1
+            || !bottom && y > rect.y + 1
+            || slot == 0
+            || self.s.corner_skip.contains(&device(x, y))
+        {
+            self.corner = None;
+            return Ok(false);
+        }
+        if self.corner.is_none_or(|(j, _)| j != i) {
+            self.corner = Some((i, Instant::now()));
+            self.trigger_blocked = false;
+        }
+        if self.corner.is_some_and(|(_, time)| time.elapsed().as_millis() >= self.s.corner_ms as u128)
+            && !self.trigger_blocked
+        {
+            self.trigger_blocked = true;
+            self.command(SHORTCUTS[slot - 1].1)?;
+            self.rule_event(&format!("触发屏幕角 编号={i}"));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn workspace_menu(&mut self, i: usize, option: u32) -> io::Result<()> {
+        let scene = &self.s.scenes[i];
+        match option {
+            7 => {
+                let items = ["关闭", "今天的截图", "最近用过的文件", "待处理", "收藏", "七天内的便签"];
+                let options = items
+                    .iter()
+                    .enumerate()
+                    .map(|(j, s)| (j as u32 + 1, *s, scene.smart_lane == j))
+                    .collect::<Vec<_>>();
+                let n = popup(self.h, &options);
+                if n == 0 {
+                    return Ok(());
+                }
+                self.s.scenes[i].smart_lane = n as usize - 1;
+                if !self.s.scenes.iter().any(|v| v.smart_lane == 2) {
+                    self.s.recent_files.clear();
+                }
+                self.ui.lane_offset = 0;
+            }
+            8 => {
+                let first = |x: u16| format!("{:02}:{:02}", x / 60, x % 60);
+                let time = scene
+                    .clock_rule
+                    .map_or_else(|| "09:00-18:00".into(), |(a, b)| format!("{}-{}", first(a), first(b)));
+                let Some(v) = input("每天自动切换 · 时段如 09:00-18:00，留空关闭", &time, false) else {
+                    return Ok(());
+                };
+                self.s.scenes[i].clock_rule = if v.trim().is_empty() {
+                    None
+                } else {
+                    Some(range(&v).ok_or_else(|| io::Error::other("请填写不同的起止时间，如 18:00-08:00"))?)
+                };
+            }
+            9 => {
+                let monitors = displays();
+                let mut options = vec![(1, "不关联显示器", scene.screen_rule.is_empty())];
+                options.extend(
+                    monitors
+                        .iter()
+                        .enumerate()
+                        .map(|(j, (id, _))| (j as u32 + 2, id.as_str(), scene.screen_rule == *id)),
+                );
+                self.s.scenes[i].screen_rule = match popup(self.h, &options) {
+                    0 => return Ok(()),
+                    1 => String::new(),
+                    n => monitors[n as usize - 2].0.clone(),
+                };
+                self.connected_screens = monitors.into_iter().map(|v| v.0).collect();
+            }
+            10 => {
+                let Some(n) = ask_number("优先级 · 数字越大越优先", scene.priority as i32, 0, 99) else {
+                    return Ok(());
+                };
+                self.s.scenes[i].priority = n as u8;
+            }
+            11 => {
+                let workspace = &scene.workspace;
+                let mut options = vec![
+                    (1, "添加程序或文件…", false),
+                    (2, "添加项目目录…", false),
+                    (3, "记住贴图和桌面便签位置", !workspace.notes.is_empty()),
+                    (4, "恢复时打开常用搜索…", !workspace.search.is_empty()),
+                    (5, "恢复时打开工具…", workspace.tool.is_some()),
+                    (6, "移除全部启动项", false),
+                    (0, "", false),
+                ];
+                options.extend(workspace.paths.iter().enumerate().map(|(i, p)| (10 + i as u32, p.as_str(), true)));
+                let k = popup(self.h, &options);
+                match k {
+                    1 | 2 => {
+                        let Some(path) = (if k == 1 { choose(false, "") } else { directory() }) else { return Ok(()) };
+                        files::local_entry(Path::new(&path))?;
+                        let list = &mut self.s.scenes[i].workspace.paths;
+                        if list.len() >= 12 {
+                            return Err(io::Error::other("最多保留 12 个工作区启动项"));
+                        }
+                        if !list.contains(&path) {
+                            list.push(path)
+                        }
+                    }
+                    3 => {
+                        if i != self.s.scene {
+                            return Err(io::Error::other("先切换到该场景再保存布局"));
+                        }
+                        for pin in
+                            self.pins.iter_mut().filter(|p| !p.preview && p.scene == scene.id && p.group == self.group)
+                        {
+                            pin.remember_position()
+                        }
+                        self.s.scenes[i].workspace.notes = self.s.stickies.clone();
+                        self.dirty_pins();
+                    }
+                    4 => {
+                        let mut rows = vec![(1, "不打开搜索", workspace.search.is_empty())];
+                        rows.extend(
+                            self.s
+                                .searches
+                                .iter()
+                                .enumerate()
+                                .map(|(n, v)| (n as u32 + 2, v.name.as_str(), v.name == workspace.search)),
+                        );
+                        let k = popup(self.h, &rows);
+                        if k == 0 {
+                            return Ok(());
+                        }
+                        self.s.scenes[i].workspace.search =
+                            if k == 1 { String::new() } else { self.s.searches[k as usize - 2].name.clone() };
+                    }
+                    5 => {
+                        let mut rows = vec![(1, "不打开工具", workspace.tool.is_none())];
+                        let mut ids = std::collections::HashSet::new();
+                        for &t in self.s.favorite_tools.iter().chain(&self.s.recent_tools).chain(tools::DOCK_TOOLS) {
+                            if ids.insert(t) && tools::workspace_tool(t) {
+                                rows.push((10 + t as u32, tools::CARDS[t].2, workspace.tool == Some(t)))
+                            }
+                        }
+                        let k = popup(self.h, &rows);
+                        if k == 0 {
+                            return Ok(());
+                        }
+                        self.s.scenes[i].workspace.tool = (k as usize).checked_sub(10)
+                    }
+                    6 => self.s.scenes[i].workspace.paths.clear(),
+                    n if n >= 10 => {
+                        self.s.scenes[i].workspace.paths.remove(n as usize - 10);
+                    }
+                    _ => return Ok(()),
+                }
+            }
+            12 => return self.restore_workspace(i),
+            _ => return Ok(()),
+        }
+        self.last_trigger = None;
+        self.last_app = null_mut();
+        self.change()?;
+        records::log(&self.root, &format!("场景设置 编号={i} 选项={option}"));
+        Ok(())
+    }
+    /// 恢复入口只允许用户手动触发，恢复布局时保留后来新增的便签和提醒。
+    pub(super) fn restore_workspace(&mut self, i: usize) -> io::Result<()> {
+        if self.captured || self.s.presenting || i >= self.s.scenes.len() {
+            return Ok(());
+        }
+        let ws = self.s.scenes[i].workspace.clone();
+        if !ws.paths.is_empty() && !confirm(&format!("恢复工作区并打开以下本机项目？\n\n{}", ws.paths.join("\n")))
+        {
+            return Ok(());
+        }
+        self.select_scene(i, false)?;
+        for p in self.pins.iter_mut().filter(|p| !p.preview && p.scene == self.s.rack().id && p.group == self.group) {
+            p.recall_position()?
+        }
+        for target in &ws.notes {
+            if let Some(n) = self.s.stickies.iter_mut().find(|v| v.id == target.id) {
+                n.restore_layout(target)
+            } else if self.s.stickies.len() < 24 && self.s.texts.iter().any(|v| v.id == target.id) {
+                let mut layout = target.clone();
+                layout.disarm();
+                self.s.stickies.push(layout);
+            }
+        }
+        self.save()?;
+        self.dirty_pins();
+        let mut failed = 0;
+        for file in &ws.paths {
+            if files::local_entry(Path::new(file)).is_err() || !shell(file, None) {
+                failed += 1
+            }
+        }
+        if let Some(q) = self.s.searches.iter().find(|v| v.name == ws.search && !ws.search.is_empty()).cloned() {
+            self.open(Page::Search)?;
+            self.ui.query = q.query;
+            self.ui.kind = q.kind;
+            self.ui.days = q.days;
+            self.ui.only_favorites = q.stars;
+            self.ui.search_file_date = Some(q.file_date);
+            self.ui.dates.clear();
+            self.ui.refresh(&self.s);
+            self.paint()?;
+        } else {
+            self.open(Page::Rack)?
+        }
+        if let Some(id) = ws.tool.filter(|&v| tools::workspace_tool(v)) {
+            self.direct_tool(id)?
+        }
+        self.rule_event(&format!("手动恢复场景 {}，启动 {} 项，失败 {failed}", i + 1, ws.paths.len()));
+        if failed > 0 {
+            self.flash(&format!("有 {failed} 项无法打开，请检查工作区路径"))
+        }
+        Ok(())
+    }
+    pub(super) fn lane_action(&mut self, i: usize, menu: bool) -> io::Result<()> {
+        let Some(it) = self.ui.lane.get(i).cloned() else { return Ok(()) };
+        let n = if menu {
+            popup(
+                self.h,
+                &[(1, "使用", false), (2, "固定到默认杆", false), (3, "贴到桌面", false), (4, "发送到工具…", false)],
+            )
+        } else {
+            1
+        };
+        match n {
+            1 => {
+                if let Item::Note(id) = it {
+                    self.quick_note(Some(id), self.s.rack().default)
+                } else {
+                    self.copy(&it)
+                }
+            }
+            2 => self.mount_result(it),
+            3 => self.pin_item(it, false),
+            4 => self.send_items(vec![it]),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod scene_rules {
+    use super::*;
+    #[test]
+    fn across_midnight_and_rule_priority() {
+        assert_eq!(range("23:45-1:30"), Some((1425, 90)));
+        assert!(range("24:10-12:34").is_none());
+        assert!(range("15:00-15:00").is_none());
+        let mut s = State::default();
+        s.rack_mut().clock_rule = range("18:00-08:00");
+        s.scenes.push(Scene::new("开发".into()));
+        s.scenes[1].foreground = "example".into();
+        s.scenes[1].screen_rule = "PANEL".into();
+        assert_eq!(matching_scene(&s, "", 860, &[]), None);
+        assert_eq!(matching_scene(&s, "example", 1300, &[]), Some((1, 3)));
+        assert_eq!(matching_scene(&s, "", 5, &[]), Some((0, 1)));
+        assert_eq!(matching_scene(&s, "", 5, &["PANEL".into()]), Some((1, 2)));
+        s.scenes[0].priority = 2;
+        assert_eq!(matching_scene(&s, "example", 5, &[]), Some((0, 1)));
+    }
+}
+
+impl App {
+    /// 限时阻止系统进入空闲休眠。用户主动睡眠、锁屏和关机仍由 Windows 管理。
+    pub(super) fn set_awake(&mut self, minutes: u32, process: Option<u32>) -> io::Result<()> {
+        use windows_sys::Win32::System::Power::*;
+        let on = minutes > 0;
+        let result = unsafe { SetThreadExecutionState(ES_CONTINUOUS | if on { ES_SYSTEM_REQUIRED } else { 0 }) };
+        if result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.awake = on.then(|| (Instant::now() + Duration::from_secs(minutes.min(480) as u64 * 60), process));
+        self.timer(AWAKE, if on { 4000 } else { 0 });
+        records::log(&self.root, &format!("临时防休眠 分钟={minutes} 跟随程序={}", process.is_some()));
+        Ok(())
+    }
+    pub(super) fn check_awake(&mut self) -> io::Result<()> {
+        if let Some((end, pid)) = self.awake {
+            let running = pid.is_none_or(|id| unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+                if h.is_null() {
+                    return false;
+                }
+                let mut code = 0;
+                let live = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+                CloseHandle(h);
+                live
+            });
+            if Instant::now() >= end || !running {
+                self.set_awake(0, None)?;
+                self.flash("临时防休眠已结束")
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn awake_menu(&mut self) -> io::Result<()> {
+        let label = self.awake.map_or_else(
+            || "已关闭".to_string(),
+            |(end, _)| {
+                format!("关闭 · 剩余 {} 分钟", end.saturating_duration_since(Instant::now()).as_secs().div_ceil(60))
+            },
+        );
+        let mut process = None;
+        let minutes = match popup(
+            self.h,
+            &[
+                (1, &label, self.awake.is_some()),
+                (2, "保持 15 分钟", false),
+                (3, "保持 1 小时", false),
+                (4, "自选时长…", false),
+                (5, "指定程序运行期间 · 最长 8 小时…", false),
+            ],
+        ) {
+            1 => 0,
+            2 => 15,
+            3 => 60,
+            4 => match ask_number("保持系统唤醒的分钟数", 30, 1, 480) {
+                Some(n) => n as u32,
+                None => return Ok(()),
+            },
+            5 => {
+                let mut names = std::collections::BTreeMap::new();
+                for (hwnd, _) in candidates(monitor(false).0) {
+                    let name = window_app(hwnd);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut id = 0;
+                    unsafe {
+                        GetWindowThreadProcessId(hwnd, &mut id);
+                    }
+                    if id != 0 {
+                        names.insert(id, name);
+                    }
+                }
+                let programs = names.into_iter().map(|(id, n)| (id, format!("{n}  ·  {id}"))).collect::<Vec<_>>();
+                if programs.is_empty() {
+                    return Err(io::Error::other("当前屏幕未找到可选应用"));
+                }
+                let rows = programs.iter().map(|(id, name)| (*id, name.as_str(), false)).collect::<Vec<_>>();
+                let id = content_menu(self.h, &rows);
+                if id == 0 {
+                    return Ok(());
+                }
+                process = Some(id);
+                480
+            }
+            _ => return Ok(()),
+        };
+        self.set_awake(minutes, process)?;
+        self.flash(if minutes == 0 {
+            "已恢复系统电源设置"
+        } else {
+            "已临时防休眠 · 从托盘专注菜单关闭"
+        });
+        Ok(())
+    }
+    pub(super) fn agenda(&mut self) -> io::Result<()> {
+        let mut entries = vec![];
+        for note in &self.s.texts {
+            let reminder = self.s.stickies.iter().find(|v| v.id == note.id).map_or(0, |v| v.reminder());
+            if reminder == 0
+                && !note.content.lines().any(|s| s.trim_start().trim_start_matches("- ").starts_with("[ ]"))
+            {
+                continue;
+            }
+            let name =
+                if note.title.is_empty() { note.content.lines().next().unwrap_or_default() } else { &note.title };
+            entries.push((reminder, Item::Note(note.id.clone()), name.chars().take(33).collect::<String>()));
+        }
+        for (path, status) in &self.s.annotations {
+            if status.alarm == 0 {
+                continue;
+            }
+            let it = if self.s.images.contains(path) {
+                Item::Image(path.clone())
+            } else if model::web(path) {
+                Item::Link(path.clone())
+            } else {
+                Item::File(path.clone())
+            };
+            let name = it.label(&self.s).chars().take(33).collect::<String>();
+            entries.push((status.alarm, it, name));
+        }
+        entries.sort_by_key(|v| (v.0 == 0, v.0));
+        let labels = entries
+            .iter()
+            .take(36)
+            .map(|(time, _, value)| {
+                let label = if *time == 0 {
+                    "待办".into()
+                } else if *time == 1 {
+                    "到期".into()
+                } else {
+                    local_stamp(*time)
+                };
+                format!("{label}    {value}")
+            })
+            .collect::<Vec<_>>();
+        let mut rows = vec![
+            (1, "今天的月历", false),
+            (2, "新建便签与提醒", false),
+            (3, "查看全部挂件提醒", false),
+            (0, "", false),
+        ];
+        rows.extend(labels.iter().enumerate().map(|(i, name)| (10 + i as u32, name.as_str(), false)));
+        match content_menu(self.h, &rows) {
+            1 => self.send_text(115, date(now()), None),
+            2 => self.command(24),
+            3 => {
+                self.open(Page::Search)?;
+                self.ui.query = "有提醒".into();
+                self.ui.refresh(&self.s);
+                self.paint()
+            }
+            n if n >= 10 => match entries[n as usize - 10].1.clone() {
+                Item::Note(id) => self.quick_note(Some(id), self.s.rack().default),
+                item => self.menu_item(item),
+            },
+            _ => Ok(()),
+        }
     }
 }

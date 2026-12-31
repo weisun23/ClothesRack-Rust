@@ -1255,6 +1255,19 @@ impl Canvas {
             self.rounded(r.inset(-n).shifted(0, 2), radius + n, 0x0720364b)
         }
     }
+    /// 柔和的主题配色覆盖层。只绘制界面，不采集桌面背景，也不改变导出画面。
+    pub fn frost(&mut self, r: Area) {
+        let accent = if self.accent == 0 { 0xff477dba } else { self.accent };
+        let wash = if self.dark { 0x26375f8f } else { 0x149dcafa };
+        self.rounded(r.inset(1), 13, wash);
+        self.rounded(
+            rect(r.x + 3, r.y + 2, r.w - 6, (r.h / 5).max(33)),
+            12,
+            if self.dark { 0x0914b8cb } else { 0x36ffffff },
+        );
+        self.rounded(rect(r.x + 8, r.y + 2, r.w - 16, 2), 1, 0x60ffffff);
+        self.rounded(r.inset(2), 12, (accent & 0xffffff) | 0x10000000);
+    }
     pub fn card(&mut self, r: Area) {
         self.shadow(r, 12);
         self.rounded(r, 12, HAIR);

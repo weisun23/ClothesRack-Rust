@@ -24,11 +24,15 @@ pub const OVER: u32 = WM_APP + 33;
 pub enum Content {
     Files(Vec<String>),
     Url(String),
+    Text(String),
 }
 thread_local! {
-    static INBOX:RefCell<std::collections::VecDeque<(POINT,Content)>>=const{RefCell::new(std::collections::VecDeque::new())};
+    static INBOX:RefCell<std::collections::VecDeque<(POINT,Content,Option<usize>)>>=const{RefCell::new(std::collections::VecDeque::new())};
     // 消息循环之外的 OLE 回调只读本次绘制的落点快照，避免重入可变的 App。
     static ZONE:RefCell<Zone>=const{RefCell::new(Zone::Off)};
+    static TEXT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    // 保留本帧可投放按钮的位置。OLE 会先发离开再由主循环接收，松手目标随数据一起投递。
+    static BUTTONS:RefCell<Vec<(crate::Area,usize)>>=const{RefCell::new(Vec::new())};
 }
 enum Zone {
     Off,
@@ -38,6 +42,8 @@ enum Zone {
 }
 pub fn target(page: crate::desk::Page, width: i32, dpi: f32, theme: usize, count: usize, gap: (i32, i32), edge: bool) {
     use crate::desk::Page;
+    BUTTONS.with_borrow_mut(Vec::clear);
+    TEXT.set(false);
     ZONE.with(|z| {
         *z.borrow_mut() = match page {
             Page::Hidden if edge => Zone::Edge,
@@ -46,6 +52,23 @@ pub fn target(page: crate::desk::Page, width: i32, dpi: f32, theme: usize, count
             _ => Zone::Off,
         }
     })
+}
+pub fn actions(allow_text: bool, hits: &crate::desk::Hits, dpi: f32, deck: bool) {
+    TEXT.set(allow_text && !deck);
+    BUTTONS.with_borrow_mut(|buttons| {
+        for &(r, a) in hits {
+            let id = match a {
+                crate::Act::DropTool(id) if !deck => id,
+                crate::Act::DeckKey(k) if deck => 300 + k as usize,
+                _ => continue,
+            };
+            let scale = |v: i32| (dpi * v as f32).round() as i32;
+            buttons.push((crate::rect(scale(r.x), scale(r.y), scale(r.w), scale(r.h)), id));
+        }
+    });
+}
+fn button(pt: POINT) -> Option<usize> {
+    BUTTONS.with_borrow(|v| v.iter().find(|(r, _)| r.hit(pt.x, pt.y)).map(|(_, i)| *i))
 }
 fn effect(allowed: u32) -> u32 {
     if allowed & DROPEFFECT_LINK != 0 {
@@ -57,12 +80,14 @@ fn effect(allowed: u32) -> u32 {
 fn available(pt: POINT, release: bool) -> bool {
     ZONE.with(|zone| match *zone.borrow() {
         Zone::Off => false,
-        Zone::Panel => true,
+        Zone::Panel => BUTTONS.with_borrow(|v| v.is_empty()) || button(pt).is_some(),
         Zone::Edge => !release,
-        Zone::Rack(w, dpi, theme, count, gap) => crate::desk::drop_row(w, dpi, theme, count, pt.x, pt.y, gap).is_some(),
+        Zone::Rack(w, dpi, theme, count, gap) => {
+            button(pt).is_some() || crate::desk::drop_row(w, dpi, theme, count, pt.x, pt.y, gap).is_some()
+        }
     })
 }
-pub fn take() -> Option<(POINT, Content)> {
+pub fn take() -> Option<(POINT, Content, Option<usize>)> {
     INBOX.with(|q| q.borrow_mut().pop_front())
 }
 fn format(kind: u16) -> FORMATETC {
@@ -228,7 +253,15 @@ unsafe fn content(obj: Obj) -> Option<Content> {
             let paths = files(m.u.hGlobal);
             (!paths.is_empty()).then_some(Content::Files(paths))
         } else {
-            block_data(m.u.hGlobal, 65536).map(|b| unicode(&b)).filter(|s| crate::model::web(s)).map(Content::Url)
+            block_data(m.u.hGlobal, 65536).map(|b| unicode(&b)).and_then(|text| {
+                if crate::model::web(&text) {
+                    Some(Content::Url(text))
+                } else if kind == CF_UNICODETEXT && TEXT.get() && !text.trim().is_empty() {
+                    Some(Content::Text(text))
+                } else {
+                    None
+                }
+            })
         };
         ReleaseStgMedium(&mut m);
         if result.is_some() {
@@ -252,7 +285,7 @@ struct Target {
     table: &'static Vtable,
     refs: AtomicU32,
     hwnd: HWND,
-    accept: bool,
+    accept: usize,
 }
 unsafe extern "system" fn query(p: *mut Target, id: *const GUID, out: *mut Obj) -> i32 {
     if id.is_null() || out.is_null() {
@@ -283,8 +316,23 @@ unsafe extern "system" fn enter(p: *mut Target, obj: Obj, keys: u32, pt: POINT, 
         return E_POINTER;
     }
     let supports: unsafe extern "system" fn(Obj, *const FORMATETC) -> i32 = transmute(slot(obj, 5));
-    (*p).accept = [CF_HDROP, url_format()].iter().any(|k| supports(obj, &format(*k)) == S_OK)
-        || supports(obj, &format(CF_UNICODETEXT)) == S_OK && matches!(content(obj), Some(Content::Url(_)));
+    (*p).accept = if [CF_HDROP, url_format(), CF_UNICODETEXT].iter().any(|k| supports(obj, &format(*k)) == S_OK) {
+        match content(obj) {
+            Some(Content::Files(paths)) if paths.iter().all(|s| crate::model::is_image(s)) => {
+                if paths.len() == 1 {
+                    2
+                } else {
+                    5
+                }
+            }
+            Some(Content::Files(_)) => 1,
+            Some(Content::Url(_)) => 3,
+            Some(Content::Text(_)) => 4,
+            None => 0,
+        }
+    } else {
+        0
+    };
     over(p, keys, pt, e)
 }
 unsafe extern "system" fn over(p: *mut Target, _keys: u32, mut pt: POINT, e: *mut u32) -> i32 {
@@ -293,16 +341,16 @@ unsafe extern "system" fn over(p: *mut Target, _keys: u32, mut pt: POINT, e: *mu
     }
     let negotiated = effect(*e);
     *e = 0;
-    if (*p).accept && negotiated != 0 && ScreenToClient((*p).hwnd, &mut pt) != 0 {
+    if (*p).accept != 0 && negotiated != 0 && ScreenToClient((*p).hwnd, &mut pt) != 0 {
         if available(pt, false) {
             *e = negotiated
         }
-        PostMessageW((*p).hwnd, OVER, usize::from(*e != 0), ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize);
+        PostMessageW((*p).hwnd, OVER, (*p).accept, ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize);
     }
     S_OK
 }
 unsafe extern "system" fn leave(p: *mut Target) -> i32 {
-    (*p).accept = false;
+    (*p).accept = 0;
     PostMessageW((*p).hwnd, OVER, 0, 0);
     S_OK
 }
@@ -311,7 +359,7 @@ unsafe extern "system" fn receive(p: *mut Target, obj: Obj, _keys: u32, mut pt: 
         return E_POINTER;
     }
     let negotiated = effect(*e);
-    let allow = (*p).accept && negotiated != 0 && ScreenToClient((*p).hwnd, &mut pt) != 0 && available(pt, true);
+    let allow = (*p).accept != 0 && negotiated != 0 && ScreenToClient((*p).hwnd, &mut pt) != 0 && available(pt, true);
     *e = 0;
     leave(p);
     if allow {
@@ -319,7 +367,7 @@ unsafe extern "system" fn receive(p: *mut Target, obj: Obj, _keys: u32, mut pt: 
             INBOX.with(|v| {
                 let mut inbox = v.borrow_mut();
                 if inbox.len() < 16 && PostMessageW((*p).hwnd, RECEIVE, 0, 0) != 0 {
-                    inbox.push_back((pt, data));
+                    inbox.push_back((pt, data, button(pt)));
                     *e = negotiated
                 }
             });
@@ -330,7 +378,7 @@ unsafe extern "system" fn receive(p: *mut Target, obj: Obj, _keys: u32, mut pt: 
 static TABLE: Vtable = Vtable { query, add, release, enter, over, leave, drop: receive };
 pub fn register(h: HWND) -> bool {
     unsafe {
-        let p = Box::into_raw(Box::new(Target { table: &TABLE, refs: AtomicU32::new(1), hwnd: h, accept: false }));
+        let p = Box::into_raw(Box::new(Target { table: &TABLE, refs: AtomicU32::new(1), hwnd: h, accept: 0 }));
         let hr = RegisterDragDrop(h, p.cast());
         release(p);
         hr == S_OK
@@ -361,7 +409,7 @@ pub(super) fn verify_drop(
                 set_data(data, CF_HDROP, &file_list(paths))?
             }
             ClientToScreen(hwnd, &mut point);
-            let mut target = Target { table: &TABLE, refs: AtomicU32::new(1), hwnd, accept: false };
+            let mut target = Target { table: &TABLE, refs: AtomicU32::new(1), hwnd, accept: 0 };
             let mut negotiated = DROPEFFECT_LINK | DROPEFFECT_COPY | DROPEFFECT_MOVE;
             enter(&mut target, data, 1, point, &mut negotiated);
             if release_now {

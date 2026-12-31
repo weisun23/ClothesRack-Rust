@@ -374,6 +374,7 @@ fn signature(area: Area, text: &str, style: usize) -> io::Result<Mark> {
         bold: true,
         stroke: 0,
         turn: 0,
+        group: 0,
         image: None,
     };
     let b = mark.bounds();

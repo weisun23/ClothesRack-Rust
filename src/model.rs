@@ -255,6 +255,9 @@ impl Item {
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Note {
+    /// 便签只保存文件引用，图片原件不会因移除附件或删除便签而回收。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     /// 编辑时间单独参与检索，避免编辑操作重置收集和保留期限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited: Option<u64>,
@@ -400,8 +403,36 @@ pub struct Rod {
     #[serde(default)]
     pub collapsed: bool,
 }
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Workspace {
+    pub paths: Vec<String>,
+    pub notes: Vec<crate::sticky::Layout>,
+    pub search: String,
+    pub tool: Option<usize>,
+}
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Scene {
+    /// 固定键按场景独立保存。只引用挂件标识、文件或工具编号，不接受命令行。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub bindings: HashMap<u8, crate::launcher::Binding>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub key_style: HashMap<u8, (String, String)>,
+    #[serde(default)]
+    pub key_prefix: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_dock: Vec<usize>,
+    #[serde(default)]
+    pub smart_lane: usize,
+    /// 只保留本机用户明确选择的工作区，前台或时间规则不会运行这些程序。
+    #[serde(default)]
+    pub workspace: Workspace,
+    #[serde(default)]
+    pub clock_rule: Option<(u16, u16)>,
+    #[serde(default)]
+    pub screen_rule: String,
+    #[serde(default)]
+    pub priority: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<SceneView>,
     /// 只在本机选择过的场景导出截图到自选目录，外部副本永不登记为可回收原件。
@@ -467,6 +498,15 @@ impl Scene {
             view: None,
             capture_folder: String::new(),
             trigger_key: (0, 0),
+            bindings: HashMap::new(),
+            key_style: HashMap::new(),
+            key_prefix: 0,
+            tool_dock: vec![],
+            smart_lane: 0,
+            workspace: Workspace::default(),
+            clock_rule: None,
+            screen_rule: String::new(),
+            priority: 0,
             foreground: String::new(),
             rods: vec![Rod {
                 marker: None,
@@ -875,6 +915,7 @@ pub struct State {
     pub follow_seasons: bool,
     // 外观仅影响界面绘制，旧配置沿用浅色。工具编号按原版按钮顺序保存。
     pub appearance: usize,
+    pub glass: bool,
     pub toolbar: Vec<usize>,
     /// 区分 2.2 的默认排列与用户在新版手动隐藏吸管后的同一排列。
     pub toolbar_customized: bool,
@@ -1040,6 +1081,32 @@ pub struct State {
     pub recording_key: (u32, u32),
     /// 单独存放，避免扩展旧版快捷键定长数组后无法读取原有配置。
     pub quick_note_key: (u32, u32),
+    pub deck_key: (u32, u32),
+    pub clipboard_key: (u32, u32),
+    /// 只有本机主动启用后才查询系统文件名索引，目录限制不随配置导入。
+    pub local_index: bool,
+    pub index_roots: Vec<String>,
+    pub index_skip: Vec<String>,
+    pub clip_horizontal: bool,
+    pub clip_near: bool,
+    pub clip_source: bool,
+    pub drop_bar: bool,
+    pub drop_text: bool,
+    /// 规则按进程名保存。最低 27 位对应快捷键，另保留边缘、场景和直达键开关。
+    pub silenced: HashMap<String, u32>,
+    pub quiet_fullscreen: bool,
+    pub corners: [usize; 4],
+    pub corner_ms: u32,
+    pub corner_skip: HashSet<String>,
+    pub recent_files: Vec<String>,
+    /// 只记录从快捷启动成功打开的开始菜单项目，不监听系统其他程序。
+    pub suggest_apps: bool,
+    pub recent_apps: Vec<String>,
+    pub suspend_rules: bool,
+    pub explorer_hide: HashSet<u32>,
+    pub idle_secs: u32,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub origins: HashMap<String, String>,
     /// 主动保存的工具组合只记录名称和步骤，不携带当次处理的文件与正文。
     pub recipes: Vec<(String, String)>,
     /// 图片筛选、分月与列表统一使用加入日期，允许改回文件修改日期。
@@ -1058,6 +1125,8 @@ pub struct State {
     pub clip_exclusions: Vec<String>,
     pub compact_tools: bool,
     pub pen_custom: Option<u32>,
+    /// 命名样式只含颜色、宽度、线型和粗体。
+    pub mark_presets: Vec<(String, (u32, i32, usize, bool))>,
     pub stroke_style: usize,
     pub recent_colors: Vec<u32>,
     pub pick_format: usize,
@@ -1095,6 +1164,7 @@ impl Default for State {
             theme: 0,
             follow_seasons: false,
             appearance: 0,
+            glass: false,
             toolbar: default_toolbar(),
             toolbar_customized: false,
             pen_widths: [3; 14],
@@ -1221,6 +1291,28 @@ impl Default for State {
             flow_key: (0, 0),
             recording_key: (0, 0),
             quick_note_key: (78, 3),
+            deck_key: (0, 0),
+            clipboard_key: (0, 0),
+            local_index: false,
+            index_roots: vec![],
+            index_skip: vec![],
+            clip_horizontal: false,
+            clip_near: false,
+            clip_source: false,
+            drop_bar: true,
+            drop_text: false,
+            silenced: HashMap::new(),
+            quiet_fullscreen: false,
+            corners: [0; 4],
+            corner_ms: 480,
+            corner_skip: HashSet::new(),
+            recent_files: vec![],
+            suggest_apps: false,
+            recent_apps: vec![],
+            suspend_rules: false,
+            explorer_hide: HashSet::new(),
+            idle_secs: 10,
+            origins: HashMap::new(),
             recipes: vec![],
             use_file_date: false,
             tool_recovery: false,
@@ -1234,6 +1326,7 @@ impl Default for State {
             clip_exclusions: vec![],
             compact_tools: true,
             pen_custom: None,
+            mark_presets: vec![],
             stroke_style: 0,
             recent_colors: vec![],
             pick_format: 0,
@@ -1261,7 +1354,7 @@ impl Default for State {
         }
     }
 }
-pub const SHORTCUTS: [(&str, usize); 25] = [
+pub const SHORTCUTS: [(&str, usize); 27] = [
     ("展开挂架", 14),
     ("区域截图", 1),
     ("搜索全部", 13),
@@ -1287,6 +1380,8 @@ pub const SHORTCUTS: [(&str, usize); 25] = [
     ("工具组合", 22),
     ("屏幕录制", 23),
     ("随手记", 24),
+    ("键位直达", 25),
+    ("剪贴板浮窗", 26),
 ];
 impl State {
     /// 主题包只含明确允许的绘制参数，不能捎带路径和工作区内容。
@@ -1576,6 +1671,8 @@ impl State {
             22 => self.flow_key,
             23 => self.recording_key,
             24 => self.quick_note_key,
+            25 => self.deck_key,
+            26 => self.clipboard_key,
             _ => self.extra_keys[index - 2],
         }
     }
@@ -1592,6 +1689,8 @@ impl State {
             22 => self.flow_key = binding,
             23 => self.recording_key = binding,
             24 => self.quick_note_key = binding,
+            25 => self.deck_key = binding,
+            26 => self.clipboard_key = binding,
             _ => self.extra_keys[index - 2] = binding,
         }
     }
@@ -1677,6 +1776,7 @@ impl State {
                 title: String::new(),
                 category: String::new(),
                 pinned: false,
+                attachments: vec![],
             },
         );
         Some(id)
@@ -1813,6 +1913,15 @@ impl State {
             }
             scene.locked.retain(keep);
             scene.temporary.retain(|t| keep(&t.item));
+            // 手动删除已收集的图文时清掉所有同一身份的键位，自定义文件与网址仍可独立启动。
+            for (key, b) in &mut scene.bindings {
+                if matches!(b,crate::launcher::Binding::Item(it @ (Item::Image(_)|Item::Note(_))) if selected.contains(&*it))
+                {
+                    *b = crate::launcher::Binding::Empty;
+                    scene.key_style.remove(key);
+                }
+            }
+            scene.workspace.notes.retain(|n| !notes.contains(&n.id));
             scene.prune_bundles();
         }
     }
@@ -1857,7 +1966,15 @@ impl State {
         let protected: HashSet<_> = self
             .scenes
             .iter()
-            .flat_map(|s| s.rods.iter().flat_map(|r| &r.items).chain(&s.locked))
+            .flat_map(|s| {
+                s.rods.iter().flat_map(|r| &r.items).chain(&s.locked).chain(s.bindings.values().filter_map(|b| {
+                    if let crate::launcher::Binding::Item(it) = b {
+                        Some(it)
+                    } else {
+                        None
+                    }
+                }))
+            })
             .chain(&self.favorites)
             .collect();
         if images {
@@ -1878,6 +1995,7 @@ impl State {
                 .iter()
                 .filter(|n| {
                     !n.pinned
+                        && n.attachments.is_empty()
                         && n.activity() > 0
                         && n.activity() < cutoff
                         && !self.stickies.iter().any(|p| p.id == n.id)
@@ -1901,6 +2019,7 @@ impl State {
         let Item::Image(s) = item else { return false };
         let p = Path::new(s);
         self.owned.contains(s)
+            && !self.texts.iter().any(|n| n.attachments.iter().any(|p| p.eq_ignore_ascii_case(s)))
             && p.parent() == Some(root.join("Captures").as_path())
             && p.file_name()
                 .and_then(|v| v.to_str())
@@ -1936,6 +2055,13 @@ impl State {
                 .chain(scene.covers.iter_mut().map(|v| &mut v.item))
                 .chain(scene.locked.iter_mut())
                 .chain(scene.temporary.iter_mut().map(|t| &mut t.item))
+                .chain(scene.bindings.values_mut().filter_map(|b| {
+                    if let crate::launcher::Binding::Item(it) = b {
+                        Some(it)
+                    } else {
+                        None
+                    }
+                }))
             {
                 if it == old {
                     *it = new.clone();
@@ -1957,6 +2083,20 @@ impl State {
             }
         }
         if changed {
+            for path in self
+                .texts
+                .iter_mut()
+                .flat_map(|n| &mut n.attachments)
+                .chain(&mut self.recent_files)
+                .chain(&mut self.file_clips)
+            {
+                if path == old.path() {
+                    *path = new.path().to_owned()
+                }
+            }
+            if let Some(v) = self.origins.remove(old.path()) {
+                self.origins.insert(new.path().to_owned(), v);
+            }
             if let Some(at) = self.mounted_at.remove(old.path()) {
                 self.mounted_at.insert(new.path().to_owned(), at);
             }
@@ -2059,6 +2199,14 @@ impl State {
         self.setting_recent.truncate(12);
         self.file_clips.retain(|s| s.len() <= 32767 && !s.contains(['\0', '\r', '\n']) && Path::new(s).is_absolute());
         self.file_clips.truncate(50);
+        if [&self.index_roots, &self.index_skip].iter().any(|dirs| {
+            dirs.len() > 16
+                || dirs.iter().any(|p| !Path::new(p).is_absolute() || p.len() > 32767 || p.contains(['\0', '\r', '\n']))
+        }) {
+            return Err(io::Error::other("本地搜索范围无效"));
+        }
+        self.origins
+            .retain(|k, v| self.clip_source && k.len() <= 32767 && v.len() <= 260 && !v.chars().any(char::is_control));
         self.redact_rules.retain(|r| !r.is_empty() && r.len() <= 300);
         self.redact_rules.truncate(12);
         if !matches!(self.expire_secret, 0 | 15 | 30 | 60 | 120 | 300) {
@@ -2081,6 +2229,8 @@ impl State {
         for w in &mut self.pen_widths {
             *w = (*w).clamp(1, 48)
         }
+        self.mark_presets.retain(|(v, (_, n, t, _))| !v.is_empty() && v.len() <= 120 && *t < 3 && (1..=48).contains(n));
+        self.mark_presets.truncate(12);
         self.pen_color = self.pen_color.min(5);
         self.badge_size = self.badge_size.clamp(9, 48);
         self.pick_format = self.pick_format.min(3);
@@ -2139,6 +2289,16 @@ impl State {
         self.basket_view = self.basket_view.min(crate::desk::VIEW_SIZES.len() - 1);
         self.basket_page = self.basket_page.min(self.images.len());
         self.screenshots.extend(self.owned.iter().cloned());
+        for note in &mut self.texts {
+            if note.attachments.len() > 16
+                || note
+                    .attachments
+                    .iter()
+                    .any(|p| !Path::new(p).is_absolute() || p.len() > 32767 || p.contains(['\0', '\r', '\n', '"']))
+            {
+                return Err(io::Error::other("便签附件列表无效"));
+            }
+        }
         let note_ids: HashSet<_> = self.texts.iter().map(|t| &t.id).collect();
         if note_ids.len() != self.texts.len() || self.texts.iter().any(|t| t.id.is_empty()) {
             return Err(io::Error::other("便签编号为空或重复"));
@@ -2174,6 +2334,37 @@ impl State {
                 || scene.bundles.iter().any(|b| b.len() > CAPACITY)
             {
                 return Err(io::Error::other("无效的杆布局"));
+            }
+            scene.bindings.retain(|k, b| crate::launcher::valid_key(*k) && b.valid(&note_ids));
+            if !matches!(scene.key_prefix, 0 | 3 | 5 | 6 | 7) {
+                scene.key_prefix = 0
+            }
+            scene.key_style.retain(|k, (title, icon)| {
+                crate::launcher::valid_key(*k)
+                    && title.len() <= 128
+                    && (icon.is_empty() || Path::new(icon).is_absolute() && !icon.contains('\0'))
+            });
+            let mut tools = HashSet::new();
+            scene.tool_dock.retain(|id| crate::tools::DOCK_TOOLS.contains(id) && tools.insert(*id));
+            scene.tool_dock.truncate(5);
+            if scene.smart_lane > 5 {
+                scene.smart_lane = 0
+            }
+            if scene.screen_rule.len() > 260 || scene.clock_rule.is_some_and(|(a, b)| a >= 1440 || b >= 1440 || a == b)
+            {
+                return Err(io::Error::other("场景时间或显示器无效"));
+            }
+            let ws = &mut scene.workspace;
+            ws.paths.retain(|p| p.len() <= 32767 && Path::new(p).is_absolute() && !p.contains(['\0', '\n', '\r']));
+            ws.paths.truncate(12);
+            ws.notes.retain(|n| note_ids.contains(&n.id));
+            ws.notes.truncate(24);
+            for note in &mut ws.notes {
+                note.normalize()
+            }
+            ws.tool = ws.tool.filter(|&id| id < crate::tools::CARDS.len());
+            if ws.search.len() > 512 {
+                ws.search.clear()
             }
             if scene.foreground.len() > 260
                 || scene.foreground.chars().any(char::is_control)
@@ -2220,13 +2411,60 @@ impl State {
         }
         self.slide = self.slide.clamp(0, 100);
         self.edge_band = self.edge_band.clamp(1, 16);
+        self.corner_ms = self.corner_ms.clamp(150, 2000);
+        if !matches!(self.idle_secs, 2 | 10 | 60) {
+            self.idle_secs = 10
+        }
+        self.explorer_hide.retain(|i| matches!(i, 113 | 6 | 201 | 83 | 2 | 3 | 109 | 79 | 128));
+        for slot in &mut self.corners {
+            if *slot > SHORTCUTS.len() {
+                *slot = 0
+            }
+        }
+        if self.silenced.len() > 48
+            || self.silenced.keys().any(|p| p.len() > 260 || p.chars().any(char::is_control))
+            || self.corner_skip.len() > 64
+        {
+            return Err(io::Error::other("自动化规则数量或应用名无效"));
+        }
+        self.recent_files.retain(|p| Path::new(p).is_absolute() && !p.contains('\0'));
+        self.recent_files.truncate(32);
+        self.recent_apps
+            .retain(|p| self.suggest_apps && Path::new(p).is_absolute() && !p.contains('\0') && p.len() <= 32767);
+        self.recent_apps.truncate(12);
         self.prune_labels();
         Ok(())
     }
     /// 外部备份不能自行授予剪贴板、屏幕和自动收集权限，也不接管本机显示器及自启。
     pub fn keep_local(&mut self, prior: &State) {
         // JSON 与迁移包使用同一边界，外部资料不能指定本机截图路径或自动触发提醒。
+        self.recent_files.clear();
+        self.suggest_apps = prior.suggest_apps;
+        self.recent_apps.clone_from(&prior.recent_apps);
+        for note in &mut self.texts {
+            note.attachments.clear()
+        }
+        self.origins.clear();
+        self.local_index = prior.local_index;
+        self.explorer_hide.clone_from(&prior.explorer_hide);
+        self.index_roots.clone_from(&prior.index_roots);
+        self.index_skip.clone_from(&prior.index_skip);
+        self.clip_source = prior.clip_source;
+        self.drop_text = prior.drop_text;
+        self.silenced.clone_from(&prior.silenced);
+        self.corners = prior.corners;
+        self.corner_skip.clone_from(&prior.corner_skip);
+        self.corner_ms = prior.corner_ms;
+        self.quiet_fullscreen = prior.quiet_fullscreen;
+        self.suspend_rules = prior.suspend_rules;
         for scene in &mut self.scenes {
+            scene.bindings.clear();
+            scene.key_style.clear();
+            scene.key_prefix = 0;
+            scene.workspace = Workspace::default();
+            scene.screen_rule.clear();
+            scene.clock_rule = None;
+            scene.smart_lane = 0;
             scene.capture_folder.clear();
         }
         for note in self.annotations.values_mut() {
@@ -2310,12 +2548,35 @@ impl State {
             state.meeting_apps.clear();
             for scene in &mut state.scenes {
                 scene.capture_folder.clear();
+                scene.bindings.clear();
+                scene.key_style.clear();
+                scene.key_prefix = 0;
+                scene.workspace = Workspace::default();
+                scene.screen_rule.clear();
+                scene.clock_rule = None;
+                scene.smart_lane = 0;
             }
             state.preview_files = false;
             state.recent_tools.clear();
             state.tool_window = None;
             state.stickies.clear();
             state.file_clips.clear();
+            for note in &mut state.texts {
+                note.attachments.clear()
+            }
+            state.clip_source = false;
+            state.silenced.clear();
+            state.corners = [0; 4];
+            state.corner_skip.clear();
+            state.recent_files.clear();
+            state.recent_apps.clear();
+            state.suggest_apps = false;
+            state.quiet_fullscreen = false;
+            state.drop_text = false;
+            state.origins.clear();
+            state.local_index = false;
+            state.index_roots.clear();
+            state.index_skip.clear();
             state.smart_clip = false;
             state.expire_secret = 0;
             state.suggest_shot = false;
@@ -2443,6 +2704,7 @@ impl State {
                 title: String::new(),
                 category: String::new(),
                 pinned: false,
+                attachments: vec![],
             });
         }
         let mut work: Vec<_> = array(&v["Workspaces"]).iter().collect();
@@ -2646,6 +2908,7 @@ impl State {
             theme,
             follow_seasons,
             appearance,
+            glass,
             toolbar,
             toolbar_customized,
             pen_widths,
@@ -2720,6 +2983,11 @@ impl State {
             flow_key,
             recording_key,
             quick_note_key,
+            deck_key,
+            clipboard_key,
+            clip_horizontal,
+            clip_near,
+            drop_bar,
             use_file_date,
             accent,
             theme_link,
@@ -2731,6 +2999,7 @@ impl State {
             rack_focus,
             compact_tools,
             pen_custom,
+            mark_presets,
             stroke_style,
             pick_format,
             folded,
@@ -2853,6 +3122,40 @@ pub fn stretch(theme: usize, dy: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcut_note_cleanup_and_import_remain_local() {
+        use crate::launcher::Binding;
+        let mut state = State::default();
+        let id = state.add_text("不会随备份启用的入口".into()).unwrap();
+        state.retention_days = 1;
+        state.texts[0].created = 42;
+        let note = Item::Note(id);
+        state.rack_mut().bindings.insert(b'X', Binding::Item(note.clone()));
+        assert!(state.expired(90 * 86400000).is_empty());
+        state.texts[0].attachments.push(r"C:\sample.png".into());
+        state.rack_mut().workspace.paths.push(r"C:\sample.png".into());
+        state.rack_mut().key_prefix = 7;
+        state.local_index = true;
+        state.clip_source = true;
+        state.corners = [22; 4];
+        let mut imported = state.clone();
+        imported.keep_local(&State::default());
+        assert!(!imported.clip_source && !imported.local_index && imported.corners == [0; 4]);
+        assert!(
+            imported.rack().workspace.paths.is_empty()
+                && imported.rack().bindings.is_empty()
+                && imported.texts[0].attachments.is_empty()
+        );
+        let old = Item::Image(r"C:\sample.png".into());
+        let new = Item::Image(r"C:\changed.png".into());
+        state.rack_mut().bindings.insert(b'Y', Binding::Item(old.clone()));
+        state.collect(old.path().into(), false, false);
+        assert!(state.relink(&old, new.clone()));
+        assert_eq!(&state.rack().bindings[&b'Y'], &Binding::Item(new.clone()));
+        assert_eq!(state.texts[0].attachments[0], new.path());
+        state.forget(&[new, note]);
+        assert!(state.rack().bindings.values().all(|v| *v == Binding::Empty));
+    }
     #[test]
     fn expiration_is_opt_in_and_protects_mounts_and_stars() {
         let mut state = State::default();
@@ -2992,7 +3295,8 @@ mod tests {
     #[test]
     fn quick_note_key_keeps_legacy_bindings_and_explicit_clear() {
         let mut s = State::default();
-        assert_eq!(SHORTCUTS.last(), Some(&("随手记", 24)));
+        assert_eq!(SHORTCUTS[24], ("随手记", 24));
+        assert_eq!(SHORTCUTS[25..], [("键位直达", 25), ("剪贴板浮窗", 26)]);
         assert_eq!(s.hotkey(24), (78, 3));
         let mut old = s.preferences();
         old.as_object_mut().unwrap().remove("quick_note_key");

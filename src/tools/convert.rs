@@ -375,6 +375,7 @@ pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &Ato
         105..=107 => return graphics::convert_image(id, m, v, a, stop),
         91..=104 | 115..=118 => extra::run(id, m, v, a, b, stop)?,
         61 => launcher::calculate(s)?,
+        129 => transcribe(v, stop)?,
         62..=77 | 89 => formats::run(id, m, v, a, b, &mut out, stop)?,
         54 => aspect(s, a, m)?,
         57 => money(s, m)?,
@@ -390,6 +391,71 @@ pub(super) fn process(id: usize, m: usize, v: &str, a: &str, b: &str, stop: &Ato
     Ok(out)
 }
 
+/// 系统识别器在独立进程中只读本机 WAV。一旦取消就终止本次子进程，不接触默认麦克风。
+fn transcribe(path: &str, stop: &AtomicUsize) -> io::Result<String> {
+    use std::{
+        io::Read,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    let file = Path::new(path);
+    let meta = files::local_entry(file)?;
+    if !meta.is_file()
+        || file.extension().is_none_or(|v| !v.eq_ignore_ascii_case("wav"))
+        || meta.len() > 128 * 1024 * 1024
+    {
+        return Err(invalid("请选择本地 WAV 录音，最大 128 MiB"));
+    }
+    let mut header = [0u8; 12];
+    fs::File::open(file)?.read_exact(&mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Err(invalid("文件不是标准 WAV 录音"));
+    }
+    if stop.load(Ordering::Relaxed) != 0 {
+        return Err(invalid("转写已取消"));
+    }
+    let system = std::env::var_os("SystemRoot").ok_or_else(|| invalid("无法定位 Windows 系统目录"))?;
+    let mut child = Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../../tools/transcribe.ps1")])
+        .env("CLOTHESRACK_WAVE", file)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let pipe = std::thread::spawn(move || {
+        let mut out = String::new();
+        stdout.take(1_000_001).read_to_string(&mut out).map(|_| out)
+    });
+    let begin = Instant::now();
+    let status = loop {
+        if stop.load(Ordering::Relaxed) != 0 || begin.elapsed() > Duration::from_secs(600) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = pipe.join();
+            return Err(invalid("转写已取消或超时"));
+        }
+        if let Some(code) = child.try_wait()? {
+            break code;
+        }
+        std::thread::sleep(Duration::from_millis(60))
+    };
+    let text = pipe.join().map_err(|_| invalid("读取转写进程失败"))??;
+    if status.code() == Some(3) {
+        return Err(invalid("请先在 Windows 中安装桌面语音识别语言包"));
+    }
+    if !status.success() {
+        return Err(invalid("本机听写不可用，请检查语言包并使用 PCM WAV 文件"));
+    }
+    if text.len() > 1_000_000 {
+        return Err(invalid("转写结果超过限制，请分段处理"));
+    }
+    if text.trim().is_empty() {
+        return Err(invalid("未听清录音，请核对音量和系统识别语言"));
+    }
+    Ok(text.trim().to_owned())
+}
 fn uuid() -> io::Result<String> {
     let mut g = unsafe { zeroed() };
     if unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut g) } != 0 {

@@ -1,7 +1,7 @@
 //! 目录、侧栏和标题使用同一套轮廓图。按逻辑坐标绘制，避免依赖系统符号字体。
 use super::*;
 
-pub(super) fn icon(c: &mut Canvas, id: usize, r: Area, ink: u32) {
+pub(crate) fn icon(c: &mut Canvas, id: usize, r: Area, ink: u32) {
     let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
     let s = if r.w < 38 { 0.84 } else { 1. };
     let a = |v: i32| (s * v as f32).round() as i32;
@@ -257,6 +257,36 @@ pub(super) fn icon(c: &mut Canvas, id: usize, r: Area, ink: u32) {
             line(c, &[(-8, -4), (-5, 1), (-2, 3)]);
             line(c, &[(0, 10), (6, -3), (11, 10)]);
             line(c, &[(2, 6), (9, 6)])
+        }
+        129 => {
+            for (i, h) in [4, 8, 12, 6, 9, 3].into_iter().enumerate() {
+                let x = i as i32 * 4 - 10;
+                line(c, &[(x, -h), (x, h)])
+            }
+        }
+        130 => {
+            c.outline(b(-12, -8, 24, 16), false, 1.6, ink);
+            for i in -2..=2 {
+                dot(c, i * 4 - 1, -5)
+            }
+            line(c, &[(-6, 4), (6, 4)]);
+        }
+        131 | 134 => {
+            c.outline(b(-9, -11, 18, 22), false, 1.6, ink);
+            for h in [-4, 0, 4] {
+                line(c, &[(-5, h), (5, h)])
+            }
+            if id == 131 {
+                c.rounded(b(-4, -13, 8, 5), 1, ink)
+            }
+        }
+        132 | 133 => {
+            ring(c, -10, -10, 20);
+            line(c, &[(0, -6), (0, 0), (6, 3)]);
+            if id == 132 {
+                line(c, &[(-11, -7), (-7, -11)]);
+                line(c, &[(7, -11), (11, -7)])
+            }
         }
         122 => {
             c.outline(b(-11, -8, 22, 16), false, 1.7 * s, ink);

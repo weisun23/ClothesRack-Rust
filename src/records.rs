@@ -273,6 +273,8 @@ pub struct Recognized {
     pub masks: Vec<crate::Area>,
     /// OCR 原始行和坐标仅留在本次识别内存，供脱敏复核与译文排版使用。
     pub regions: Vec<(crate::Area, String)>,
+    /// 原图字词框与行号，仅供本次贴图选字，永不写入索引。
+    pub words: Vec<(crate::Area, String, usize)>,
 }
 pub fn recognize_selection(pixels: Vec<u32>, w: i32, h: i32, table: bool) -> io::Result<Recognized> {
     use std::{
@@ -376,7 +378,12 @@ pub fn recognize_selection(pixels: Vec<u32>, w: i32, h: i32, table: bool) -> io:
     } else {
         raw
     };
-    Ok(Recognized { text, masks, regions })
+    let words = rows
+        .into_iter()
+        .enumerate()
+        .flat_map(|(line, row)| row.into_iter().map(move |v| (crate::rect(v.x, v.y, v.w, v.h), v.text, line)))
+        .collect();
+    Ok(Recognized { text, masks, regions, words })
 }
 
 /// 本机规则不允许运行脚本，限制编译规模并同时兼容 OCR 拆字。
@@ -866,6 +873,7 @@ mod tests {
             text: String::new(),
             regions: vec![(a, "Internal 123".into()), (b, "内 部 编 号".into())],
             masks: vec![b],
+            words: vec![],
         };
         result.add_masks(&[r"Internal\s+\d+".into(), "内部编号".into()]).unwrap();
         assert_eq!(result.masks, vec![a, b]);

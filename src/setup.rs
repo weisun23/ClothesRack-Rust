@@ -369,6 +369,7 @@ fn remove(dir: &Path) -> io::Result<()> {
     }
     // 仅删除本安装目录对应的启动项，避免影响另一份程序。
     startup::startup(&dir.join("ClothesRack.exe"), Some(false))?;
+    startup::explorer(&dir.join("ClothesRack.exe"), Some(false))?;
     remove_program_files(dir)?;
     unsafe {
         RegDeleteKeyW(HKEY_CURRENT_USER, KEY);

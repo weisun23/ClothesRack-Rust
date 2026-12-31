@@ -10,6 +10,8 @@ struct Seam {
     rows: Vec<[u64; 4]>,
 }
 pub struct Stitch {
+    /// 0 下、1 上、2 右、3 左。已有接缝时保持轴向，防止误滚打乱像素。
+    pub direction: usize,
     seams: Vec<Seam>,
     pub paused: bool,
     w: usize,
@@ -66,6 +68,7 @@ impl Stitch {
         Self {
             w: img.w as usize,
             h: img.h as usize,
+            direction: 0,
             rows: lines(img),
             pixels: img.pixels().to_vec(),
             frames: 1,
@@ -79,13 +82,75 @@ impl Stitch {
             status: "在框内向下滚动",
         }
     }
+
+    /// 转到向下拼接的内部坐标。横向与反向只转换视口，长图在最终输出时还原一次。
+    pub fn orient(&self, frame: Canvas) -> io::Result<Canvas> {
+        match self.direction {
+            1 => frame.rotate(3),
+            2 => frame.rotate(0),
+            3 => frame.rotate(1),
+            _ => Ok(frame),
+        }
+    }
+    pub fn horizontal(&self) -> bool {
+        self.direction >= 2
+    }
+    pub fn reverse(&self) -> bool {
+        matches!(self.direction, 1 | 3)
+    }
+    pub fn size(&self) -> (usize, usize) {
+        if self.horizontal() {
+            (self.height(), self.w)
+        } else {
+            (self.w, self.height())
+        }
+    }
+    pub fn at_start(&self) -> bool {
+        self.frames == 1 && !self.stopped && self.manual.is_none()
+    }
+    pub fn set_direction(&mut self, dir: usize) -> io::Result<()> {
+        if dir > 3 || !self.at_start() {
+            return Err(io::Error::other("开始拼接后请先退回首帧再换方向"));
+        }
+        if dir == self.direction {
+            return Ok(());
+        }
+        let image = self.output()?;
+        if dir >= 2 && image.w < 64 {
+            return Err(io::Error::other("横向拼接的选区宽度至少需要 64 像素"));
+        }
+        let oriented = match dir {
+            1 => image.rotate(3)?,
+            2 => image.rotate(0)?,
+            3 => image.rotate(1)?,
+            _ => image,
+        };
+        let mut next = Self::start(&oriented);
+        next.direction = dir;
+        next.status = next.prompt();
+        *self = next;
+        Ok(())
+    }
+    fn prompt(&self) -> &'static str {
+        ["在框内向下滚动", "在框内向上滚动", "在框内向右滚动", "在框内向左滚动"][self.direction]
+    }
+    fn oriented_preview(&self, data: &[u32], w: usize, full: Area, bounds: Area) -> io::Result<Canvas> {
+        let bounds = if self.horizontal() { rect(0, 0, bounds.h, bounds.w) } else { bounds };
+        let view = Canvas::thumbnail(data, w, full, bounds)?;
+        match self.direction {
+            1 => view.rotate(3),
+            2 => view.rotate(1),
+            3 => view.rotate(0),
+            _ => Ok(view),
+        }
+    }
     pub fn height(&self) -> usize {
         self.pixels.len() / self.w
     }
     /// 预览和实际导出复用同一份已匹配内容。回退后视口跟随最后一段。
     pub fn preview(&self, bounds: Area) -> io::Result<Canvas> {
         let full = rect(0, 0, self.w as i32, self.height() as i32);
-        Canvas::thumbnail(&self.pixels, self.w, full, bounds)
+        self.oriented_preview(&self.pixels, self.w, full, bounds)
     }
     /// 直接截取顶部和底部，避免裁剪时生成原尺寸临时图。裁剪结束后不再继续拼接。
     pub fn trim(&mut self, top: usize, bottom: usize) -> bool {
@@ -93,6 +158,7 @@ impl Stitch {
         if top >= h || bottom >= h - top || top + bottom == 0 {
             return false;
         }
+        let (top, bottom) = if self.reverse() { (bottom, top) } else { (top, bottom) };
         self.pixels.copy_within(top * self.w..(h - bottom) * self.w, 0);
         self.pixels.truncate((h - top - bottom) * self.w);
         self.cancel_adjustment();
@@ -105,8 +171,25 @@ impl Stitch {
         true
     }
     pub fn output(&self) -> io::Result<Canvas> {
-        let mut c = Canvas::new(self.w as i32, self.height() as i32)?;
-        c.data().copy_from_slice(&self.pixels);
+        let (width, height) = self.size();
+        let mut c = Canvas::new(width as i32, height as i32)?;
+        let out = c.data();
+        match self.direction {
+            0 => out.copy_from_slice(&self.pixels),
+            1 => {
+                for (a, b) in out.chunks_exact_mut(width).zip(self.pixels.rchunks_exact(width)) {
+                    a.copy_from_slice(b)
+                }
+            }
+            dir => {
+                for (i, row) in self.pixels.chunks_exact(self.w).enumerate() {
+                    for (j, &v) in row.iter().enumerate() {
+                        let idx = if dir == 2 { (height - 1 - j) * width + i } else { j * width + width - 1 - i };
+                        out[idx] = v;
+                    }
+                }
+            }
+        }
         Ok(c)
     }
     pub fn can_adjust(&self) -> bool {
@@ -171,7 +254,7 @@ impl Stitch {
             pixels[i * width..(i + 1) * width].copy_from_slice(&before[..width]);
             pixels[(i + half) * width..(i + half + 1) * width].copy_from_slice(&after[..width]);
         }
-        Canvas::thumbnail(c.pixels(), width, c.area(), bounds)
+        self.oriented_preview(c.pixels(), width, c.area(), bounds)
     }
     pub fn apply_adjustment(&mut self) -> bool {
         let Some(dy) = self.manual.take() else { return false };
@@ -218,7 +301,7 @@ impl Stitch {
             return;
         }
         self.paused = !self.paused;
-        self.status = if self.paused { "已暂停 · 可调整页面或保存" } else { "在框内向下滚动" }
+        self.status = if self.paused { "已暂停 · 可调整页面或保存" } else { self.prompt() }
     }
     pub fn back(&mut self) -> bool {
         let Some(seam) = self.seams.pop() else { return false };
@@ -265,7 +348,7 @@ impl Stitch {
         let next = lines(img);
         let old = &self.rows;
         let Some(first) = (0..self.h).find(|&y| old[y] != next[y]) else {
-            self.status = "在框内向下滚动";
+            self.status = self.prompt();
             self.unmatched = false;
             return false;
         };
@@ -389,7 +472,9 @@ impl Stitch {
         self.pixels.extend_from_slice(&img.pixels()[cut * self.w..]);
         self.frames += 1;
         self.unmatched = false;
-        self.status = "已拼接 · 继续向下滚动";
+        self.status =
+            ["已拼接 · 继续向下滚动", "已拼接 · 继续向上滚动", "已拼接 · 继续向右滚动", "已拼接 · 继续向左滚动"]
+                [self.direction];
         true
     }
 }
@@ -588,6 +673,36 @@ mod tests {
         assert!(s.back());
         assert_eq!(s.preview(slot).unwrap().pixels(), initial.pixels());
         assert_eq!(s.output().unwrap().pixels(), first.pixels())
+    }
+    #[test]
+    fn directional_export_and_trim_match_original_pixels() {
+        let _runtime = crate::paint::Runtime::start().unwrap();
+        let full = view(0, 620, 2048, 0, false);
+        for dir in 0..4 {
+            let map = |img: Canvas| match dir {
+                1 => img.rotate(3).unwrap(),
+                2 => img.rotate(1).unwrap(),
+                3 => img.rotate(0).unwrap(),
+                _ => img,
+            };
+            let mut s = Stitch::start(&map(view(0, 240, 2048, 0, false)));
+            s.set_direction(dir).unwrap();
+            for offset in [80, 170, 250, 330, 380] {
+                let piece = s.orient(map(view(offset, 240, 2048, 0, false))).unwrap();
+                assert!(s.push(&piece), "方向 {dir} 位移 {offset}");
+            }
+            let expect = map(full.crop(full.area()).unwrap());
+            let actual = s.output().unwrap();
+            assert_eq!((actual.w, actual.h), (expect.w, expect.h));
+            assert_eq!(actual.pixels(), expect.pixels());
+            assert!(s.set_direction((dir + 1) % 4).is_err());
+            let thumb = s.preview(rect(0, 0, 100, 100)).unwrap();
+            assert_eq!(thumb.w > thumb.h, dir >= 2);
+            assert!(s.trim(11, 20));
+            let crop =
+                if dir < 2 { rect(0, 11, expect.w, expect.h - 31) } else { rect(11, 0, expect.w - 31, expect.h) };
+            assert_eq!(s.output().unwrap().pixels(), expect.crop(crop).unwrap().pixels());
+        }
     }
     #[test]
     fn scroll() {

@@ -1560,3 +1560,284 @@ pub(super) fn run(app: &mut App, report: &mut fs::File) -> io::Result<()> {
     app.invalidate_undo();
     app.save()
 }
+
+/// 全程使用合成记录，测试键位、结果投放和剪贴板视图，不启动本机应用或写入用户剪贴板。
+pub(super) fn desktop(app: &mut App, report: &mut fs::File) -> io::Result<()> {
+    use launcher::{Binding, Target};
+    let root = app.root.clone();
+    let file = root.join("合成菜单.txt");
+    fs::write(&file, "本机合成文件")?;
+    let sample = explorer_path(&["--explorer".into(), file.as_os_str().to_owned()])?.unwrap();
+    forward_path(app.h, &sample)?;
+    assert_ok(next_shell_file() == Some(sample), "已有实例未接收 Unicode 本机路径")?;
+    assert_ok(explorer_path(&["--explorer".into(), "https://example.org".into()]).is_err(), "右键入口不应接受网址")?;
+    writeln!(report, "通过 实例间传递本机路径与入口限制")?;
+    app.open(Page::Settings)?;
+    for (n, name) in [(0, "常规设置"), (4, "快捷键列表")] {
+        app.action(Act::Preferences(n))?;
+        snap(app, name)?;
+    }
+    app.open(Page::Home)?;
+    snap(app, "新版首页")?;
+    app.open(Page::Scenes)?;
+    snap(app, "工作场景")?;
+    app.s.glass = true;
+    app.quick_view(1)?;
+    snap(app, "磨砂面板")?;
+    app.close();
+    app.s.language = 1;
+    app.s.appearance = 1;
+    app.s.font_scale = 115;
+    app.s.folded = true;
+    app.ui.preferences = 0;
+    app.open(Page::Settings)?;
+    app.action(Act::Preferences(0))?;
+    snap(app, "深色英文设置")?;
+    app.quick_view(1)?;
+    snap(app, "深色英文键位")?;
+    app.s.language = 0;
+    app.s.appearance = 0;
+    app.s.font_scale = 100;
+    app.s.folded = false;
+    app.s.glass = false;
+    app.close();
+    for text in [
+        "订单接口返回参数",
+        "会议日程与发布计划",
+        "周报 · 周四前完成",
+        "SELECT order_id FROM orders",
+        "图片处理规范",
+        "项目上线计划",
+        "下次设计评审",
+        "{\"name\":\"海风\",\"count\":42}",
+    ] {
+        app.s.add_text(text.to_owned());
+    }
+    let id = app.s.texts[0].id.clone();
+    app.s.favorites.insert(Item::Note(id.clone()));
+    app.s.clip_source = true;
+    app.s.origins.insert(id.clone(), "Example".into());
+    let img = root.join("蓝色示例.png");
+    let mut c = Canvas::new(440, 246)?;
+    c.clear(0xff1565af);
+    c.text("Workspace", rect(0, 20, 440, 196), 43, WHITE, true, true);
+    c.save(&img)?;
+    let path = img.to_string_lossy().to_string();
+    app.s.collect_from(path.clone(), false, true, "");
+    app.s.file_clips.push(root.to_string_lossy().to_string());
+    app.save()?;
+    app.launcher()?;
+    let field = app.search_field.unwrap().0;
+    unsafe {
+        SetWindowTextW(field, w!("JSON"));
+    }
+    app.search_tick()?;
+    assert_ok(app.ui.launcher.as_ref().unwrap().rows.iter().any(|v| matches!(v, Target::Tool(18, _))), "工具未命中")?;
+    app.end_search();
+    app.paint()?;
+    snap(app, "统一搜索")?;
+    app.quick_view(1)?;
+    assert_ok(app.search_field.is_none(), "键位模式误建输入框")?;
+    let r = bounds(app, Act::DeckKey(b'M'))?;
+    let pt = POINT { x: ((r.x + 4) as f32 * app.dpi) as i32, y: ((r.y + 4) as f32 * app.dpi) as i32 };
+    app.receive_drop(pt, transfer::Content::Files(vec![path.clone()]))?;
+    app.bind(b'W', Binding::Item(Item::Link("https://example.com".into())))?;
+    settle_thumbs(app)?;
+    snap(app, "键位直达")?;
+    let end = bounds(app, Act::DeckKey(b'B'))?;
+    mouse(app, WM_LBUTTONDOWN, false, r.x + 4, r.y + 7)?;
+    mouse(app, WM_LBUTTONUP, false, end.x + 2, end.y + 4)?;
+    let saved = records::load(&root)?;
+    assert_ok(
+        saved.rack().bindings.get(&b'B') == Some(&Binding::Item(Item::Image(path.clone()))),
+        "拖入或交换后键位未写回",
+    )?;
+    app.quick_key(9, false)?;
+    assert_ok(app.ui.launcher.as_ref().is_some_and(|p| p.mode == 2), "Tab 未切换剪贴板")?;
+    app.end_search();
+    app.paint()?;
+    settle_thumbs(app)?;
+    snap(app, "剪贴板浮窗")?;
+    app.quick_filter(4)?;
+    assert_ok(
+        app.ui.launcher.as_ref().unwrap().rows
+            == [Target::Record(Item::Note(id)), Target::Record(Item::File(root.to_string_lossy().into_owned()))],
+        "文字和手动收藏文件范围错误",
+    )?;
+    app.quick_filter(3)?;
+    assert_ok(
+        matches!(&app.ui.launcher.as_ref().unwrap().rows[..], [Target::Record(Item::File(_))]),
+        "文件筛选混入文字",
+    )?;
+    app.quick_filter(2)?;
+    assert_ok(matches!(&app.ui.launcher.as_ref().unwrap().rows[..], [Target::Record(Item::Image(_))]), "图片筛选错误")?;
+    app.s.clip_horizontal = true;
+    app.quick_view(2)?;
+    app.end_search();
+    app.paint()?;
+    settle_thumbs(app)?;
+    snap(app, "横向剪贴板")?;
+    app.quick_key(27, false)?;
+    assert_ok(app.ui.page == Page::Hidden && app.search_field.is_none(), "浮窗未关闭")?;
+    writeln!(report, "通过 统一搜索、切换视图、外部投放、键位调整与持久化、剪贴板筛选和横向布局")?;
+    // 以合成时间推进停留判断，避免依赖测试桌面的真实鼠标位置和机器速度。
+    let (area, _) = monitor(false);
+    app.s.corners[0] = 26;
+    app.s.corner_skip.insert(device(area.x, area.y));
+    assert_ok(!app.corner_tick(area.x, area.y, false)?, "排除的屏幕仍触发")?;
+    app.s.corner_skip.clear();
+    assert_ok(!app.corner_tick(area.x, area.y, true)?, "拖动时触发了角落")?;
+    assert_ok(app.corner_tick(area.x, area.y, false)? && app.ui.launcher.is_none(), "未等待停留时间")?;
+    app.corner = Some((0, Instant::now() - Duration::from_secs(3)));
+    app.corner_tick(area.x, area.y, false)?;
+    assert_ok(app.ui.launcher.as_ref().is_some_and(|p| p.mode == 1), "角落未打开键位直达")?;
+    app.close();
+    app.corner_tick(area.x, area.y, false)?;
+    assert_ok(app.ui.launcher.is_none(), "未离开同一个角落却重复触发")?;
+    app.corner_tick(area.x + 6, area.y + 6, false)?;
+    app.s.corners = [0; 4];
+    let time = local_time(now());
+    let minute = time.wHour * 60 + time.wMinute;
+    let mut scene = Scene::new("定时切换".into());
+    scene.clock_rule = Some((minute, (minute + 5) % 1440));
+    let next = app.s.scenes.len();
+    app.s.scenes.push(scene);
+    app.s.validate()?;
+    let tick = |app: &mut App| {
+        app.smart_tick = Instant::now() - Duration::from_secs(2);
+        app.check_organize()
+    };
+    app.s.suspend_rules = true;
+    tick(app)?;
+    assert_ok(app.s.scene == 0, "暂停自动化未生效")?;
+    app.s.suspend_rules = false;
+    tick(app)?;
+    assert_ok(app.s.scene == next, "时段内未激活场景")?;
+    app.select_scene(0, false)?;
+    tick(app)?;
+    assert_ok(app.s.scene == 0, "手动选择立即被相同的时段规则覆盖")?;
+    app.s.scenes.pop();
+    app.last_trigger = None;
+    writeln!(report, "通过 屏幕角停留和排除、避免重复触发、时段切换、暂停与手动覆盖")?;
+    let note = Item::Note(app.s.texts[0].id.clone());
+    app.s.rack_mut().bindings.insert(b'J', Binding::Item(note.clone()));
+    app.s.rack_mut().key_style.insert(b'J', ("计划".into(), "⭐".into()));
+    app.remember(app.s.clone());
+    app.s.forget(std::slice::from_ref(&note));
+    app.s.rack_mut().bindings.insert(b'K', Binding::Tool(18));
+    app.restore_edit(false)?;
+    let live = app.s.rack();
+    assert_ok(
+        live.bindings.get(&b'J') == Some(&Binding::Item(note.clone()))
+            && live.key_style.get(&b'J').is_some_and(|v| v.0 == "计划")
+            && live.bindings.get(&b'K') == Some(&Binding::Tool(18)),
+        "撤销删除未保留对应键位和后续独立设置",
+    )?;
+    app.restore_edit(true)?;
+    assert_ok(app.s.rack().bindings.get(&b'J') == Some(&Binding::Empty), "重做删除后留下了无效的键位")?;
+    app.s.rack_mut().bindings.insert(b'J', Binding::Tool(63));
+    app.restore_edit(false)?;
+    assert_ok(app.s.rack().bindings.get(&b'J') == Some(&Binding::Tool(63)), "撤销不应覆盖重新分配的按键")?;
+    writeln!(report, "通过 撤销删除恢复便签键位和图标，重做及独立修改互不覆盖")?;
+    app.s.drop_text = true;
+    app.s.rack_mut().tool_dock = vec![113, 63, 83];
+    app.open(Page::Rack)?;
+    app.timer(PULSE, 0);
+    app.slide = None;
+    app.paint()?;
+    settle_thumbs(app)?;
+    snap(app, "常用工具挂件")?;
+    let before = app.s.clone();
+    let pointer = POINT { x: 300, y: 5 };
+    transfer::verify_drop(app.h, pointer, &[&path], None, false)?;
+    pump(app, 100)?;
+    assert_ok(before == app.s && app.ui.incoming.is_some(), "悬停时不得修改资料")?;
+    let shot = bounds(app, Act::DropTool(83))?;
+    let pos =
+        |r: Area, k: f32| POINT { x: ((r.x + r.w / 2) as f32 * k) as i32, y: ((r.y + r.h / 2) as f32 * k) as i32 };
+    transfer::verify_drop(app.h, pos(shot, app.dpi), &[&path], None, false)?;
+    pump(app, 130)?;
+    app.paint()?;
+    snap(app, "图片投放区")?;
+    app.event(&MSG { hwnd: app.h, message: transfer::OVER, ..unsafe { zeroed() } })?;
+    assert_ok(app.s == before && app.ui.incoming.is_none(), "取消拖动不应执行工具")?;
+    let msg = "合成便签甲";
+    transfer::verify_drop(app.h, pointer, &[], Some(msg), false)?;
+    pump(app, 130)?;
+    app.paint()?;
+    let destination = bounds(app, Act::DropTool(200))?;
+    assert_ok(transfer::verify_drop(app.h, pos(destination, app.dpi), &[], Some(msg), true)? != 0, "临时区未接收文本")?;
+    pump(app, 230)?;
+    assert_ok(
+        app.s.texts.first().is_some_and(|v| v.content == msg) && app.s.rack().temporary.len() == 1,
+        "临时挂载失败",
+    )?;
+    app.s.expire_mounts(now() + 3600001);
+    assert_ok(
+        app.s.texts.iter().any(|n| n.content == msg) && app.s.rack().temporary.is_empty(),
+        "取下临时挂件时错误删除原件",
+    )?;
+    let input = root.join("测试文件.txt");
+    fs::write(&input, "未修改")?;
+    app.open(Page::Rack)?;
+    app.timer(PULSE, 0);
+    app.slide = None;
+    app.paint()?;
+    let input = input.to_string_lossy().into_owned();
+    let dest = bounds(app, Act::DropTool(113))?;
+    assert_ok(transfer::verify_drop(app.h, pos(dest, app.dpi), &[&input], None, true)? != 0, "工具未命中")?;
+    pump(app, 320)?;
+    assert_ok(
+        app.toolbox.as_ref().is_some_and(|t| t.visible()) && fs::read_to_string(&input)? == "未修改",
+        "中转站未打开或原件损坏",
+    )?;
+    app.toolbox.as_ref().unwrap().snapshot(&root.join("投放到文件中转站.png"))?;
+    app.close();
+    writeln!(report, "通过 真实 OLE 投放图像、文字、文件，取消无操作，临时挂载到期保留记录，文件中转不改变原件")?;
+    sticky::verify_rich(app, &root)?;
+    let mut base = Canvas::new(1100, 720)?;
+    base.clear(WHITE);
+    let mut editor = Editor::new(base, true);
+    editor.choose(1);
+    editor.begin((160, 170), String::new());
+    editor.end((420, 260));
+    editor.choose(2);
+    editor.begin((490, 220), String::new());
+    editor.end((740, 350));
+    editor.choose(0);
+    editor.begin_pick((115, 100));
+    editor.end((780, 420));
+    editor.layers(8);
+    editor.layers(4);
+    let project = root.join("编组.rackshot");
+    tools::save_bytes(&project, &editor.project_bytes()?)?;
+    assert_ok(editor.multi(), "未框选两个图层")?;
+    let mut restored = Editor::open_project(&project, 1100, 720)?;
+    restored.choose(0);
+    // 载入工程时为工具栏预留空间，命中点也要从源图坐标映射到可视区域。
+    let view = restored.area;
+    let point = (view.x + 290 * view.w / 1100, view.y + 215 * view.h / 720);
+    assert_ok(restored.select_at(point), "工程重开后未命中第一块矩形")?;
+    assert_ok(restored.multi(), "工程未保留标注编组")?;
+    app.show_editor(restored, rect(0, 0, 1100, 720), 1.)?;
+    snap(app, "编组与对齐")?;
+    app.close();
+    writeln!(report, "通过 多选标注、对齐、保存及重新打开工程保留分组")?;
+    let mut pattern = Canvas::new(820, 320)?;
+    for (n, p) in pattern.data().iter_mut().enumerate() {
+        *p = 0xff000000 | ((n as u32).wrapping_mul(7919) & 0xffffff)
+    }
+    let mut long = Stitch::start(&pattern.crop(rect(0, 0, 400, 320))?);
+    long.set_direction(2)?;
+    for dx in [140, 280, 420] {
+        let img = long.orient(pattern.crop(rect(dx, 0, 400, 320))?)?;
+        assert_ok(long.push(&img), "横向拼接失败")?
+    }
+    assert_ok(long.output()?.pixels() == pattern.pixels(), "横向输出与原图不一致")?;
+    writeln!(report, "通过 横向拼接实际画布和逐像素导出")?;
+    if let Some(sample) = std::env::var_os("CLOTHESRACK_TEST_WAV") {
+        tools::verify_voice(app, &PathBuf::from(sample), &root)?;
+        writeln!(report, "通过 本机离线听写、中间静音后继续识别和工具结果区")?;
+    }
+    writeln!(report, "通过 图文草稿、封面、附件原件保护、智能挂杆和手动恢复搜索条件")
+}

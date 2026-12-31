@@ -334,8 +334,33 @@ impl App {
     }
     pub(super) fn order_favorite(&mut self, id: usize) -> io::Result<()> {
         let Some(t) = self.toolbox.as_ref() else { return Ok(()) };
-        let Some(i) = t.favorites.iter().position(|v| *v == id) else { return self.tools_action(Action::Star(id)) };
-        let k = popup(t.h, &[(1, "移到最前", false), (2, "上移", false), (3, "下移", false), (4, "取消收藏", false)]);
+        let prior = t.favorites.iter().position(|v| *v == id);
+        let mut options = vec![(4, if prior.is_some() { "取消收藏" } else { "收藏工具" }, false)];
+        if prior.is_some() {
+            options.extend([(1, "移到最前", false), (2, "上移", false), (3, "下移", false)])
+        }
+        if id != 88 {
+            options.push((5, "绑定到键位…", false))
+        }
+        if DOCK_TOOLS.contains(&id) {
+            options.push((6, "固定为本场景工具挂件", self.s.rack().tool_dock.contains(&id)))
+        }
+        let k = popup(t.h, &options);
+        if k == 5 {
+            return self.binding_target(launcher::Binding::Tool(id));
+        }
+        if k == 6 {
+            let dock = &mut self.s.rack_mut().tool_dock;
+            if dock.contains(&id) {
+                dock.retain(|v| *v != id)
+            } else if dock.len() < 5 {
+                dock.push(id)
+            } else {
+                return Err(io::Error::other("每个场景最多固定五个工具"));
+            }
+            return self.change();
+        }
+        let Some(i) = prior else { return if k == 4 { self.tools_action(Action::Star(id)) } else { Ok(()) } };
         if k == 4 {
             return self.tools_action(Action::Star(id));
         }

@@ -110,6 +110,12 @@ pub struct Pin {
     pub placement: Option<Placement>,
     pub smooth: bool,
     pub sample: Option<u32>,
+    pub(super) words: Option<crate::records::Recognized>,
+    pub(super) scanning: Option<std::thread::JoinHandle<io::Result<crate::records::Recognized>>>,
+
+    pub(super) range: Option<(usize, usize)>,
+    selecting: bool,
+    last_double: Option<(usize, std::time::Instant)>,
     /// 原图后台就绪时按当时的指针位置重取样，避免缩略像素混色。
     pub sample_at: Option<(i32, i32)>,
     image_bounds: Area,
@@ -169,6 +175,11 @@ impl Pin {
             placement: None,
             smooth: true,
             sample: None,
+            words: None,
+            scanning: None,
+            range: None,
+            selecting: false,
+            last_double: None,
             sample_at: None,
             image_bounds: Area::default(),
             resize: None,
@@ -201,6 +212,245 @@ impl Pin {
             }
         }
     }
+
+    /// 选字坐标始终相对原图，缩放、平移和跨屏变化只影响显示映射。
+    pub(super) fn clear_words(&mut self) {
+        self.words = None;
+        self.scanning = None;
+        self.range = None;
+        self.selecting = false;
+        self.last_double = None;
+        unsafe {
+            KillTimer(self.hwnd, 21);
+        }
+    }
+    pub(super) fn text_active(&self) -> bool {
+        self.words.is_some() || self.scanning.is_some()
+    }
+    pub(super) fn scan_words(&mut self) -> io::Result<()> {
+        if self.text_active() {
+            self.clear_words();
+            return self.draw(false);
+        }
+        if self.gif.is_some() || self.document.is_some() || self.mini {
+            return Err(io::Error::other("请在展开的静态贴图上选字"));
+        }
+        if self.preview {
+            self.fixed()
+        }
+        let (w, h) = (self.img.w, self.img.h);
+        let k = (4096. / w.max(h) as f32).min(1.);
+        let (tw, th) = (((w as f32 * k).round() as i32).max(1), ((h as f32 * k).round() as i32).max(1));
+        let pixels = if k < 1. {
+            let mut scaled = Canvas::new(tw, th)?;
+            scaled.blit(&self.img, scaled.area());
+            scaled.pixels().to_vec()
+        } else {
+            self.img.pixels().to_vec()
+        };
+        self.scanning = Some(std::thread::Builder::new().name("pin-ocr".into()).spawn(move || {
+            let mut result = crate::records::recognize_selection(pixels, tw, th, true)?;
+            let scale = |n: i32, src: i32, dst: i32| ((n as i64 * dst as i64) / src as i64) as i32;
+            for (b, _, _) in &mut result.words {
+                *b = rect(scale(b.x, tw, w), scale(b.y, th, h), scale(b.w, tw, w), scale(b.h, th, h))
+            }
+            Ok(result)
+        })?);
+        if unsafe { SetTimer(self.hwnd, 21, 70, None) } == 0 {
+            self.clear_words();
+            return Err(io::Error::last_os_error());
+        }
+        self.draw(false)
+    }
+    pub(super) fn finish_words(&mut self) -> io::Result<Option<usize>> {
+        if !self.scanning.as_ref().is_some_and(|t| t.is_finished()) {
+            return Ok(None);
+        }
+        unsafe {
+            KillTimer(self.hwnd, 21);
+        }
+        let data = self.scanning.take().unwrap().join().map_err(|_| io::Error::other("贴图提字任务异常"))?;
+        match data {
+            Ok(data) => {
+                let n = data.words.len();
+                if n > 0 {
+                    self.words = Some(data)
+                }
+                self.draw(false)?;
+                Ok(Some(n))
+            }
+            Err(e) => {
+                self.draw(false)?;
+                Err(e)
+            }
+        }
+    }
+    fn display_word(&self, r: Area) -> Area {
+        let b = self.image_bounds;
+        let map = |v: i32, scale: i32, total: i32| ((v as i64 * scale as i64) / total as i64) as i32;
+        rect(
+            b.x + map(r.x, b.w, self.img.w),
+            b.y + map(r.y, b.h, self.img.h),
+            map(r.w, b.w, self.img.w).max(1),
+            map(r.h, b.h, self.img.h).max(1),
+        )
+    }
+    fn word_at(&self, x: i32, y: i32, nearest: bool) -> Option<usize> {
+        let data = self.words.as_ref()?;
+        if !nearest && !self.viewport.hit(x, y) {
+            return None;
+        }
+        data.words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (b, _, _))| {
+                let r = self.display_word(*b);
+                let dx = (x - x.clamp(r.x, r.x + r.w)).abs();
+                let dy = (y - y.clamp(r.y, r.y + r.h)).abs();
+                (nearest || dx <= 2 && dy <= 2).then_some((dy * 4 + dx, i))
+            })
+            .min()
+            .map(|v| v.1)
+    }
+    pub(super) fn selected_words(&self) -> Option<String> {
+        let (a, b) = self.range?;
+        let words = &self.words.as_ref()?.words;
+        let mut text = String::new();
+        let mut prev: Option<(Area, usize)> = None;
+        for (r, w, line) in words.get(a.min(b)..=a.max(b))? {
+            if let Some((last, n)) = prev {
+                if n != *line {
+                    text.push_str("\r\n")
+                } else if r.x - last.x - last.w > r.h.max(8) {
+                    text.push('\t')
+                } else if w.is_ascii() && r.x - last.x - last.w >= r.h / 6 {
+                    text.push(' ')
+                }
+            }
+            text.push_str(w);
+            prev = Some((*r, *line));
+        }
+        (!text.is_empty()).then_some(text)
+    }
+    fn draw_words(&self, c: &mut Canvas) {
+        let Some(data) = &self.words else { return };
+        let view = self.viewport;
+        for (i, (area, _, _)) in data.words.iter().enumerate() {
+            let b = self.display_word(*area);
+            let x = b.x.max(view.x);
+            let y = b.y.max(view.y);
+            let r = rect(x, y, (b.x + b.w).min(view.x + view.w) - x, (b.y + b.h).min(view.y + view.h) - y);
+            if r.w <= 0 || r.h <= 0 {
+                continue;
+            }
+            if self.range.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&i)) {
+                c.fill(r, 0x66348cf4)
+            } else {
+                c.fill(rect(r.x, r.y + r.h - 1, r.w, 1), 0xb2328dea)
+            }
+        }
+    }
+    /// 文字以外的区域继续沿用贴图拖动。仅在双击后相同位置、系统双击时限内把第三击视为整行选择。
+    pub(super) fn touch_words(&mut self, msg: u32, x: i32, y: i32) -> io::Result<bool> {
+        if self.words.is_none() || self.mini || self.drag.is_some() || self.panning.is_some() || self.resize.is_some() {
+            return Ok(false);
+        }
+        if msg == CANCEL_DRAG && unsafe { GetCapture() } != self.hwnd {
+            self.selecting = false
+        }
+        if msg == WM_MOUSEMOVE && self.selecting {
+            if let (Some((a, b)), Some(i)) = (self.range, self.word_at(x, y, true)) {
+                if b != i {
+                    self.range = Some((a, i));
+                    self.draw(false)?
+                }
+            }
+            return Ok(true);
+        }
+        if msg == WM_LBUTTONUP && self.selecting {
+            self.selecting = false;
+            release_mouse();
+            return Ok(true);
+        }
+        if !matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE) {
+            return Ok(false);
+        }
+        let Some(i) = self.word_at(x, y, false) else { return Ok(false) };
+        if msg == WM_MOUSEMOVE {
+            unsafe {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_IBEAM));
+            }
+            return Ok(true);
+        }
+        let words = &self.words.as_ref().unwrap().words;
+        let triple = self
+            .last_double
+            .take()
+            .is_some_and(|(last, t)| last == i && t.elapsed().as_millis() <= unsafe { GetDoubleClickTime() } as u128);
+        if triple {
+            let line = words[i].2;
+            self.range = Some((
+                words.iter().position(|a| a.2 == line).unwrap(),
+                words.iter().rposition(|a| a.2 == line).unwrap(),
+            ));
+        } else {
+            self.range = Some((i, i));
+            if msg == WM_LBUTTONDBLCLK {
+                self.last_double = Some((i, std::time::Instant::now()))
+            }
+        }
+        self.selecting = true;
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        self.draw(false)?;
+        Ok(true)
+    }
+
+    /// 用独立桌面上的真实识别框反查缩放、拖选和三击范围。
+    pub(super) fn verify_words(&mut self, root: &Path) -> io::Result<()> {
+        let words = &self.words.as_ref().unwrap().words;
+        let i = words
+            .iter()
+            .position(|(_, s, _)| s.contains("2026"))
+            .ok_or_else(|| io::Error::other("贴图识别示例未找到 2026"))?;
+        let b = words[i].0;
+        for z in [1., 0.7, 1.3] {
+            self.scale = z;
+            self.draw(false)?;
+            let r = self.display_word(b);
+            let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+            if !self.touch_words(WM_LBUTTONDOWN, x, y)? {
+                return Err(io::Error::other("选字没有命中识别位置"));
+            }
+            self.touch_words(WM_LBUTTONUP, x, y)?;
+            if !self.selected_words().is_some_and(|v| v.contains("2026")) {
+                return Err(io::Error::other("选字没有命中正确文字"));
+            }
+        }
+        let r = self.display_word(b);
+        let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+        for msg in [WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            self.touch_words(msg, x, y)?;
+        }
+        let text = self.selected_words().unwrap_or_default();
+        if !text.contains("2026") || text.contains("3690") || !text.contains('\t') {
+            return Err(io::Error::other("三击选行范围错误"));
+        }
+        self.render(false, Some(&root.join("贴图直接选字.png")))?;
+        let r2 = self.display_word(self.words.as_ref().unwrap().words.last().unwrap().0);
+        self.touch_words(WM_LBUTTONDOWN, x, y)?;
+        self.touch_words(WM_MOUSEMOVE, r2.x + 1, r2.y + 1)?;
+        self.touch_words(WM_LBUTTONUP, r2.x + 1, r2.y + 1)?;
+        if !self.selected_words().is_some_and(|t| t.contains("3690") && t.contains("2026")) {
+            return Err(io::Error::other("跨行拖选错误"));
+        }
+        self.apply_image(self.img.rotate(0)?, false)?;
+        if self.text_active() {
+            return Err(io::Error::other("图像变化后仍保留失效识别坐标"));
+        }
+        Ok(())
+    }
     fn actual_scale(&self) -> f32 {
         self.pending_size
             .map_or(self.scale, |(w, h, _)| self.scale * self.img.w.max(self.img.h) as f32 / w.max(h) as f32)
@@ -208,6 +458,7 @@ impl Pin {
     pub fn promote(&mut self, image: Canvas) {
         self.scale = self.actual_scale();
         self.pending_size = None;
+        self.clear_words();
         self.img = image;
         self.sample = None;
     }
@@ -219,6 +470,7 @@ impl Pin {
     }
     /// 初始化时不额外复制像素。变换过程中仅替换当前帧，保留来源引用和最早的位图。
     pub fn apply_image(&mut self, image: Canvas, replace: bool) -> io::Result<()> {
+        self.clear_words();
         let previous = std::mem::replace(&mut self.img, image);
         if replace {
             self.item = None;
@@ -240,6 +492,7 @@ impl Pin {
         }
     }
     pub fn restore_original(&mut self) -> io::Result<()> {
+        self.clear_words();
         if let Some(image) = self.original.take() {
             self.img = image;
             self.snapshot = None;
@@ -351,6 +604,9 @@ impl Pin {
         self.image_bounds = rect(self.viewport.x - dx - self.pan.0, self.viewport.y - dy - self.pan.1, iw, ih);
         c.smoothing(self.smooth);
         c.clipped(&self.img, self.image_bounds, self.viewport);
+        if !self.mini {
+            self.draw_words(&mut c)
+        }
         self.hits.clear();
         if let Some(label) = self.caption.as_deref().filter(|_| note > 0) {
             c.scale(dpi);
@@ -450,7 +706,21 @@ impl Pin {
                 false,
             );
             b(Act::Close, rect(width - 46, y, 36, 31), "×", false);
-            if width >= 510 {
+            if width >= 376 && self.gif.is_none() && !self.preview {
+                b(
+                    Act::Ocr,
+                    rect(260, y, 54, 31),
+                    if self.scanning.is_some() {
+                        "识别中"
+                    } else if self.words.is_some() {
+                        "退出"
+                    } else {
+                        "选字"
+                    },
+                    self.scanning.is_some() || self.words.is_some(),
+                );
+            }
+            if width >= 552 {
                 b(Act::Tool(5), rect(width - 232, y, 34, 31), "−", false);
                 b(Act::Tool(6), rect(width - 126, y, 34, 31), "＋", false);
                 b(Act::Reset, rect(width - 88, y, 39, 31), "复原", false);
@@ -462,10 +732,10 @@ impl Pin {
                     false,
                     true,
                 );
-            } else if width >= 410 {
+            } else if width >= 431 {
                 c.text(
                     &format!("{}%", (self.actual_scale() * 100.).round()),
-                    rect(258, y, width - 308, 31),
+                    rect(318, y, width - 368, 31),
                     13,
                     MUTED,
                     false,
@@ -730,6 +1000,7 @@ impl Pin {
                         109 | 189 => Act::Tool(if ctrl { 7 } else { 5 }),
                         76 if !ctrl => Act::LockPosition,
                         81 if !ctrl => Act::Qr,
+                        89 if !ctrl => Act::Ocr,
                         37..=40 if !self.position_locked => {
                             let a = pos(self.hwnd);
                             move_to(

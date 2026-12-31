@@ -105,6 +105,16 @@ pub enum Act {
     Find,
     Launcher,
     Launch(usize),
+    QuickView(usize),
+    DeckKey(u8),
+    QuickFilter(usize),
+    DropTool(usize),
+    Automate,
+    Workspace(u32),
+    Explorer,
+    Resources,
+    Lane(usize),
+    LaneStep(i32),
     SendTool,
     Minimize,
     ToolRecovery,
@@ -120,6 +130,7 @@ pub enum Act {
     Recent(usize),
     Seam,
     JoinEdit,
+    ScrollDirection,
     JoinShift(i32),
     ClipboardText,
     Eyedropper,
@@ -362,6 +373,10 @@ pub const OPTIONS: &[(usize, Act, &str, &str)] = &[
     (6, Act::License, "开源许可", "查看本版本随附的第三方许可。"),
     (6, Act::Diagnostics, "运行诊断", "查看运行状态，可导出不包含个人内容的报告。"),
     (0, Act::Visual, "配色、字号与密度", "设置强调色、文字大小和紧凑视图。"),
+    (0, Act::Explorer, "资源管理器右键", "可按需添加晾衣架菜单和文件常用动作。"),
+    (0, Act::Automate, "自动化与触发角", "工作场景、时段切换、游戏与会议、按应用暂停快捷键。"),
+    (0, Act::Resources, "内存与缓存", "查看各功能缓冲区，调整空闲释放时间。"),
+    (0, Act::QuickView(1), "键位直达", "将工具、文件和应用绑定到本场景的键位。"),
     (0, Act::ResetAll, "恢复默认偏好", "保留资料、收藏和登录启动。"),
     (8, Act::OcrCache, "本地文字识别索引", "重启后也能搜索已识别的图片。"),
     (8, Act::Sensitive, "敏感文字过滤", "跳过常见验证码和密码，可能漏判。"),
@@ -443,6 +458,7 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
         Act::Go(Page::Themes) if s.follow_seasons => "跟随四季".into(),
         Act::Go(Page::Themes) => MATERIALS[s.theme].name.into(),
         Act::Format => ["HEX", "RGB", "HSL", "HSV"][s.pick_format].into(),
+        Act::Appearance if s.glass => "磨砂".into(),
         Act::Appearance => ["浅色", "深色", "跟随系统"][s.appearance].into(),
         Act::Language => ["简体中文", "English"][s.language].into(),
         Act::Speed => ["慢", "中", "快"][s.scroll_speed].into(),
@@ -504,6 +520,9 @@ pub fn setting_value(s: &State, startup: bool, a: Act) -> String {
             }
         }
         Act::Customize => if s.toolbar_customized { "自定义" } else { "默认" }.into(),
+        Act::Automate => if s.suspend_rules { "暂停" } else { "配置" }.into(),
+        Act::Resources => format!("{} 秒", s.idle_secs),
+        Act::QuickView(1) => key_label(s.deck_key.0, s.deck_key.1),
         Act::HomeSetup => if s.home_actions == [0, 1, 2] { "默认" } else { "自定义" }.into(),
         Act::Display => if s.preferred_display.is_empty() && s.disabled_displays.is_empty() && s.displays.is_empty() {
             "默认"
@@ -580,6 +599,10 @@ pub fn settings_matches(q: &str) -> Vec<(usize, Act, &'static str)> {
             Act::DragAction(_) => "左键 右键 拖拽 拖动 拖出 贴图 复制 取消",
             Act::Autostart => "自启 登录启动 开机自启 开机自动启动",
             Act::Appearance => "暗色 夜间模式 深色主题 日间 亮色",
+            Act::Explorer => "右键 资源管理器 系统菜单 Explorer",
+            Act::Resources => "缓存 占用 性能 内存 清理",
+            Act::Automate => "自动化 游戏 角落 四角 手势 时间 工作场景",
+            Act::QuickView(1) => "启动器 键盘 直达 快捷 应用",
             Act::Visual => "强调色 字体 大小 缩放 主题色 界面 紧凑 密度 跟随挂架",
             Act::Customize => "自定义图标 排序 截图按钮 扫码 二维码 识别 序号",
             Act::Format => "颜色 rgb hsl hsv hex 拾色 吸色",
@@ -666,6 +689,41 @@ pub fn rack_margins(s: &State, w: i32) -> (i32, i32) {
 pub fn drag_limit(s: &State, visible_height: i32) -> i32 {
     // 高缩放或多杆占满窗口时，仍须在屏幕内给松手操作留出一段距离。
     (164 + s.rack().rods.len() as i32 * s.rod_gap).min((visible_height - 60).max(48))
+}
+
+/// 杆内插入与工具投放分区。空白间隙不接收，原有的取消区始终放在左边。
+fn dock_boxes(w: i32, limit: i32, n: usize, drag: bool) -> Vec<Area> {
+    if n == 0 || limit < 62 {
+        return Vec::new();
+    }
+    let left = if drag { 139 } else { 12 };
+    let pitch = ((w - left - 12) / n as i32).min(122);
+    let x = ((w - pitch * n as i32) / 2).max(left);
+    (0..n).map(|j| rect(x + j as i32 * pitch, limit - 43, pitch - 4, 36)).collect()
+}
+/// 内容类型来自 OLE 格式探测或本次选中的挂件，工具只在松手时才接收实际内容。
+pub(super) fn dock_tools(kind: usize) -> &'static [(usize, &'static str)] {
+    match kind {
+        1 => &[(200, "暂挂 1 小时"), (113, "文件中转"), (109, "压缩打包"), (79, "批量改名"), (128, "局域网发送")],
+        2 => &[(200, "暂挂 1 小时"), (83, "图片压缩"), (2, "转换图片"), (3, "图片提字"), (201, "贴到桌面")],
+        3 => &[(200, "暂挂 1 小时"), (202, "收藏网址"), (53, "二维码"), (121, "翻译"), (201, "贴到桌面")],
+        4 => &[(200, "暂挂 1 小时"), (203, "便签"), (121, "翻译"), (18, "格式化"), (53, "二维码")],
+        5 => &[(200, "暂挂 1 小时"), (113, "文件中转"), (83, "图片压缩"), (120, "转为表格"), (109, "压缩打包")],
+        6 => &[(41, "文本对比"), (63, "JSON 对比"), (121, "翻译"), (18, "格式化")],
+        _ => &[],
+    }
+}
+pub(super) fn drop_kind(items: &[Item]) -> usize {
+    match items {
+        [Item::Link(_)] => 3,
+        [Item::Note(_)] => 4,
+        [Item::Image(_)] => 2,
+        [] => 0,
+        _ if items.iter().all(|it| matches!(it, Item::Image(_))) => 5,
+        _ if items.iter().all(|it| matches!(it, Item::Image(_) | Item::File(_))) => 1,
+        _ if items.len() == 2 && items.iter().all(|it| matches!(it, Item::Note(_) | Item::Link(_))) => 6,
+        _ => 0,
+    }
 }
 pub fn cancel_area(_w: i32, limit: i32) -> Area {
     rect(12, limit - 39, 119, 34)
@@ -768,6 +826,7 @@ pub struct Ui {
     pub swing: f32,
     pub hovered: Option<(usize, usize)>,
     pub drop: Option<(usize, i32)>,
+    pub incoming: Option<(usize, i32, i32)>,
     pub motion: Option<(usize, usize, i32, i32)>,
     pub drag_right: bool,
     pub left_rack: bool,
@@ -801,6 +860,10 @@ pub struct Ui {
     pub conflict: bool,
     pub conflicts: u32,
     pub scene_conflicts: u8,
+    pub deck_conflicts: Vec<u8>,
+    pub lane: Vec<Item>,
+    pub lane_offset: usize,
+    pub quiet: u32,
     pub update_status: String,
     pub update_percent: Option<u32>,
     pub checking: bool,
@@ -947,6 +1010,28 @@ fn setting_icon(c: &mut Canvas, a: Act, x: i32, y: i32, linked: bool) {
         c.stroke(&p.iter().map(|(u, v)| (x + u, y + v)).collect::<Vec<_>>(), 1.5, ink)
     };
     match a {
+        Act::Explorer => {
+            line(c, &[(6, 10), (6, 8), (12, 8), (14, 11), (23, 11), (23, 21), (6, 21), (6, 10)]);
+            line(c, &[(6, 13), (23, 13)]);
+        }
+        Act::QuickView(1) => {
+            c.outline(rect(x + 5, y + 8, 19, 13), false, 1.4, ink);
+            for i in 0..4 {
+                c.fill(rect(x + 8 + i * 4, y + 11, 2, 3), ink)
+            }
+            c.fill(rect(x + 9, y + 17, 11, 1), ink);
+        }
+        Act::Automate => {
+            for (i, j) in [(8, 8), (21, 8), (8, 21), (21, 21)] {
+                c.rounded(rect(x + i - 3, y + j - 3, 6, 6), 2, ink)
+            }
+            line(c, &[(8, 8), (21, 8), (8, 21), (21, 21)]);
+        }
+        Act::Resources => {
+            for (i, h) in [7, 15, 11].into_iter().enumerate() {
+                c.rounded(rect(x + 6 + i as i32 * 7, y + 22 - h, 4, h), 2, ink)
+            }
+        }
         Act::Language => {
             c.outline(rect(x + 7, y + 7, 15, 15), true, 1.4, ink);
             c.outline(rect(x + 11, y + 7, 7, 15), true, 1.2, ink);
@@ -2569,7 +2654,61 @@ impl Ui {
             self.pending_selection = self.selected.iter().filter_map(|i| self.list.get(*i).cloned()).collect();
         }
     }
+    /// 智能挂杆是只读查询，临时结果不参加保存、排序、清空或保留规则。
+    fn smart_lane(&mut self, s: &State) {
+        self.lane.clear();
+        let mode = s.rack().smart_lane;
+        if self.page != Page::Rack || s.focused() || mode == 0 {
+            return;
+        }
+        let now = now();
+        let today = crate::native::date(now);
+        if mode == 2 {
+            self.lane.extend(s.recent_files.iter().cloned().map(Item::File));
+        } else if mode == 5 {
+            self.lane.extend(
+                s.texts
+                    .iter()
+                    .filter(|n| n.activity() >= now.saturating_sub(7 * 86400000))
+                    .take(50)
+                    .map(|n| Item::Note(n.id.clone())),
+            );
+        } else if mode == 1 {
+            self.lane.extend(
+                s.images
+                    .iter()
+                    .filter(|p| {
+                        s.screenshots.contains(*p)
+                            && s.image_added.get(*p).is_some_and(|ts| crate::native::date(*ts) == today)
+                    })
+                    .take(50)
+                    .cloned()
+                    .map(Item::Image),
+            );
+        } else {
+            let mut seen = HashSet::new();
+            self.lane.extend(
+                s.rack()
+                    .rods
+                    .iter()
+                    .flat_map(|r| r.items.iter().cloned())
+                    .chain(s.images.iter().cloned().map(Item::Image))
+                    .chain(s.texts.iter().map(|n| Item::Note(n.id.clone())))
+                    .filter(|it| {
+                        let include = if mode == 3 {
+                            s.annotations.get(it.path()).is_some_and(|a| a.mark == 1)
+                        } else {
+                            s.favorites.contains(it)
+                        };
+                        include && seen.insert(it.clone())
+                    })
+                    .take(50),
+            )
+        }
+        self.lane_offset = self.lane_offset.min(self.lane.len().saturating_sub(1));
+    }
     pub fn refresh(&mut self, state: &State) {
+        self.smart_lane(state);
         if self.page == Page::Search && matches!(self.hot, Act::Entry(_)) {
             self.hot = Act::None;
         }
@@ -2596,9 +2735,10 @@ impl Ui {
                 )
             }
         }
-        if self.query.is_empty() {
+        if self.query.is_empty() || self.launcher.as_ref().is_some_and(|p| p.mode != 0 || matches!(p.filter, 1 | 2 | 4))
+        {
             if let Some(panel) = self.launcher.as_mut() {
-                panel.search("", &[], state);
+                panel.search(&self.query, &[], state);
                 self.selected.clear();
                 return;
             }
@@ -2744,7 +2884,10 @@ impl Ui {
                         (matches!(kind, 0 | 2) || kind == 4 && link)
                             && matches!(flag, 0 | 8)
                             && (flag != 8 || t.edited.is_some_and(|when| when >= at.saturating_sub(30 * 86_400_000)))
-                            && matches(&[&t.content, &t.title, &t.category, place(&t.id)])
+                            && (matches(&[&t.content, &t.title, &t.category, place(&t.id)])
+                                || t.attachments.iter().any(|p| {
+                                    matches(&[Path::new(p).file_name().and_then(|v| v.to_str()).unwrap_or_default()])
+                                }))
                             && (self.category.is_empty() || t.category == self.category)
                             && (period == 0
                                 || in_period(&crate::native::date(if flag == 8 {
@@ -2898,6 +3041,9 @@ impl Ui {
             | Act::Focus
             | Act::File
             | Act::RackPick(_)
+            | Act::Lane(_)
+            | Act::LaneStep(_)
+            | Act::DropTool(_)
             | Act::Fan(..) => return None,
             _ => {}
         }
@@ -2945,7 +3091,7 @@ impl Ui {
         }
         self.cache.insert(path, image);
     }
-    fn thumb(&mut self, c: &mut Canvas, it: &Item, r: Area, s: &State) {
+    pub(super) fn thumb(&mut self, c: &mut Canvas, it: &Item, r: Area, s: &State) {
         match it {
             Item::Link(url) => {
                 let host = website(url);
@@ -2966,8 +3112,36 @@ impl Ui {
                     c.literal(tag, rect(r.x + 1, r.y + 6, r.w - 2, r.h - 10), 11, INK, true, true)
                 }
             }
-            Item::Note(_) => {
+            Item::Note(id) => {
                 let text = it.label(s);
+                if r.w >= 60 && r.h >= 48 && self.page == Page::Rack {
+                    if let Some(path) =
+                        s.texts.iter().find(|n| n.id == *id).and_then(|n| n.attachments.iter().find(|p| is_image(p)))
+                    {
+                        // 自动封面仅走已有缩略图队列。附件目录边界由后台解码前的本机检查保证。
+                        let key = format!("note-cover:{path}");
+                        self.visible_images.insert(key.clone());
+                        if let Some(image) = self.cache.get(&key) {
+                            c.rounded(r, 7, PALE);
+                            c.blit(image, rect(r.x + 3, r.y + 2, r.w - 6, r.h - 23).fit(image.w, image.h));
+                            c.literal(
+                                text.lines().next().unwrap_or("").trim_start_matches('#').trim(),
+                                rect(r.x + 4, r.y + r.h - 22, r.w - 8, 20),
+                                11,
+                                INK,
+                                true,
+                                true,
+                            );
+                            return;
+                        }
+                        if !self.unreadable.contains(&key)
+                            && self.requests.len() < 4
+                            && !self.requests.iter().any(|(p, _)| p == &key)
+                        {
+                            self.requests.push((key, false))
+                        }
+                    }
+                }
                 let kind = note_kind(it.name(s));
                 c.rounded(r, 6, if kind == "代码" { 0xffe6f1fe } else { 0xfffff3cf });
                 if r.h > 45 {
@@ -4187,6 +4361,146 @@ impl Ui {
                 }
             }
         }
+        if self.page == Page::Rack && self.pull == 0. && self.marquee.is_none() && !self.drag_right && !self.left_rack {
+            let limit = drag_limit(s, h);
+            let pointer = self.incoming.map(|(_, x, y)| (x, y)).or(self.motion.map(|(_, _, x, y)| (x, y)));
+            let kind = if let Some((kind, _, _)) = self.incoming {
+                kind
+            } else if let Some(it) = self.motion.and_then(|(row, i, _, _)| rack.rods.get(row)?.items.get(i)) {
+                if self.rack_selection.len() > 1 && self.rack_selection.contains(it) {
+                    drop_kind(&self.rack_selection.iter().cloned().collect::<Vec<_>>())
+                } else {
+                    drop_kind(std::slice::from_ref(it))
+                }
+            } else {
+                0
+            };
+            let actions = if s.drop_bar { dock_tools(kind) } else { &[] };
+            let dock = &s.rack().tool_dock;
+            if !actions.is_empty() || !dock.is_empty() && self.rack_selection.is_empty() && self.fan.is_none() {
+                let quick = !actions.is_empty();
+                let mut options = if quick { actions.to_vec() } else { Vec::new() };
+                // 固定工具在接力拖动时仍可用，优先显示与当前内容兼容的项。
+                for &id in dock.iter().rev() {
+                    let compatible = match id {
+                        2..=4 => kind == 2,
+                        18 | 53 => matches!(kind, 3 | 4 | 6),
+                        41 | 63 => kind == 6,
+                        83 | 120 => matches!(kind, 2 | 5),
+                        121 => matches!(kind, 2..=4),
+                        _ => matches!(kind, 1 | 2 | 5),
+                    };
+                    if !quick || compatible {
+                        options.retain(|(i, _)| *i != id);
+                        options.insert(0, (id, crate::tools::CARDS[id].2));
+                    }
+                }
+                options.truncate(6);
+                let boxes = dock_boxes(w, limit, options.len(), pointer.is_some());
+                for ((id, title), r) in options.iter().zip(boxes) {
+                    let a = Act::DropTool(*id);
+                    let on = pointer.is_some_and(|(x, y)| r.hit(x, y)) || self.hot == a;
+                    c.rounded(r, 10, if on { accent } else { 0xf7213047 });
+                    let compact = r.w < 94;
+                    if !compact {
+                        let icon = rect(r.x + 7, r.y + 5, 25, 25);
+                        if *id < crate::tools::CARDS.len() {
+                            crate::tools::icons::icon(c, *id, icon, WHITE)
+                        } else {
+                            c.text(
+                                match id {
+                                    200 => "◷",
+                                    201 => "▣",
+                                    202 => "★",
+                                    _ => "✎",
+                                },
+                                icon,
+                                17,
+                                WHITE,
+                                true,
+                                true,
+                            )
+                        }
+                    }
+                    let pad = if compact { 0 } else { 30 };
+                    c.text(
+                        title,
+                        rect(r.x + pad, r.y, r.w - pad, r.h),
+                        if r.w < 78 { 10 } else { 12 },
+                        WHITE,
+                        true,
+                        true,
+                    );
+                    self.hits.push((r, a))
+                }
+            }
+        }
+        if self.page == Page::Rack
+            && rack.smart_lane != 0
+            && !s.focused()
+            && self.motion.is_none()
+            && self.incoming.is_none()
+            && self.pull == 0.
+            && self.fan.is_none()
+            && self.rack_selection.is_empty()
+            && self.burst.is_empty()
+            && self.marquee.is_none()
+        {
+            let y = drag_limit(s, h) + 5;
+            let width = (w - 24).min(936);
+            let left = (w - width) / 2;
+            if y + 51 <= h {
+                let bg = rect(left, y, width, 51);
+                c.rounded(bg, 13, 0xf71c2d43);
+                c.text(
+                    ["", "今天的截图", "最近文件", "待处理", "我的收藏", "七天便签"][rack.smart_lane],
+                    rect(left + 10, y + 4, 92, 23),
+                    13,
+                    WHITE,
+                    true,
+                    true,
+                );
+                c.text(
+                    &format!("{} 项", self.lane.len()),
+                    rect(left + 10, y + 25, 92, 21),
+                    11,
+                    0xffc4d6e9,
+                    false,
+                    true,
+                );
+                let count = ((width - 158) / 124).max(1) as usize;
+                self.lane_offset = self.lane_offset.min(self.lane.len().saturating_sub(count));
+                if self.lane.is_empty() {
+                    c.text("暂无符合条件的内容", rect(left + 110, y, width - 130, 50), 13, WHITE, false, true)
+                }
+                for (j, i) in (self.lane_offset..self.lane.len()).take(count).enumerate() {
+                    let it = self.lane[i].clone();
+                    let a = Act::Lane(i);
+                    let r = rect(left + 127 + 124 * j as i32, y + 5, 119, 41);
+                    c.rounded(r, 9, if self.hot == a { accent } else { 0xff334963 });
+                    self.thumb(c, &it, rect(r.x + 5, r.y + 5, 31, 31), s);
+                    c.literal(
+                        it.label(s).lines().next().unwrap_or_default(),
+                        rect(r.x + 41, r.y, 74, r.h),
+                        12,
+                        WHITE,
+                        false,
+                        false,
+                    );
+                    self.hits.push((r, a));
+                }
+                for (d, x, label, enable) in [
+                    (-1, left + 101, "‹", self.lane_offset > 0),
+                    (1, left + width - 27, "›", self.lane_offset + count < self.lane.len()),
+                ] {
+                    if enable {
+                        let r = rect(x, y + 5, 24, 40);
+                        c.text(label, r, 19, WHITE, true, true);
+                        self.hits.push((r, Act::LaneStep(d)))
+                    }
+                }
+            }
+        }
         if let Some(text) = &self.flash {
             let r = rect(w / 2 - 114, h.min(230) - 43, 228, 33);
             c.rounded(r, 13, 0xf01a3045);
@@ -4221,7 +4535,8 @@ impl Ui {
                 (false, true) => PALE,
                 _ => 0xfff3f7fb,
             };
-            c.rounded(r, 12, bg);
+            c.rounded(r.shifted(0, 2), 15, if c.dark { 0xff122132 } else { 0xffe2eaf3 });
+            c.rounded(r, 15, bg);
             let x = r.x + 16;
             let tint = if active {
                 0xfffefefe
@@ -4275,7 +4590,7 @@ impl Ui {
                 } else if j == 0 && guide && !s.hover {
                     ("悬停大图当前关闭", "旧版的显示选择已保留。", "查看预览设置", Act::Guide)
                 } else if j == 0 && guide {
-                    ("欢迎使用晾衣架 5.0", "试试挂件、便签、查找与主题搭配。", "开始引导 →", Act::Tour(0))
+                    ("欢迎使用晾衣架 5.1", "试试键位直达、智能挂杆和图文便签。", "开始引导 →", Act::Tour(0))
                 } else if j == 0 {
                     ("本机工具箱", "图片、表格、代码与日常工具。", "打开工具箱", Act::Go(Page::Tools))
                 } else if !s.focused() && !self.recent_actions.is_empty() {
@@ -5983,6 +6298,11 @@ impl Ui {
         self.hits.clear();
         c.clear(0);
         if self.quick_find {
+            if let Some(panel) = self.launcher.take() {
+                panel.draw(c, s, self);
+                self.launcher = Some(panel);
+                return;
+            }
             c.card(rect(8, 8, 528, 346));
             button(
                 c,
@@ -5992,11 +6312,7 @@ impl Ui {
                 if self.searching {
                     ""
                 } else if self.query.is_empty() {
-                    if self.launcher.is_some() {
-                        "搜索工具、记录、#标签或算式"
-                    } else {
-                        "搜索文字、图片、文件…"
-                    }
+                    "搜索文字、图片、文件…"
                 } else {
                     &self.query
                 },
@@ -6004,10 +6320,6 @@ impl Ui {
                 self.hot,
             );
             button(c, &mut self.hits, Act::Close, rect(495, 16, 32, 36), "×", false, self.hot);
-            if let Some(panel) = &self.launcher {
-                panel.draw(c, s, &mut self.hits);
-                return;
-            }
             for i in self.index * 6..((self.index + 1) * 6).min(self.list.len()) {
                 let it = &self.list[i];
                 let r = rect(19, 60 + (i % 6) as i32 * 41, 507, 38);
@@ -6042,9 +6354,15 @@ impl Ui {
         let hot = self.hot;
         let active = if c.dark { 0xff92ceff } else { BLUE };
         c.card(rect(9 + shift, 9, 812 - shift, 549));
+        if s.glass {
+            c.frost(rect(9 + shift, 9, 812 - shift, 549))
+        }
         c.rounded(rect(10 + shift, 10, 167 - shift, 547), 12, 0xfff2f6fb);
         c.fill(rect(166, 10, 11, 547), 0xfff2f6fb);
         c.fill(rect(177, 11, 1, 545), 0xffe2eaf2);
+        if s.glass {
+            c.frost(rect(10 + shift, 10, 167 - shift, 547))
+        }
         // 主面板使用与 README 相同的高清原稿，避免系统按小图标尺寸选帧。
         if self.logo.is_none() {
             self.logo = Canvas::memory(include_bytes!("../assets/ClothesRack.png"), 160).ok();
@@ -6323,13 +6641,14 @@ impl Ui {
         } else if undo && self.comparison.is_none() && matches!(p, Page::Images | Page::Texts | Page::Search) {
             button(c, &mut self.hits, Act::Undo, rect(656, 29, 94, 34), "撤销", false, hot);
         } else if p == Page::Home {
-            button(c, &mut self.hits, Act::Launcher, rect(342, 28, 153, 37), "快捷启动   Ctrl+K", false, hot);
-            button(c, &mut self.hits, Act::HomeSetup, rect(502, 28, 87, 37), "自定义", false, hot);
-            let search = rect(597, 28, 155, 37);
+            button(c, &mut self.hits, Act::Launcher, rect(322, 28, 136, 37), "快捷启动  Ctrl+K", true, hot);
+            button(c, &mut self.hits, Act::QuickView(1), rect(465, 28, 90, 37), "键位直达", false, hot);
+            button(c, &mut self.hits, Act::QuickView(2), rect(562, 28, 77, 37), "剪贴板", false, hot);
+            button(c, &mut self.hits, Act::HomeSetup, rect(645, 28, 68, 37), "自定义", false, hot);
+            let search = rect(718, 28, 37, 37);
             c.rounded(search, 9, if hot == Act::Find { PALE } else { 0xfff3f7fb });
-            c.outline(rect(610, 39, 12, 12), true, 1.5, MUTED);
-            c.stroke(&[(621, 50), (626, 55)], 1.6, MUTED);
-            c.text("快速搜索", rect(635, 28, 105, 37), 13, MUTED, false, true);
+            c.outline(rect(728, 39, 12, 12), true, 1.5, MUTED);
+            c.stroke(&[(739, 50), (744, 55)], 1.6, MUTED);
             self.hits.push((search, Act::Find));
         }
         c.fill(rect(204, 83, 592, 1), HAIR);
@@ -6429,7 +6748,7 @@ impl Ui {
                 } else {
                     match tab {
                         1 => 28,
-                        0 => 65,
+                        0 => 58,
                         9 => 51,
                         2 => 51,
                         7 => 51,
@@ -6576,12 +6895,12 @@ impl Ui {
                     }
                     for (i, &(name, _)) in SHORTCUTS.iter().enumerate() {
                         let x = 205 + (i % 2) as i32 * 298;
-                        let y = 174 + (i / 2) as i32 * 23;
+                        let y = 173 + (i / 2) as i32 * 22;
                         let (key, mods) = s.hotkey(i);
                         let a = Act::Binding(i);
                         let bad = self.conflicts & (1 << i) != 0;
-                        let r = rect(x + 99, y, 161, 22);
-                        c.text(name, rect(x, y, 98, 22), 13, if bad { RED } else { INK }, false, false);
+                        let r = rect(x + 103, y, 156, 20);
+                        c.text(name, rect(x, y, 100, 20), 12, if bad { RED } else { INK }, false, false);
                         c.rounded(
                             r,
                             6,
@@ -6593,7 +6912,7 @@ impl Ui {
                                 0xfff0f5fa
                             },
                         );
-                        let label = key_label(key, mods);
+                        let label = if self.quiet & (1 << i) != 0 { "已让出".into() } else { key_label(key, mods) };
                         c.text(
                             &label,
                             r,
@@ -6611,7 +6930,7 @@ impl Ui {
                         self.hits.push((r, a));
                         if key != 0 {
                             let clear = Act::ClearKey(i);
-                            let b = rect(x + 261, y, 26, 22);
+                            let b = rect(x + 261, y, 26, 20);
                             c.text("×", b, 16, if hot == clear { RED } else { MUTED }, false, true);
                             self.hits.push((b, clear));
                             if hot == clear {
@@ -6628,7 +6947,7 @@ impl Ui {
                         39
                     } else {
                         match tab {
-                            0 => 55,
+                            0 => 39,
                             3 => 61,
                             8 => 40,
                             5 => 40,
@@ -6768,6 +7087,15 @@ impl Ui {
                 }
             }
             Page::Scenes => {
+                button(
+                    c,
+                    &mut self.hits,
+                    Act::Automate,
+                    rect(486, 29, 120, 35),
+                    if s.suspend_rules { "自动化已暂停" } else { "自动化设置" },
+                    false,
+                    hot,
+                );
                 button(c, &mut self.hits, Act::AddScene, rect(617, 29, 134, 35), "＋ 新建场景", true, hot);
                 c.text(
                     "切换场景会同时切换挂架和贴图组。图片篮子、文字信封在各场景间共享。",
@@ -6821,7 +7149,18 @@ impl Ui {
                         c.rounded(rect(button.x + 8 + j * 6, y + 13, 3, 3), 1, MUTED)
                     }
                     let (k, m) = scene.trigger_key;
-                    let detail = if k != 0 || !scene.foreground.is_empty() {
+                    let detail = if scene.clock_rule.is_some() || !scene.screen_rule.is_empty() {
+                        let hours = scene
+                            .clock_rule
+                            .map(|(a, b)| format!("{:02}:{:02} – {:02}:{:02}", a / 60, a % 60, b / 60, b % 60))
+                            .unwrap_or_default();
+                        format!(
+                            "{hours}  {}   {} {}",
+                            scene.foreground,
+                            if crate::lang::english() { "Priority" } else { "优先级" },
+                            scene.priority
+                        )
+                    } else if k != 0 || !scene.foreground.is_empty() {
                         let key = if k == 0 {
                             String::new()
                         } else if self.scene_conflicts & (1 << i) != 0 {
@@ -6842,7 +7181,48 @@ impl Ui {
                     self.hits.extend([(r, a), (button, menu)]);
                 }
                 if s.scenes.len() == 1 {
-                    c.text("可以为工作和个人事务分别建一个场景。", rect(205, 247, 580, 33), 14, MUTED, false, false);
+                    let r = rect(505, 139, 286, 88);
+                    c.rounded(r, 11, if hot == Act::AddScene { PALE } else { 0xfff6f9fc });
+                    c.outline(rect(526, 163, 36, 36), true, 1.5, BLUE);
+                    c.stroke(&[(535, 181), (553, 181)], 1.8, BLUE);
+                    c.stroke(&[(544, 172), (544, 190)], 1.8, BLUE);
+                    c.text("创建另一个场景", rect(578, 150, 198, 32), 15, INK, true, false);
+                    c.text("工作与生活分开整理", rect(578, 181, 200, 27), 12, MUTED, false, false);
+                    self.hits.push((r, Act::AddScene));
+                }
+                if s.scenes.len() <= 4 {
+                    let y = if s.scenes.len() <= 2 { 263 } else { 363 };
+                    c.text("当前场景", rect(207, y, 96, 27), 14, INK, true, false);
+                    c.literal(
+                        if crate::lang::english() && s.rack().name == "默认场景" {
+                            "Default scene"
+                        } else {
+                            &s.rack().name
+                        },
+                        rect(307, y, 450, 27),
+                        13,
+                        MUTED,
+                        false,
+                        false,
+                    );
+                    for (j, (item, title, detail)) in [
+                        (7, "智能挂杆", "自动列出常用内容"),
+                        (11, "设置工作区", "记住贴图和常用项目"),
+                        (12, "恢复工作区", "手动打开已保存的项目"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let a = Act::Workspace(item);
+                        let b = rect(205 + j as i32 * 199, y + 39, 188, 94);
+                        c.rounded(b, 12, if hot == a { PALE } else { 0xfff4f7fb });
+                        let ink = if c.dark { 0xff8fc7fb } else { BLUE };
+                        let icon = rect(b.x + 11, b.y + 13, 28, 28);
+                        crate::tools::icons::icon(c, [113, 115, 88][j], icon, ink);
+                        c.text(title, rect(b.x + 43, b.y + 12, 136, 31), 14, INK, true, false);
+                        c.text(detail, rect(b.x + 14, b.y + 49, 163, 29), 12, MUTED, false, false);
+                        self.hits.push((b, a));
+                    }
                 }
             }
             Page::Images if self.comparison.is_some() => self.compare_panel(c),

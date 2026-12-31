@@ -18,6 +18,8 @@ struct Mark {
     bold: bool,
     stroke: usize,
     turn: i32,
+    #[serde(default)]
+    group: u32,
     #[serde(skip)]
     image: Option<Rc<Canvas>>,
 }
@@ -211,6 +213,7 @@ struct Step {
     marks: Vec<Mark>,
     white: bool,
     selected: Option<usize>,
+    picked_marks: Vec<usize>,
     changed: bool,
     capture_region: Option<[i32; 4]>,
     show_pointer: bool,
@@ -370,7 +373,11 @@ pub struct Editor {
     region_drag: Option<(Area, i32, i32)>,
     mark_resize: Option<(i32, i32)>,
     selected: Option<usize>,
+    picked_marks: Vec<usize>,
     moving: Option<(usize, Mark)>,
+    companions: Vec<(usize, Mark)>,
+    band: Option<(i32, i32)>,
+    pub temporary_tool: Option<usize>,
     pub lens: bool,
     pub pick_only: bool,
     pub ruler: bool,
@@ -449,6 +456,10 @@ impl Editor {
             redo: vec![],
             selected: None,
             moving: None,
+            picked_marks: vec![],
+            companions: vec![],
+            band: None,
+            temporary_tool: None,
             lens: false,
             pick_only: false,
             ruler: false,
@@ -671,7 +682,7 @@ impl Editor {
             }
         } else if let Some(i) = self.selected {
             self.start = Some((0, 0));
-            self.moving = Some((i, self.marks[i].clone()));
+            self.start_moving(i);
             self.end((dx, dy))
         } else {
             self.adjust(dx, dy)
@@ -720,6 +731,7 @@ impl Editor {
             marks: self.marks.clone(),
             white: self.white,
             selected: self.selected,
+            picked_marks: self.picked_marks.clone(),
             changed: self.changed,
             capture_region: self.capture_region,
             show_pointer: self.show_pointer,
@@ -756,6 +768,9 @@ impl Editor {
         self.marks = v.marks;
         self.white = v.white;
         self.selected = v.selected.filter(|&i| i < self.marks.len());
+        self.picked_marks = v.picked_marks;
+        self.companions.clear();
+        self.band = None;
         self.capture_region = v.capture_region;
         self.show_pointer = v.show_pointer;
         self.changed = v.changed;
@@ -820,6 +835,7 @@ impl Editor {
         }
         self.remember();
         self.area = Area::default();
+        self.picked_marks.clear();
         self.marks.clear();
         self.tool = 0;
         self.white = false;
@@ -829,12 +845,197 @@ impl Editor {
         self.flash = "重新框选    Ctrl+Z 恢复上次选区    Esc 退出".into();
         true
     }
+
+    /// 多选只保存成员下标。编组编号随标注和历史快照保存，框选和对齐不改变底图。
+    fn members(&self) -> Vec<usize> {
+        let Some(i) = self.selected.filter(|i| *i < self.marks.len()) else { return vec![] };
+        let group = self.marks[i].group;
+        self.marks
+            .iter()
+            .enumerate()
+            .filter_map(|(j, m)| {
+                (i == j || group != 0 && group == m.group || self.picked_marks.contains(&j)).then_some(j)
+            })
+            .collect()
+    }
+    pub fn multi(&self) -> bool {
+        self.members().len() > 1
+    }
+    pub fn begin_pick(&mut self, pos: (i32, i32)) {
+        self.finish_line();
+        self.tool = 0;
+        self.start = Some(pos);
+        self.band = Some(pos);
+        self.guide = true;
+    }
+    fn finish_pick(&mut self, from: (i32, i32), to: (i32, i32)) {
+        let r = Area::between(from, to);
+        let mut picked_marks = self.members();
+        if r.w < 4 && r.h < 4 {
+            if let Some(i) = self.marks.iter().rposition(|m| m.contains(to.0, to.1)) {
+                let group = self.marks[i].group;
+                let remove = picked_marks.contains(&i);
+                for (n, m) in self.marks.iter().enumerate() {
+                    if n == i || group != 0 && group == m.group {
+                        if remove {
+                            picked_marks.retain(|&j| j != n)
+                        } else if !picked_marks.contains(&n) {
+                            picked_marks.push(n)
+                        }
+                    }
+                }
+            }
+        } else {
+            picked_marks.clear();
+            let mut groups = std::collections::HashSet::new();
+            for (i, m) in self.marks.iter().enumerate() {
+                let b = m.bounds();
+                if b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h {
+                    picked_marks.push(i);
+                    if m.group != 0 {
+                        groups.insert(m.group);
+                    }
+                }
+            }
+            for (i, m) in self.marks.iter().enumerate() {
+                if groups.contains(&m.group) && !picked_marks.contains(&i) {
+                    picked_marks.push(i)
+                }
+            }
+        }
+        picked_marks.sort_unstable();
+        self.selected = picked_marks.last().copied();
+        self.picked_marks = picked_marks;
+        self.flash = if self.multi() {
+            format!("已选 {} 项 · 右键对齐，Ctrl+G 编组", self.picked_marks.len())
+        } else {
+            String::new()
+        };
+    }
+    /// 保持组内相对顺序。上下移遇到顶端或底端时不越过同组选中项。
+    pub fn layers(&mut self, op: usize) {
+        let indices = self.members();
+        if indices.is_empty() || self.busy() {
+            return;
+        }
+        let mut active = vec![false; self.marks.len()];
+        for &i in &indices {
+            active[i] = true
+        }
+        if op < 4 {
+            let mut order: Vec<_> = (0..self.marks.len()).collect();
+            match op {
+                0 => {
+                    for j in (1..order.len()).rev() {
+                        if active[order[j - 1]] && !active[order[j]] {
+                            order.swap(j - 1, j)
+                        }
+                    }
+                }
+                1 => {
+                    for j in 1..order.len() {
+                        if !active[order[j - 1]] && active[order[j]] {
+                            order.swap(j - 1, j)
+                        }
+                    }
+                }
+                _ => order.sort_by_key(|&i| active[i] ^ (op == 3)),
+            }
+            if order.iter().copied().eq(0..order.len()) {
+                return;
+            }
+            self.remember();
+            self.picked_marks = order.iter().enumerate().filter_map(|(i, &j)| active[j].then_some(i)).collect();
+            self.selected = self.picked_marks.last().copied();
+            let mut marks: Vec<_> = std::mem::take(&mut self.marks).into_iter().map(Some).collect();
+            self.marks = order.into_iter().map(|j| marks[j].take().unwrap()).collect();
+        } else if op == 4 || op == 5 {
+            if indices.len() < 2 && op == 4 {
+                return;
+            }
+            let group = if op == 5 {
+                0
+            } else {
+                let used: std::collections::HashSet<_> = self.marks.iter().map(|m| m.group).collect();
+                (1..=self.marks.len() as u32 + 1).find(|v| !used.contains(v)).unwrap()
+            };
+            self.remember();
+            for &i in &indices {
+                self.marks[i].group = group
+            }
+            self.picked_marks.clear();
+            self.flash = if group == 0 { "已取消编组" } else { "已编组 · 可整体拖动" }.into();
+        } else if indices.len() > 1 && matches!(op, 6..=11) {
+            let bounds = indices.iter().map(|&i| self.marks[i].bounds()).collect::<Vec<_>>();
+            let (l, t) = (bounds.iter().map(|b| b.x).min().unwrap(), bounds.iter().map(|b| b.y).min().unwrap());
+            let (r, bottom) =
+                (bounds.iter().map(|b| b.x + b.w).max().unwrap(), bounds.iter().map(|b| b.y + b.h).max().unwrap());
+            self.remember();
+            for (&i, b) in indices.iter().zip(bounds) {
+                let (dx, dy) = match op {
+                    6 => (l - b.x, 0),
+                    7 => (r - b.w - b.x, 0),
+                    8 => (0, t - b.y),
+                    9 => (0, bottom - b.h - b.y),
+                    10 => ((l + r - b.w) / 2 - b.x, 0),
+                    _ => (0, (t + bottom - b.h) / 2 - b.y),
+                };
+                for (x, y) in &mut self.marks[i].points {
+                    *x += dx;
+                    *y += dy
+                }
+            }
+        }
+        self.guide = true;
+    }
+    fn start_moving(&mut self, i: usize) {
+        self.moving = Some((i, self.marks[i].clone()));
+        self.companions = self.members().into_iter().filter(|&v| v != i).map(|v| (v, self.marks[v].clone())).collect()
+    }
+    /// 保存当前画笔的外观，不把图像、文字或选区写进配置。
+    pub fn style_preset(&self) -> (u32, i32, usize, bool) {
+        if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
+            (m.ink, m.size.clamp(1, 48), m.stroke, m.bold)
+        } else {
+            (self.ink(), self.size, self.stroke, self.bold)
+        }
+    }
+    pub fn apply_preset(&mut self, (ink, size, stroke, bold): (u32, i32, usize, bool)) {
+        let target = self.selected.map_or(self.tool, |i| self.marks[i].kind);
+        let size = match target {
+            15 => size.clamp(9, 48),
+            17 | 18 => size.clamp(2, 8),
+            19 => size.clamp(1, 9),
+            _ => size.clamp(1, 48),
+        };
+        if let Some(i) = self.selected {
+            self.remember();
+            let m = &mut self.marks[i];
+            m.ink = ink;
+            m.size = size;
+            m.stroke = stroke;
+            m.bold = bold;
+        }
+        self.custom = Some(ink);
+        self.stroke = stroke;
+        self.bold = bold;
+        self.size = size;
+        if let Some(v) = self.widths.get_mut(target) {
+            *v = size
+        }
+        if target == 15 {
+            self.badge_size = size
+        }
+    }
     pub fn select_at(&mut self, point: (i32, i32)) -> bool {
         if self.busy() || self.pending.is_some() {
             return false;
         }
         if let Some(i) = self.marks.iter().rposition(|m| m.contains(point.0, point.1)) {
             self.tool = 0;
+            if !self.members().contains(&i) {
+                self.picked_marks.clear()
+            }
             self.selected = Some(i);
             self.guide = true;
             return true;
@@ -902,15 +1103,19 @@ impl Editor {
         self.custom.unwrap_or(COLORS[self.color])
     }
     pub fn remove_selected(&mut self) -> bool {
-        if let Some(i) = self.selected {
+        if self.selected.is_some() {
             self.remember();
+            for i in self.members().into_iter().rev() {
+                self.marks.remove(i);
+            }
+            self.picked_marks.clear();
             self.selected = None;
-            self.marks.remove(i);
             return true;
         }
         false
     }
     pub fn deselect(&mut self) -> bool {
+        self.picked_marks.clear();
         self.finish_line() || self.selected.take().is_some()
     }
     pub fn rotate_label(&mut self) {
@@ -939,6 +1144,7 @@ impl Editor {
             bold: self.bold,
             stroke: self.stroke,
             turn: 0,
+            group: 0,
             image: Some(Rc::new(img)),
         });
         self.tool = 0;
@@ -968,6 +1174,7 @@ impl Editor {
                 bold: false,
                 stroke: 0,
                 turn: 0,
+                group: 0,
                 image: None,
             });
         }
@@ -995,6 +1202,7 @@ impl Editor {
         }
         self.parts.push(self.export()?);
         self.area = Area::default();
+        self.picked_marks.clear();
         self.marks.clear();
         self.undo.clear();
         self.redo.clear();
@@ -1043,6 +1251,7 @@ impl Editor {
         self.pristine = None;
         self.area = next.area;
         self.parts.clear();
+        self.picked_marks.clear();
         self.marks.clear();
         self.undo.clear();
         self.redo.clear();
@@ -1079,6 +1288,8 @@ impl Editor {
     pub fn duplicate(&mut self) {
         let Some(i) = self.selected else { return };
         let mut copy = self.marks[i].clone();
+        copy.group = 0;
+        self.picked_marks.clear();
         if copy.kind == 15 {
             copy.label = self.next_step().to_string()
         }
@@ -1182,6 +1393,10 @@ impl Editor {
     }
     pub fn cancel_drag(&mut self) {
         self.tool_drag = None;
+        self.band = None;
+        for (i, m) in self.companions.drain(..) {
+            self.marks[i] = m
+        }
         if let Some((r, _, _)) = self.region_drag.take() {
             self.area = r
         }
@@ -1202,9 +1417,13 @@ impl Editor {
         if !self.pick_only {
             self.lens = false;
         }
+        let old_members = self.members();
+        self.picked_marks.clear();
         let old_selected = self.selected.take();
         if self.tool == 0 {
-            if let Some(i) = old_selected.filter(|&i| matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14 | 16..=19)) {
+            if let Some(i) = old_selected
+                .filter(|&i| old_members.len() <= 1 && matches!(self.marks[i].kind, 1 | 2 | 8 | 9 | 14 | 16..=19))
+            {
                 let b = self.marks[i].bounds();
                 if let Some(side) = Self::edge(b, pos) {
                     self.selected = Some(i);
@@ -1231,8 +1450,11 @@ impl Editor {
                     return;
                 }
                 self.start = Some(pos);
-                self.moving = Some((i, self.marks[i].clone()));
                 self.selected = Some(i);
+                if old_members.contains(&i) {
+                    self.picked_marks = old_members;
+                }
+                self.start_moving(i);
                 return;
             }
         }
@@ -1257,6 +1479,7 @@ impl Editor {
                 bold: self.bold,
                 stroke: self.stroke,
                 turn: 0,
+                group: 0,
                 image: None,
             });
             if m.points.last() != Some(&pos) {
@@ -1285,6 +1508,7 @@ impl Editor {
             bold: self.bold,
             stroke: self.stroke,
             turn: 0,
+            group: 0,
             image: None,
         });
         if matches!(self.tool, 7 | 15) {
@@ -1293,6 +1517,10 @@ impl Editor {
     }
     pub fn drag(&mut self, (x, y): (i32, i32)) {
         let Some(a) = self.start else { return };
+        if self.band.is_some() {
+            self.band = Some((x, y));
+            return;
+        }
         if let Some((old, sx, sy)) = self.region_drag {
             let b = self.bounds();
             self.area = match (sx, sy) {
@@ -1313,11 +1541,20 @@ impl Editor {
                 self.marks[*i].points = vec![(r.x, r.y), (r.x + r.w, r.y + r.h)];
                 return;
             }
-            let b = original.bounds();
+            let mut b = original.bounds();
+            for (_, other) in &self.companions {
+                let a = other.bounds();
+                let (l, t) = (b.x.min(a.x), b.y.min(a.y));
+                b = rect(l, t, (b.x + b.w).max(a.x + a.w) - l, (b.y + b.h).max(a.y + a.h) - t);
+            }
             let r = self.bounds();
             let dx = (x - a.0).clamp((r.x - b.x).min(0), (r.x + r.w - b.x - b.w).max(0));
             let dy = (y - a.1).clamp((r.y - b.y).min(0), (r.y + r.h - b.y - b.h).max(0));
-            self.marks[*i].points = original.points.iter().map(|&(px, py)| (px + dx, py + dy)).collect();
+            for (i, mark) in std::iter::once((*i, original)).chain(self.companions.iter().map(|(i, m)| (*i, m))) {
+                for (pt, &(ox, oy)) in self.marks[i].points.iter_mut().zip(&mark.points) {
+                    *pt = (ox + dx, oy + dy);
+                }
+            }
             return;
         }
         if let Some(m) = &mut self.pending {
@@ -1336,6 +1573,11 @@ impl Editor {
     }
     pub fn end(&mut self, p: (i32, i32)) {
         let Some(origin) = self.start else { return };
+        if self.band.take().is_some() {
+            self.start = None;
+            self.finish_pick(origin, p);
+            return;
+        }
         self.drag(p);
         if let Some((before, _, _)) = self.region_drag.take() {
             let after = self.area;
@@ -1351,9 +1593,17 @@ impl Editor {
         self.mark_resize = None;
         if let Some((i, old)) = self.moving.take() {
             if self.marks[i].points != old.points {
-                let new = std::mem::replace(&mut self.marks[i], old);
+                let mut all = std::mem::take(&mut self.companions);
+                all.push((i, old));
+                for (i, m) in &mut all {
+                    std::mem::swap(&mut self.marks[*i], m)
+                }
                 self.remember();
-                self.marks[i] = new;
+                for (i, m) in all {
+                    self.marks[i] = m
+                }
+            } else {
+                self.companions.clear()
             }
             self.start = None;
             return;
@@ -1419,6 +1669,7 @@ impl Editor {
                 bold: false,
                 stroke: 0,
                 turn: 0,
+                group: 0,
                 image: None,
             };
             m.draw(target);
@@ -1542,6 +1793,7 @@ impl Editor {
         }
         if mode == 14 && !self.editing {
             self.remember();
+            self.picked_marks.clear();
             self.marks.clear();
             self.white = false;
             self.selected = None;
@@ -1760,10 +2012,18 @@ impl Editor {
             } else {
                 None
             };
+        if let (Some(a), Some(b)) = (self.start, self.band) {
+            let band = Area::between(a, b);
+            c.fill(band, 0x262470db);
+            c.outline(band, false, 1., BLUE);
+        }
         if let Some(i) = self.selected.filter(|_| self.guide && !self.busy() && !self.previewing()) {
+            for j in self.members().into_iter().filter(|&j| j != i) {
+                c.outline(self.marks[j].bounds().inset(-3), false, 1., BLUE);
+            }
             let m = &self.marks[i];
             c.outline(m.bounds().inset(-3), false, 1., BLUE);
-            if self.tool == 0 && matches!(m.kind, 1 | 2 | 8 | 9 | 14 | 16..=19) {
+            if self.tool == 0 && !self.multi() && matches!(m.kind, 1 | 2 | 8 | 9 | 14 | 16..=19) {
                 handles(c, m.bounds())
             }
         }
@@ -1899,10 +2159,13 @@ impl Editor {
         if self.editing && order.contains(&21) {
             order.retain(|&id| id != 29)
         }
+        if let Some(temp) = self.temporary_tool.filter(|&t| !order.contains(&t) && t < BAR_NAMES.len()) {
+            order.insert(order.iter().position(|&i| i == 7).unwrap_or(1).min(order.len()), temp);
+        }
         while order.len() > cap {
             if let Some(i) = order
                 .iter()
-                .rposition(|&id| (13..30).contains(&id) || id == 31)
+                .rposition(|&id| Some(id) != self.temporary_tool && ((13..30).contains(&id) || id == 31))
                 .or_else(|| order.iter().position(|id| *id == 32))
             {
                 order.remove(i);
@@ -3059,6 +3322,44 @@ mod tests {
         ed.save_style(&mut s);
         assert_eq!(s.badge_size, 20);
     }
+
+    #[test]
+    fn group_layer_order_and_cancel_preserve_geometry() {
+        let _rt = Runtime::start().unwrap();
+        let mut ed = Editor::new(Canvas::new(600, 400).unwrap(), true);
+        for n in 0..3 {
+            ed.choose(1);
+            ed.recolor(n as usize);
+            ed.begin((60 + n * 110, 50 + n * 30), String::new());
+            ed.end((140 + n * 110, 120 + n * 30));
+        }
+        ed.choose(0);
+        ed.begin_pick((20, 25));
+        ed.end((265, 165));
+        assert_eq!(ed.members(), [0, 1]);
+        ed.layers(6);
+        assert_eq!(ed.marks[0].bounds().x, ed.marks[1].bounds().x);
+        ed.undo();
+        assert_eq!(ed.marks[1].bounds().x, 170);
+        ed.layers(4);
+        ed.layers(2);
+        assert_eq!(ed.members(), [1, 2]);
+        assert_eq!(ed.marks[0].ink, COLORS[2]);
+        ed.begin((80, 80), String::new());
+        ed.drag((96, 94));
+        ed.cancel_drag();
+        assert_eq!(ed.marks[2].bounds().x, 170);
+        ed.begin((80, 80), String::new());
+        ed.end((96, 94));
+        assert_eq!(ed.marks[1].bounds().x, 76);
+        assert_eq!(ed.marks[2].bounds().x, 186);
+        ed.undo();
+        assert_eq!(ed.marks[2].bounds().x, 170);
+        ed.layers(5);
+        assert!(!ed.multi());
+        ed.remove_selected();
+        assert_eq!(ed.marks.len(), 2);
+    }
     #[test]
     fn widths_are_independent_and_editable() {
         let _rt = Runtime::start().unwrap();
@@ -3132,11 +3433,11 @@ mod tests {
     fn window_and_bounds() {
         let _rt = Runtime::start().unwrap();
         let mut ed = Editor::new(Canvas::new(640, 400).unwrap(), false);
-        let picked = rect(10, 20, 100, 200);
-        ed.candidates = vec![picked, ed.bounds()];
+        let picked_marks = rect(10, 20, 100, 200);
+        ed.candidates = vec![picked_marks, ed.bounds()];
         ed.begin((44, 55), String::new());
         ed.end((44, 55));
-        assert_eq!(ed.area, picked);
+        assert_eq!(ed.area, picked_marks);
         ed.adjust(-200, -400);
         assert_eq!(ed.area, rect(0, 0, 100, 200));
         ed.nudge(1000, 600, true, false, false);

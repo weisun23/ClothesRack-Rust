@@ -77,6 +77,7 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 | `--record-test` | 离屏合成窗口、MP4 与 GIF 编解码、多段时间轴、遮挡、封面、裁剪、便签和冻结对照，需要 Windows 媒体组件。不采集真实桌面及音频设备 |
 | `--workspace-test` | 主题包与搭配、场景往返、附注和分组、搜索、工具结果挂回、ZIP 校对、引导、操作历史、文件悬停与系统 PDF 翻页，使用合成样本 |
 | `--note-test` | 原生随手记窗口拖动与八向缩放、长文滚动、单击编辑、换杆、临时草稿、写入失败保护和窗口资源回收。复制行为另用 `--color-test` 在隔离剪贴板中核对 |
+| `--desktop-test` | 合成记录验证三种快捷面板、键位撤销、屏幕角与时段规则、真实 OLE 投放、图文便签、工作区、标注编组与横向长图。随 `./build.ps1 -Verify` 单独启动 |
 | `--scene-test` | 在新进程首次打开场景名称输入框，核对焦点、取消、关闭、空白名称和连续新建。分别用 `-WindowStyle Hidden` 和 `-WindowStyle Normal` 启动 |
 | `--panel-test` | 侧边预览、保留规则、面板切换和窗口坐标 |
 | `--ocr-test` | 多图校对、跨页来源、文字定位、译稿失败保护、覆盖和检索，需要本机中文 OCR 语言包 |
@@ -90,6 +91,12 @@ Get-Content -Path "$($dir.FullName)/check-*/results.txt"
 | `--rollback-test` | **会联网**。从同一公开仓库读取 4.7.2，模拟中断后续传并核对 Windows 签名状态、摘要及版本，不执行安装与降级 |
 
 可在临时工作目录中将第二个参数换成旧版**合成**配置的绝对路径，以验证配置读取与导入。请勿提交真实的导出文件。更多测试结果和边界见[验收记录](docs/验收.md)。
+
+### 5.1 桌面可选验收
+
+- 若本机启用 Windows Search 并已索引快捷方式，设置环境变量 `RACK_CHECK_CATALOG=1` 后运行 `cargo test --locked --bin ClothesRack windows_catalog_probe_if_requested`。校验开始菜单、非空结果、包含与排除目录，不输出命中的文件名。
+- 语音验收需本机已安装中文桌面听写引擎。在独立测试目录中放置名为「双句.wav」的合成 PCM WAV，包含两句间有停顿的普通话，其中一句含「开会」。把 `CLOTHESRACK_TEST_WAV` 指向此文件的绝对路径，在同目录的空子目录下运行 `ClothesRack.exe --verify --desktop-test`。不提供样本时跳过听写，不调用麦克风。
+- 发布前只选用内容已核对的合成画面。转写、文件中转等界面可能显示本机路径，不要把整个验收目录提交或上传。
 
 ## 主题贡献
 

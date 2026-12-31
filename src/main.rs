@@ -49,6 +49,8 @@ const INFO: usize = 3;
 const FILES: usize = 4;
 const LATER: usize = 5;
 const SEARCH: usize = 6;
+const LOCAL_SEARCH: usize = 41;
+const AWAKE: usize = 42;
 const OCR: usize = 18;
 const PREVIEW: usize = 19;
 const SHOT: usize = 20;
@@ -106,6 +108,19 @@ fn command_id(args: &[std::ffi::OsString]) -> Option<usize> {
     COMMANDS.iter().position(|&s| s == cmd)
 }
 
+/// 静态右键入口仅传一个本机路径，不接受动作编号或程序参数。已有实例只在消息泵中显示操作选择。
+fn explorer_path(args: &[std::ffi::OsString]) -> io::Result<Option<String>> {
+    if args.first().is_none_or(|a| a != "--explorer") {
+        return Ok(None);
+    }
+    let [_, file] = args else { return Err(io::Error::other("请从资源管理器选择一个文件或目录")) };
+    let value = file
+        .to_str()
+        .filter(|v| v.len() <= 32767 && !v.contains(['\0', '\n', '\r', '"']))
+        .ok_or_else(|| io::Error::other("不支持此文件名"))?;
+    files::local_entry(Path::new(value))?;
+    Ok(Some(value.into()))
+}
 fn main() {
     if let Err(e) = run() {
         if std::env::args().any(|s| s == "--verify") {
@@ -125,6 +140,7 @@ fn run() -> io::Result<()> {
             }
             return result;
         }
+        let incoming = explorer_path(&args[1..])?;
         let portable = records::portable(&std::env::current_exe()?, args.iter().any(|a| a == "--portable"));
         let root = records::root(portable)?;
         let mut mutex = String::from("Local\\ClothesRack.Rust.Preview.2");
@@ -141,6 +157,9 @@ fn run() -> io::Result<()> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let other = FindWindowW(PANEL_CLASS, wide(&title).as_ptr());
             if !other.is_null() {
+                if let Some(p) = incoming {
+                    return forward_path(other, &p);
+                }
                 PostMessageW(other, TOOL_MSG, command_id(&args[1..]).unwrap_or(0), 0);
             }
             return Ok(());
@@ -218,7 +237,11 @@ fn run() -> io::Result<()> {
         {
             app.recover_draft()?
         }
-        if app.ed.is_none() && !args.iter().any(|x| x == "--background") {
+        if let Some(file) = incoming {
+            if let Err(e) = app.explorer_menu(file) {
+                app.report(&e)
+            }
+        } else if app.ed.is_none() && !args.iter().any(|x| x == "--background") {
             app.command(command_id(&args[1..]).unwrap_or(0))?
         }
         loop {
@@ -231,6 +254,9 @@ fn run() -> io::Result<()> {
                 },
                 Err(e) => app.report(&e),
             }
+        }
+        if app.awake.is_some() {
+            app.set_awake(0, None)?;
         }
         app.remember_window();
         // 最近工具只记录编号，正常退出时合并提交，避免每次切换工具重写整个资料库。
@@ -542,6 +568,7 @@ struct App {
     /// 工具箱只在第一次打开时分配，独立于托盘和截图面板的生命周期。
     toolbox: Option<tools::Toolbox>,
     recorder: Option<record::Panel>,
+    record_area: Option<(Area, Area)>,
     overlay: Option<demo::Overlay>,
     stickies: Vec<sticky::Window>,
     /// 随手记由主消息循环分发，草稿不进入配置、备份或日志。
@@ -629,6 +656,19 @@ struct App {
     ambient_start: Option<Instant>,
     note_due: u64,
     last_app: HWND,
+    app_cache: Option<(Instant, Vec<Item>)>,
+    // 仅在绑定集合改变时才释放并重新注册场景直达键。
+    registered_keys: Vec<u8>,
+    /// 配置或匹配条件改变时才重新做场景决策，不定时抢回用户手选场景。
+    last_trigger: Option<(usize, usize)>,
+    corner: Option<(usize, Instant)>,
+    last_screen_check: Instant,
+    connected_screens: Vec<String>,
+    rule_events: std::collections::VecDeque<String>,
+    /// 用户显式请求的一次性防休眠，进程退出自动失效，不修改电源计划。
+    awake: Option<(Instant, Option<u32>)>,
+    quiet_app: HWND,
+    full_screen: bool,
     presentation_pins: Vec<HWND>,
     share_ignore: bool,
     capture_source: String,
@@ -753,6 +793,7 @@ impl App {
             season_minute: 0,
             toolbox: None,
             recorder: None,
+            record_area: None,
             overlay: None,
             stickies: vec![],
             composer: None,
@@ -838,6 +879,16 @@ impl App {
             smart_tick: Instant::now(),
             ambient_start: None,
             last_app: null_mut(),
+            app_cache: None,
+            registered_keys: Vec::new(),
+            last_trigger: None,
+            corner: None,
+            last_screen_check: Instant::now(),
+            connected_screens: Vec::new(),
+            rule_events: Default::default(),
+            awake: None,
+            quiet_app: null_mut(),
+            full_screen: false,
             presentation_pins: Vec::new(),
             share_ignore: false,
             capture_source: String::new(),
@@ -879,6 +930,54 @@ impl App {
             }
         }
     }
+    fn register_keys(&mut self) {
+        if std::env::args_os().nth(1).is_some_and(|s| s == "--verify") {
+            return;
+        }
+        unsafe {
+            // 5 到 7 是长截图期间临时使用的按键。全局入口从 8 起独立注册。
+            // 释放上一场景的组合键，常规快捷键优先。
+            for k in self.registered_keys.drain(..) {
+                UnregisterHotKey(self.h, 300 + k as i32);
+            }
+            self.ui.conflicts = 0;
+            for i in 0..SHORTCUTS.len() {
+                UnregisterHotKey(self.h, i as i32 + 8);
+            }
+            if self.s.shortcuts && !self.s.presenting {
+                for i in 0..SHORTCUTS.len() {
+                    let (key, mods) = self.s.hotkey(i);
+                    if self.ui.quiet & (1 << i) == 0
+                        && key != 0
+                        && (key > 254
+                            || mods > 15
+                            || RegisterHotKey(self.h, i as i32 + 8, mods | MOD_NOREPEAT, key) == 0)
+                    {
+                        self.ui.conflicts |= 1 << i;
+                        records::log(&self.root, &format!("全局快捷键注册失败 入口={i} 错误={}", GetLastError()));
+                    }
+                }
+            }
+            for id in 40..48 {
+                UnregisterHotKey(self.h, id);
+            }
+            self.ui.scene_conflicts = 0;
+            if self.s.shortcuts && !self.s.presenting {
+                for (i, scene) in self.s.scenes.iter().enumerate() {
+                    let (key, mods) = scene.trigger_key;
+                    if self.ui.quiet & organize::QUIET_SCENE == 0
+                        && key != 0
+                        && RegisterHotKey(self.h, 40 + i as i32, mods | MOD_NOREPEAT, key) == 0
+                    {
+                        self.ui.scene_conflicts |= 1 << i;
+                        records::log(&self.root, &format!("场景快捷键冲突 编号={i}"));
+                    }
+                }
+            }
+            self.ui.conflict = self.ui.conflicts != 0;
+            self.sync_bindings();
+        }
+    }
     fn sync(&mut self) {
         if self.s.expire_secret == 0 || self.s.presenting || self.s.focused() || self.s.clip_pause_until != 0 {
             self.timer(EXPIRE_CLIP, 0);
@@ -896,38 +995,7 @@ impl App {
                 false
             });
             self.ui.startup_disabled = startup::disabled();
-            // 5 到 7 是长截图期间临时使用的按键。全局入口从 8 起独立注册。
-            self.ui.conflicts = 0;
-            for i in 0..SHORTCUTS.len() {
-                UnregisterHotKey(self.h, i as i32 + 8);
-            }
-            if self.s.shortcuts && !self.s.presenting {
-                for i in 0..SHORTCUTS.len() {
-                    let (key, mods) = self.s.hotkey(i);
-                    if key != 0
-                        && (key > 254
-                            || mods > 15
-                            || RegisterHotKey(self.h, i as i32 + 8, mods | MOD_NOREPEAT, key) == 0)
-                    {
-                        self.ui.conflicts |= 1 << i;
-                        records::log(&self.root, &format!("全局快捷键注册失败 入口={i} 错误={}", GetLastError()));
-                    }
-                }
-            }
-            for id in 40..48 {
-                UnregisterHotKey(self.h, id);
-            }
-            self.ui.scene_conflicts = 0;
-            if self.s.shortcuts && !self.s.presenting {
-                for (i, scene) in self.s.scenes.iter().enumerate() {
-                    let (key, mods) = scene.trigger_key;
-                    if key != 0 && RegisterHotKey(self.h, 40 + i as i32, mods | MOD_NOREPEAT, key) == 0 {
-                        self.ui.scene_conflicts |= 1 << i;
-                        records::log(&self.root, &format!("场景快捷键冲突 编号={i}"));
-                    }
-                }
-            }
-            self.ui.conflict = self.ui.conflicts != 0;
+            self.register_keys();
             RemoveClipboardFormatListener(self.h);
             self.read_cancelled = true;
             self.notified = GetClipboardSequenceNumber();
@@ -991,6 +1059,9 @@ impl App {
             self.flash("剪贴板暂时无法写入，请重试");
             return;
         }
+        if self.ui.quiet & organize::QUIET_NOTIFY != 0 {
+            return;
+        }
         let enabled = if image { self.s.image_feedback } else { self.s.text_feedback };
         if enabled {
             self.flash(if image { "已复制图片" } else { "已复制文字" })
@@ -998,6 +1069,15 @@ impl App {
     }
     fn save(&mut self) -> io::Result<()> {
         self.s.prune_labels();
+        let removed = self
+            .registered_keys
+            .iter()
+            .any(|k| matches!(self.s.rack().bindings.get(k), None | Some(launcher::Binding::Empty)));
+        if !self.s.origins.is_empty() {
+            let live: std::collections::HashSet<_> =
+                self.s.images.iter().chain(self.s.texts.iter().map(|n| &n.id)).collect();
+            self.s.origins.retain(|k, _| self.s.clip_source && live.contains(k));
+        }
         if self.s.annotations.is_empty() {
             self.note_due = 0;
         }
@@ -1012,6 +1092,9 @@ impl App {
             self.invalidate_undo();
             self.ui.refresh(&self.s);
             return Err(e);
+        }
+        if removed {
+            self.sync_bindings()
         }
         self.recent_changed = false;
         if !self.stickies.is_empty() || !self.s.stickies.is_empty() {
@@ -1080,6 +1163,45 @@ impl App {
             return Ok(());
         }
         saved.rack_mut().basket_target = s.rack().basket_target;
+        // 整理历史只回退资料。场景偏好与键位按当前设置保留，已经删除的图文不再被快捷键引用。
+        for old in &mut saved.scenes {
+            if let Some(live) = s.scenes.iter().find(|v| v.id == old.id) {
+                old.workspace.clone_from(&live.workspace);
+                old.tool_dock.clone_from(&live.tool_dock);
+                old.smart_lane = live.smart_lane;
+                old.clock_rule = live.clock_rule;
+                old.screen_rule.clone_from(&live.screen_rule);
+                old.priority = live.priority;
+                old.key_prefix = live.key_prefix;
+                // 删除会把引用的键位设为空。只在对应记录随本步恢复时找回原绑定，保留后来改绑的键位。
+                use launcher::Binding;
+                let keys = std::mem::replace(&mut old.bindings, live.bindings.clone());
+                let mut styles = std::mem::replace(&mut old.key_style, live.key_style.clone());
+                for (key, binding) in &mut old.bindings {
+                    let (restore, target) = match (&*binding, keys.get(key)) {
+                        (Binding::Empty, Some(Binding::Item(it))) => (true, it),
+                        (Binding::Item(it), _) => (false, it),
+                        _ => continue,
+                    };
+                    let (present, recovered) = match target {
+                        Item::Note(id) => {
+                            (s.texts.iter().any(|n| n.id == *id), saved.texts.iter().any(|n| n.id == *id))
+                        }
+                        Item::Image(path) => (s.images.contains(path), saved.images.contains(path)),
+                        _ => continue,
+                    };
+                    if restore && !present && recovered {
+                        *binding = Binding::Item(target.clone());
+                        if let Some(style) = styles.remove(key) {
+                            old.key_style.insert(*key, style);
+                        }
+                    } else if !restore && present && !recovered {
+                        *binding = Binding::Empty;
+                        old.key_style.remove(key);
+                    }
+                }
+            }
+        }
         std::mem::swap(&mut saved.scenes, &mut s.scenes);
         std::mem::swap(&mut saved.images, &mut s.images);
         std::mem::swap(&mut saved.image_added, &mut s.image_added);
@@ -1113,6 +1235,7 @@ impl App {
         self.ui.hot = Act::None;
         self.refresh_history();
         self.change()?;
+        self.sync_bindings();
         self.flash(if redo { "已重做" } else { "已撤销" });
         records::log(
             &self.root,
@@ -1315,6 +1438,7 @@ impl App {
             self.ui.page = Page::Hidden;
             self.ui.quick_find = false;
             self.ui.launcher = None;
+            self.timer(LOCAL_SEARCH, 0);
         }
         self.pin_batch = None;
         self.timer(PIN_BATCH, 0);
@@ -1335,6 +1459,7 @@ impl App {
         }
         self.stop_capture();
         self.drop_strip = None;
+        self.ui.incoming = None;
         self.drag_entered = None;
         transfer::target(Page::Hidden, 0, 1., 0, 0, self.s.spacing(), false);
         release_mouse();
@@ -1367,6 +1492,7 @@ impl App {
         self.ui.hits.clear();
         self.ui.list.clear();
         self.ui.requests.clear();
+        self.ui.lane.clear();
         self.discard_thumbs = self.decoding.is_some();
         self.ui.visible_images.clear();
         self.ui.unreadable.clear();
@@ -1399,7 +1525,7 @@ impl App {
         self.timer(HOVER, 0);
         self.timer(PICKED, 0);
         self.timer(SNAP, 0);
-        self.timer(CACHE, 10000);
+        self.timer(CACHE, self.s.idle_secs * 1000);
         self.timer(PULSE, if self.s.presenting { 0 } else { 85 });
         if self.ui.thumbs > 6_000_000 {
             self.ui.clear_thumbs();
@@ -1472,9 +1598,15 @@ impl App {
                 self.slide = Some(Instant::now());
             }
         } else if self.ui.quick_find {
-            self.dpi = k.min(screen.w as f32 / 544.).min(screen.h as f32 / 362.);
-            let (w, h) = ((544. * self.dpi).ceil() as i32, (362. * self.dpi).ceil() as i32);
+            let (width, height) = self.ui.launcher.as_ref().map_or((544, 362), |p| p.size(&self.s));
+            self.dpi = k.min(screen.w as f32 / width as f32).min(screen.h as f32 / height as f32);
+            let (w, h) = ((width as f32 * self.dpi).ceil() as i32, (height as f32 * self.dpi).ceil() as i32);
             self.area = rect(screen.x + (screen.w - w) / 2, screen.y + (screen.h - h) / 3, w, h);
+            if self.s.clip_near && self.ui.launcher.as_ref().is_some_and(|p| p.mode == 2) {
+                let (x, y) = cursor();
+                self.area.x = (x + 12).clamp(screen.x, screen.x + (screen.w - w).max(0));
+                self.area.y = (y + 16).clamp(screen.y, screen.y + (screen.h - h).max(0));
+            }
         } else {
             let zoom = if self.s.panel_zoom == 0 { 1. } else { self.s.panel_zoom as f32 / 100. };
             (self.area, self.dpi) = panel_layout(screen, k * zoom, saved, self.s.folded);
@@ -1769,18 +1901,12 @@ impl App {
                     self.ui.hits.clear();
                     c.clear(0);
                     let side = a.h > a.w;
+                    let (full_w, full_h) = s.size();
                     if self.scroll_collapsed {
                         let w = (a.w as f32 / self.dpi) as i32;
                         c.card(rect(6, 6, w - 12, 72));
                         self.ui.hits.push((rect(10, 7, w - 20, 27), Act::ScrollDrag));
-                        c.text(
-                            &format!("长截图   {} × {}", selection.w, s.height()),
-                            rect(12, 7, w - 24, 27),
-                            13,
-                            INK,
-                            true,
-                            true,
-                        );
+                        c.text(&format!("长截图   {full_w} × {full_h}"), rect(12, 7, w - 24, 27), 13, INK, true, true);
                         for (i, (action, label)) in [
                             (Act::Collapse, "展开"),
                             (Act::Pause, if s.paused { "继续" } else { "暂停" }),
@@ -1930,9 +2056,21 @@ impl App {
                         } else {
                             "长截图"
                         };
-                        c.text(title, rect(left + 13, 13, 61, 31), 14, INK, true, false);
+                        if s.at_start() {
+                            desk::button(
+                                c,
+                                &mut self.ui.hits,
+                                Act::ScrollDirection,
+                                rect(left + 11, 14, 57, 30),
+                                ["向下 ▾", "向上 ▾", "向右 ▾", "向左 ▾"][s.direction],
+                                false,
+                                self.ui.hot,
+                            );
+                        } else {
+                            c.text(title, rect(left + 13, 13, 61, 31), 14, INK, true, false)
+                        }
                         c.text(
-                            &format!("{} × {} px", selection.w, s.height()),
+                            &format!("{full_w} × {full_h} px"),
                             rect(left + 65, 13, 92, 31),
                             12,
                             paint::MUTED,
@@ -1948,17 +2086,26 @@ impl App {
                         let image = if s.manual.is_some() { s.join_preview(size)? } else { s.preview(size)? };
                         let dst = slot.fit(image.w, image.h);
                         c.blit(&image, dst);
-                        if s.manual.is_some() {
+                        if s.manual.is_some() && s.horizontal() {
+                            for y in [dst.y - 5, dst.y + dst.h] {
+                                c.fill(rect(dst.x + dst.w / 2, y, 2, 5), paint::BLUE)
+                            }
+                        } else if s.manual.is_some() {
                             let mid = dst.y + dst.h / 2;
                             for x in [dst.x - 5, dst.x + dst.w] {
                                 c.fill(rect(x, mid, 5, 2), paint::BLUE)
                             }
                         } else if !s.stopped {
-                            let vh = (dst.h * selection.h / s.height() as i32).max(2);
-                            c.outline(rect(dst.x - 1, dst.y + dst.h - vh - 1, dst.w + 2, vh + 2), false, 2., color);
+                            let vh = (dst.h * selection.h / full_h as i32).max(2);
+                            let vw = (dst.w * selection.w / full_w as i32).max(2);
+                            let (dx, dy) = if s.reverse() { (0, 0) } else { (dst.w - vw, dst.h - vh) };
+                            c.outline(rect(dst.x + dx - 1, dst.y + dy - 1, vw + 2, vh + 2), false, 2., color);
                         }
-                        let remaining = format!("上次接缝 {} px · 请向上回滚", s.height());
-                        let manual = s.manual.map(|dy| format!("下移 {dy} px · 拖动预览调整"));
+                        let remaining =
+                            format!("接缝 {} px · 向{}回滚", s.height(), ["上", "下", "左", "右"][s.direction]);
+                        let manual = s
+                            .manual
+                            .map(|dy| format!("{}移 {dy} px · 拖动微调", ["下", "上", "右", "左"][s.direction]));
                         let mut text = if let Some(text) = manual.as_deref() {
                             text
                         } else if s.unmatched && !s.stopped && s.status.starts_with("未对齐") {
@@ -2046,6 +2193,8 @@ impl App {
                 || self.ui.file_progress.is_some()
             {
                 Page::Hidden
+            } else if self.ui.launcher.as_ref().is_some_and(|p| p.mode == 1) {
+                Page::Home
             } else {
                 page
             },
@@ -2056,6 +2205,10 @@ impl App {
             self.s.spacing(),
             false,
         );
+        let deck = self.ui.launcher.as_ref().is_some_and(|p| p.mode == 1);
+        if page == Page::Rack || deck {
+            transfer::actions(self.s.drop_text, &self.ui.hits, self.dpi, deck)
+        }
         if self.decoding.is_none() && !self.ui.requests.is_empty() {
             self.discard_thumbs = false;
             let paths = std::mem::take(&mut self.ui.requests);
@@ -2064,7 +2217,14 @@ impl App {
                     .into_iter()
                     .map(|(path, file)| {
                         // Shell 扩展取文件图标也可能访问磁盘，避免阻塞挂架动画。
-                        let decoded = if file {
+                        let decoded = if let Some(cover) = path.strip_prefix("note-cover:") {
+                            files::local_entry(Path::new(cover)).and_then(|_| decode_image(cover.to_owned(), 220)).map(
+                                |mut t| {
+                                    t.path = path.clone();
+                                    t
+                                },
+                            )
+                        } else if file {
                             Canvas::file_icon(&path).map(|c| Thumb {
                                 path: path.clone(),
                                 width: c.w,
@@ -2277,6 +2437,9 @@ impl App {
         }
         self.drop_strip = area;
         transfer::target(Page::Hidden, 0, 1., 0, 0, self.s.spacing(), area.is_some());
+        if area.is_some() {
+            transfer::actions(self.s.drop_text, &Vec::new(), self.dpi, false)
+        }
         Ok(())
     }
     fn pulse(&mut self) -> io::Result<()> {
@@ -2298,6 +2461,7 @@ impl App {
                 }
             }
         }
+        self.check_quiet();
         self.check_organize()?;
         if self.s.presenting {
             return Ok(());
@@ -2363,6 +2527,10 @@ impl App {
             return Ok(());
         }
         if self.ui.page == Page::Hidden {
+            if self.corner_tick(x, y, down)? || self.ui.quiet & organize::QUIET_EDGE != 0 {
+                self.edge = None;
+                return self.probe_edge(None);
+            }
             if !left_button && (!self.s.trigger || self.s.focused()) {
                 self.trigger_blocked = false;
                 self.edge = None;
@@ -2473,6 +2641,10 @@ impl App {
             return Ok(());
         }
         let inside = self.area.hit(x, y);
+        if first && !inside && self.ui.launcher.as_ref().is_some_and(|p| !p.pinned && p.held.is_none()) {
+            self.close();
+            return Ok(());
+        }
         let in_pin = self.pins.iter().any(|p| unsafe { IsWindowVisible(p.hwnd) != 0 } && pos(p.hwnd).hit(x, y));
         let keep_open = self.ui.stay_open || self.ui.file_progress.is_some();
         if !keep_open && !inside && !in_pin && first && self.s.outside && self.ui.page == Page::Rack {
@@ -2546,6 +2718,21 @@ impl App {
         {
             return Ok(());
         }
+        if self.ui.launcher.as_ref().is_some_and(|p| p.mode == 1) {
+            let a = hit(&self.ui.hits, (pt.x as f32 / self.dpi) as i32, (pt.y as f32 / self.dpi) as i32);
+            if let Act::DeckKey(k) = a {
+                let item = match data {
+                    transfer::Content::Files(mut paths) if paths.len() == 1 => Item::from_file(paths.remove(0)),
+                    transfer::Content::Url(url) => Item::Link(url),
+                    _ => {
+                        self.flash("每个键位请放入一个项目");
+                        return Ok(());
+                    }
+                };
+                return self.bind(k, launcher::Binding::Item(item));
+            }
+            return Ok(());
+        }
         let (row, slot) = match self.ui.page {
             Page::Rack => {
                 let Some((row, x)) = self.drop_point(pt.x, pt.y) else { return Ok(()) };
@@ -2556,6 +2743,7 @@ impl App {
         };
         match data {
             transfer::Content::Files(paths) => self.add_paths(paths, row, slot),
+            transfer::Content::Text(text) => self.drop_note(text, row, slot, false),
             transfer::Content::Url(url) => {
                 let item = Item::Link(url);
                 let row = if self.ui.page == Page::Rack { row } else { self.s.route(&item, "").unwrap_or(row) };
@@ -2689,7 +2877,10 @@ impl App {
             self.discard_thumbs = true;
         }
         self.ui.remove_thumb(&file);
-        let source = if auto && !external && self.s.rack().rods.iter().any(|r| r.rule.contains("app:")) {
+        let source = if auto
+            && !external
+            && (self.s.clip_source || self.s.rack().rods.iter().any(|r| r.rule.contains("app:")))
+        {
             clipboard_app()
         } else if !auto {
             self.capture_source.clone()
@@ -2697,6 +2888,9 @@ impl App {
             String::new()
         };
         let hang = self.s.collect_from(file.clone(), !external, self.s.auto_hang && !self.s.focused(), &source);
+        if self.s.clip_source && !source.is_empty() {
+            self.s.origins.insert(file.clone(), source);
+        }
         self.ui.remember_selection();
         if let Err(error) = self.save() {
             if !external {
@@ -2720,17 +2914,18 @@ impl App {
                 } else {
                     "已保存截图，剪贴板写入失败"
                 })
-            } else if self.s.shot_preview && !self.s.focused() {
+            } else if self.s.shot_preview && !self.s.focused() && self.ui.quiet & organize::QUIET_NOTIFY == 0 {
                 if let Err(e) = self.show_shot(&img, &file, None) {
                     records::log(&self.root, &format!("截图预览失败 {e}"))
                 }
-            } else if self.s.image_feedback && !hang {
+            } else if self.s.image_feedback && !hang && self.ui.quiet & organize::QUIET_NOTIFY == 0 {
                 self.flash("已保存并复制截图")
             }
         }
         if hang
             && self.composer.is_none()
             && !self.s.focused()
+            && self.ui.quiet & (organize::QUIET_NOTIFY | organize::QUIET_EDGE) == 0
             && (external || !auto || self.s.image_feedback)
             && matches!(self.ui.page, Page::Hidden | Page::Rack)
         {
@@ -2927,11 +3122,14 @@ impl App {
                         self.s.texts[0].category = launcher::category(&self.s.texts[0].content).into()
                     }
                     let item = Item::Note(id);
-                    let app = if self.s.rack().rods.iter().any(|r| r.rule.contains("app:")) {
+                    let app = if self.s.clip_source || self.s.rack().rods.iter().any(|r| r.rule.contains("app:")) {
                         clipboard_app()
                     } else {
                         String::new()
                     };
+                    if self.s.clip_source && !app.is_empty() {
+                        self.s.origins.insert(item.path().into(), app.clone());
+                    }
                     if self.s.rack().locate(&item).is_none() {
                         if let Some(row) = self.s.route(&item, &app) {
                             self.s.rack_mut().place(item, row, usize::MAX);
@@ -2940,7 +3138,7 @@ impl App {
                     self.invalidate_undo();
                     self.ui.remember_selection();
                     self.change()?;
-                    if self.s.text_feedback {
+                    if self.s.text_feedback && self.ui.quiet & organize::QUIET_NOTIFY == 0 {
                         self.flash("文字已收进信封")
                     }
                 }
@@ -3970,7 +4168,9 @@ impl App {
             &[sep, (63, &key("快速搜索", 19), false), (7, "图片篮子", false), (8, "文字信封", false)],
         );
         let quick = key("常用文字", 16);
+        let history = key("剪贴板浮窗", 26);
         let mut clipboard = vec![
+            (171, history.as_str(), false),
             (60, quick.as_str(), false),
             (61, "转为纯文本", false),
             (77, "编辑当前剪贴板", false),
@@ -4014,7 +4214,8 @@ impl App {
             }
         }
         group("添加与整理", &organize)?;
-        let mut scenes = vec![(14, "管理工作场景", false), sep];
+        let deck = key("键位直达", 25);
+        let mut scenes = vec![(14, "管理工作场景", false), (170, deck.as_str(), false), sep];
         scenes.extend(
             self.s.scenes.iter().enumerate().map(|(i, scene)| (100 + i as u32, scene.name.as_str(), self.s.scene == i)),
         );
@@ -4022,6 +4223,8 @@ impl App {
         append_commands(root, &[sep]);
         let mut focus = vec![
             (85, "演示模式 · 隐藏挂架和贴图", false),
+            (172, "临时防休眠…", self.awake.is_some()),
+            (173, "提醒与待办", false),
             sep,
             (80, "专注 15 分钟", false),
             (81, "专注 60 分钟", false),
@@ -4117,6 +4320,10 @@ impl App {
             78 => return self.capture(78),
             79 => return self.open_project(),
             67 => Act::Launcher,
+            170 => Act::QuickView(1),
+            171 => Act::QuickView(2),
+            172 => return self.awake_menu(),
+            173 => return self.agenda(),
             80..=83 => return self.set_focus_duration(a - 79),
             86 => Act::FileClips,
             87 => return self.open_recorder(false),
@@ -4875,6 +5082,11 @@ impl App {
             return Ok(());
         }
         match a {
+            Act::Launch(i) => return self.result_menu(i),
+            Act::Lane(i) => return self.lane_action(i, true),
+            Act::Go(Page::Home) if self.ui.page == Page::Rack => return self.right(Act::Scene(self.s.scene)),
+            Act::DropTool(_) => return self.configure_dock(),
+            Act::DeckKey(k) => return self.binding_menu(k),
             Act::Theme(i) if i < MATERIALS.len() => return self.theme_options(i),
             Act::Card(r, i) | Act::Clip(r, i) | Act::Remove(r, i) => {
                 let Some(it) = self.s.rack().rods.get(r).and_then(|v| v.items.get(i)).cloned() else { return Ok(()) };
@@ -4895,10 +5107,17 @@ impl App {
                         (4, "按前台应用切换…", !self.s.scenes[i].foreground.is_empty()),
                         (5, "独立记住外观、预览和常用工具", self.s.scenes[i].view.is_some()),
                         (6, "场景截图目录…", !self.s.scenes[i].capture_folder.is_empty()),
+                        (7, "智能挂杆…", self.s.scenes[i].smart_lane != 0),
+                        (8, "按时间段切换…", self.s.scenes[i].clock_rule.is_some()),
+                        (9, "接入显示器时切换…", !self.s.scenes[i].screen_rule.is_empty()),
+                        (10, "规则优先级…", self.s.scenes[i].priority > 0),
+                        (11, "设置工作区…", false),
+                        (12, "恢复工作区", false),
                         (2, "删除此场景", false),
                     ],
                 ) {
                     k @ 3..=6 => return self.scene_config(i, k),
+                    k @ 7..=12 => return self.workspace_menu(i, k),
                     1 => {
                         if let Some(v) =
                             input("场景名称", &self.s.scenes[i].name, false).filter(|s| !s.trim().is_empty())
@@ -5036,7 +5255,22 @@ impl App {
                 continue;
             }
             match act {
-                Act::Appearance => self.s.appearance = defaults.appearance,
+                Act::Appearance => {
+                    self.s.appearance = defaults.appearance;
+                    self.s.glass = false;
+                }
+                Act::Resources => self.s.idle_secs = defaults.idle_secs,
+                Act::Automate => {
+                    self.s.silenced.clear();
+                    self.s.suspend_rules = false;
+                    self.s.corners = [0; 4];
+                    self.s.corner_skip.clear();
+                    self.s.corner_ms = defaults.corner_ms;
+                    self.s.quiet_fullscreen = false;
+                    self.ui.quiet = 0;
+                    self.quiet_app = null_mut();
+                }
+                Act::QuickView(1) => self.s.deck_key = (0, 0),
                 Act::Language => self.s.language = 0,
                 Act::HomeSetup => self.s.home_actions = defaults.home_actions,
                 Act::Separator => self.s.merge_separator.clone_from(&defaults.merge_separator),
@@ -5116,6 +5350,22 @@ impl App {
             self.s.recent_colors.clear();
         }
         if reset_all {
+            self.s.local_index = false;
+            self.s.suggest_apps = false;
+            self.s.recent_apps.clear();
+            self.s.index_skip.clear();
+            self.s.index_roots.clear();
+            self.s.origins.clear();
+            self.s.clip_source = false;
+            self.s.drop_text = false;
+            self.s.drop_bar = true;
+            self.s.clip_near = false;
+            self.s.clip_horizontal = false;
+            for scene in &mut self.s.scenes {
+                scene.key_prefix = 0;
+                scene.clock_rule = None;
+                scene.screen_rule.clear();
+            }
             self.s.folded = false;
             self.s.panel_zoom = 0;
             self.s.minimal_rack = false;
@@ -5174,6 +5424,155 @@ impl App {
             "已恢复默认"
         });
         Ok(())
+    }
+    /// 仅显示对当前文件有意义的操作。入口不会以命令行执行选中文件。
+    fn explorer_menu(&mut self, path: String) -> io::Result<()> {
+        if self.captured
+            || self.s.presenting
+            || self.recorder.as_ref().is_some_and(record::Panel::active)
+            || self.file_job.is_some()
+            || self.down.is_some()
+            || self.composer.is_some()
+        {
+            self.flash("请先结束当前操作，再从右键菜单打开");
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        if !startup::explorer(&exe, None)? {
+            return Err(io::Error::other("请先在偏好设置中启用资源管理器右键"));
+        }
+        let meta = files::local_entry(Path::new(&path))?;
+        let item = Item::from_file(path.clone());
+        let mut choices: Vec<(u32, &str, bool)> =
+            vec![(1, "挂到晾衣架", false), (113, "加入文件中转站", false), (6, "复制完整路径", false)];
+        if matches!(item, Item::Image(_)) {
+            choices.extend([
+                (201, "贴到桌面", false),
+                (83, "压缩图片…", false),
+                (2, "转换格式…", false),
+                (3, "识别文字…", false),
+            ])
+        }
+        choices.extend([(109, "压缩打包…", false), (79, "批量重命名…", false)]);
+        if meta.is_file() {
+            choices.push((128, "局域网发送…", false))
+        }
+        choices.retain(|(id, _, _)| !self.s.explorer_hide.contains(id));
+        let label = Path::new(&path).file_name().unwrap_or_default().to_string_lossy();
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            AppendMenuW(menu, MF_DISABLED, 0, wide(&format!("晾衣架   ·   {}", label.replace('&', "&&"))).as_ptr());
+        }
+        append_commands(menu, &choices);
+        match show_menu(self.h, menu) {
+            0 => Ok(()),
+            1 => self.mount_result(item),
+            6 => {
+                let ok = copy_text(self.h, &path);
+                self.notice_copy(ok, false);
+                Ok(())
+            }
+            id => self.dock_items(id as usize, vec![item]),
+        }
+    }
+
+    fn explorer_options(&mut self) -> io::Result<()> {
+        let exe = std::env::current_exe()?;
+        if std::env::args_os().nth(1).is_some_and(|s| s == "--verify")
+            || records::portable(&exe, std::env::args_os().any(|a| a == "--portable"))
+        {
+            return Err(io::Error::other("请在安装版中配置资源管理器菜单"));
+        }
+        let enabled = startup::explorer(&exe, None)?;
+        let mut menu = vec![(500, "显示「晾衣架…」右键菜单", enabled), (0, "", false)];
+        for (id, title) in [
+            (113, "文件中转"),
+            (6, "复制完整路径"),
+            (201, "固定贴图"),
+            (83, "压缩图片"),
+            (2, "转换格式"),
+            (3, "识别文字"),
+            (109, "压缩打包"),
+            (79, "批量重命名"),
+            (128, "局域网发送"),
+        ] {
+            menu.push((id, title, !self.s.explorer_hide.contains(&id)));
+        }
+        match popup(self.h, &menu) {
+            0 => return Ok(()),
+            500 => {
+                if !enabled && !confirm("在当前 Windows 用户的文件和文件夹右键菜单添加「晾衣架…」？Windows 11 可能需点「显示更多选项」。可随时在此关闭。"){return Ok(())}
+                let on = startup::explorer(&exe, Some(!enabled))?;
+                records::log(&self.root, &format!("资源管理器菜单 启用={on}"));
+                self.flash(if on { "已添加右键菜单" } else { "已移除右键菜单" });
+            }
+            id => {
+                if !self.s.explorer_hide.remove(&id) {
+                    self.s.explorer_hide.insert(id);
+                }
+                self.save()?
+            }
+        }
+        self.paint()
+    }
+    /// 进程内存包括系统的共享页面。各功能只统计可确定的缓冲区字节，不把估计当成实际进程占用。
+    fn resources_menu(&mut self) -> io::Result<()> {
+        let items = self.pins.iter().map(|p| p.memory_pixels() * 4).sum::<usize>();
+        let panels = self.frame.iter().map(|s| s.pixels().len() * 4).sum::<usize>();
+        let tools = self.toolbox.iter().chain(&self.detached).map(|t| t.pixel_bytes()).sum::<usize>();
+        let (ram, private) = verify::memory();
+        let lines = [
+            format!("工作集 {:.1} MiB   ·   私有提交 {:.1} MiB", ram as f32 / 1024., private as f32 / 1024.),
+            format!(
+                "缩略图 {:.1} MiB   ·   贴图像素 {:.1} MiB",
+                self.ui.thumbs as f32 / 1048576.,
+                items as f32 / 1048576.
+            ),
+            format!("面板画布 {:.1} MiB   ·   工具画布 {:.1} MiB", panels as f32 / 1048576., tools as f32 / 1048576.),
+        ];
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        for line in &lines {
+            unsafe {
+                AppendMenuW(menu, MF_DISABLED, 0, wide(line).as_ptr());
+            }
+        }
+        append_commands(
+            menu,
+            &[
+                (0, "", false),
+                (1, "收起后 2 秒释放缩略图", self.s.idle_secs == 2),
+                (2, "收起后 10 秒释放缩略图", self.s.idle_secs == 10),
+                (3, "收起后 60 秒释放缩略图", self.s.idle_secs == 60),
+                (4, "立即释放空闲缓存", false),
+                (5, "详细运行诊断…", false),
+            ],
+        );
+        match show_menu(self.h, menu) {
+            n @ 1..=3 => {
+                self.s.idle_secs = [2, 10, 60][n as usize - 1];
+                self.change()?
+            }
+            4 => {
+                self.clear_idle();
+                self.flash("空闲缓存已释放，保留编辑和资料");
+                self.paint()?
+            }
+            5 => return self.action(Act::Diagnostics),
+            _ => (),
+        }
+        Ok(())
+    }
+    fn clear_idle(&mut self) {
+        self.ui.clear_thumbs();
+        self.ui.image_info.clear();
+        self.ui.lane.clear();
+        self.app_cache = None;
     }
     /// 诊断只输出固定字段和统计信息，避免导出个人路径、窗口名称和剪贴板内容。
     fn diagnostics(&self) -> String {
@@ -5942,6 +6341,20 @@ impl App {
             }
             Act::Launcher => return self.launcher(),
             Act::Launch(i) => return self.launch_entry(i),
+            Act::QuickView(i) => return self.quick_view(i),
+            Act::Automate => return self.automate(),
+            Act::Workspace(op) => return self.workspace_menu(self.s.scene, op),
+            Act::Explorer => return self.explorer_options(),
+            Act::Resources => return self.resources_menu(),
+            Act::Lane(i) => return self.lane_action(i, false),
+            Act::LaneStep(d) => {
+                self.ui.lane_offset =
+                    self.ui.lane_offset.saturating_add_signed(d as isize).min(self.ui.lane.len().saturating_sub(1));
+                return self.paint();
+            }
+            Act::DeckKey(k) => return self.use_binding(k),
+            Act::QuickFilter(i) => return self.quick_filter(i),
+            Act::DropTool(i) if tools::DOCK_TOOLS.contains(&i) => return self.direct_tool(i),
             Act::Minimize => unsafe {
                 ShowWindow(self.h, SW_MINIMIZE);
             },
@@ -6512,10 +6925,16 @@ impl App {
                         (1, "浅色", self.s.appearance == 0),
                         (2, "深色", self.s.appearance == 1),
                         (3, "跟随系统", self.s.appearance == 2),
+                        (0, "", false),
+                        (4, "面板磨砂配色", self.s.glass),
                     ],
                 );
                 if n > 0 {
-                    self.s.appearance = n as usize - 1;
+                    if n == 4 {
+                        self.s.glass = !self.s.glass
+                    } else {
+                        self.s.appearance = n as usize - 1
+                    }
                     self.invalidate_undo();
                     self.change()?;
                     for pin in &mut self.pins {
@@ -6967,7 +7386,12 @@ impl App {
             Act::Query => {
                 if self.search_field.is_none() {
                     let k = self.dpi;
-                    let (mut sx, sy, width) = if self.ui.quick_find {
+                    let (mut sx, sy, width) = if let Some(panel) = self.ui.launcher.as_ref() {
+                        if panel.mode == 1 {
+                            return Ok(());
+                        }
+                        (63., 76., panel.size(&self.s).0 as f32 - 102.)
+                    } else if self.ui.quick_find {
                         (27., 22., 450.)
                     } else {
                         match p {
@@ -7489,6 +7913,9 @@ impl App {
         topmost(self.h, false)?;
         self.paint()?;
         show(self.h, true);
+        if self.ui.launcher.is_some() {
+            self.timer(LOCAL_SEARCH, 60)
+        }
         self.action(Act::Query)
     }
     fn end_search(&mut self) {
@@ -7530,6 +7957,9 @@ impl App {
             self.ui.anchor_item = None;
             self.ui.pending_selection.clear();
             self.ui.refresh(&self.s);
+            if self.ui.launcher.is_some() {
+                self.timer(LOCAL_SEARCH, 60)
+            }
             self.paint()?
         }
         if unsafe { GetFocus() } != field {
@@ -8228,6 +8658,8 @@ impl App {
             19 => self.action(Act::Find)?,
             20 => self.open_tools()?,
             21 => self.launcher()?,
+            25 => self.quick_view(1)?,
+            26 => self.quick_view(2)?,
             22 => self.flow_menu()?,
             23 => self.open_recorder(false)?,
             24 => {
@@ -8562,6 +8994,36 @@ impl App {
                 (30, "识别二维码\tQ", false),
             ],
         );
+        if pin.gif.is_none() && pin.document.is_none() && !pin.mini {
+            append_commands(
+                menu,
+                &[(31, if pin.text_active() { "退出选字    Y" } else { "直接选字    Y" }, pin.text_active())],
+            );
+            if pin.words.is_some() {
+                append_commands(menu, &[(32, "复制为表格", false)]);
+                if let Some(text) = pin.selected_words() {
+                    append_commands(
+                        menu,
+                        &[
+                            (33, "复制选中文字    Ctrl+C", false),
+                            (34, "翻译选中文字…", false),
+                            (35, "在晾衣架中搜索", false),
+                        ],
+                    );
+                    if model::web(text.trim()) {
+                        append_commands(menu, &[(36, "复制网址", false)])
+                    }
+                    if desk::color_value(text.trim()).is_some() {
+                        append_commands(menu, &[(36, "复制颜色值", false)])
+                    }
+                    if text.chars().filter(char::is_ascii_digit).count() >= 7
+                        && text.chars().all(|c| c.is_ascii_digit() || " -+()".contains(c))
+                    {
+                        append_commands(menu, &[(36, "复制电话号码", false)])
+                    }
+                }
+            }
+        }
         if pin.label.is_some() {
             append_commands(menu, &[(2, "复制原文\tCtrl+Shift+C", false)])
         }
@@ -8656,6 +9118,8 @@ impl App {
                 28 => Act::Tool(7),
                 29 => Act::LockPosition,
                 30 => Act::Qr,
+                31 => Act::Ocr,
+                n @ 32..=36 => Act::Tool(n as usize),
                 _ => Act::None,
             };
         }
@@ -8663,6 +9127,42 @@ impl App {
             && !matches!(a, Act::None | Act::Hide | Act::Close | Act::Destroy | Act::Tool(3 | 4))
         {
             return self.original_preview(i, a);
+        }
+        if a == Act::Ocr {
+            if !self.pins[i].text_active() && self.pins.iter().any(|p| p.scanning.is_some()) {
+                self.flash("已有贴图在识别，请稍候");
+                return Ok(());
+            }
+            self.pins[i].scan_words()?;
+            records::log(&self.root, &format!("贴图选字 开启={}", self.pins[i].text_active()));
+            return Ok(());
+        }
+        if let Act::Tool(n @ 32..=36) = a {
+            let p = &self.pins[i];
+            let Some(text) = (if n == 32 { p.words.as_ref().map(|v| v.text.clone()) } else { p.selected_words() })
+            else {
+                return Ok(());
+            };
+            if n == 34 {
+                return self.send_text(121, text, None);
+            }
+            if n == 35 {
+                self.open(Page::Search)?;
+                self.ui.query = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                self.ui.refresh(&self.s);
+                return self.paint();
+            }
+            let out = if n == 36
+                && text.chars().filter(char::is_ascii_digit).count() >= 7
+                && text.chars().all(|c| c.is_ascii_digit() || " +-()".contains(c))
+            {
+                text.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect()
+            } else {
+                text
+            };
+            let ok = copy_text(self.h, &out);
+            self.notice_copy(ok, false);
+            return Ok(());
         }
         let pin = &mut self.pins[i];
         let was_preview = pin.preview;
@@ -9085,6 +9585,66 @@ impl App {
         self.close();
         Ok(())
     }
+
+    fn mark_styles(&mut self) -> io::Result<()> {
+        let mut menu = vec![(1, "保存当前标注样式…", false), (2, "移除样式…", false)];
+        menu.extend(
+            self.s.mark_presets.iter().enumerate().map(|(i, (title, _))| (10 + i as u32, title.as_str(), false)),
+        );
+        let Some(ed) = &mut self.ed else { return Ok(()) };
+        match popup(self.h, &menu) {
+            1 => {
+                let Some(name) = input("输入样式名称", "", false) else { return Ok(()) };
+                let name = name.trim();
+                if name.is_empty() || name.chars().count() > 24 {
+                    return Err(io::Error::other("样式名称应为 1 至 24 个字"));
+                }
+                let style = ed.style_preset();
+                if let Some(old) = self.s.mark_presets.iter_mut().find(|v| v.0 == name) {
+                    if !confirm("同名样式已存在，确定替换？") {
+                        return Ok(());
+                    }
+                    old.1 = style
+                } else {
+                    if self.s.mark_presets.len() >= 12 {
+                        return Err(io::Error::other("最多保存 12 种样式"));
+                    }
+                    self.s.mark_presets.push((name.into(), style))
+                }
+            }
+            2 => {
+                if self.s.mark_presets.is_empty() {
+                    self.flash("还没有保存过样式");
+                    return Ok(());
+                }
+                let n = content_menu(self.h, &menu[2..]);
+                if n < 10 {
+                    return Ok(());
+                }
+                self.s.mark_presets.remove(n as usize - 10);
+            }
+            n if n >= 10 => {
+                ed.apply_preset(self.s.mark_presets[n as usize - 10].1);
+                return self.paint();
+            }
+            _ => return Ok(()),
+        }
+        self.save()?;
+        records::log(&self.root, &format!("更新常用标注样式 数量={}", self.s.mark_presets.len()));
+        self.paint()
+    }
+    fn editor_help(&mut self) -> io::Result<()> {
+        let body=lang::label("拖动框选截图，滚轮切换吸附范围，Tab 切换整窗。\nC 复制颜色，Shift+C 复制 RGB，Q 扫码，Y 提字，Shift+Y 转表格。\nL 滚动长截图，首帧可选方向。F7 暂停，F8 完成。\n\n选择工具下 Ctrl+单击多选，Ctrl+拖动框选整批标注。\nCtrl+G 编组，Ctrl+Shift+G 取消编组，右键对齐。\nCtrl+[ / ] 上下移动图层，加 Shift 移到最底部或最顶部。\n使用画笔等工具可直接在已有标注上绘制。\nCtrl+D 复制选中标注，Ctrl+Z 撤销，Ctrl+Y 重做。\nCtrl+Shift+E 保存可编辑工程，F3 贴图，Esc 返回。");
+        unsafe {
+            MessageBoxW(
+                self.h,
+                wide(&body).as_ptr(),
+                wide(&lang::label("截图快捷键")).as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        self.paint()
+    }
     /// 一个入口处理双击和右键属性，不触发截图完成。
     fn mark_menu(&mut self, double: bool) -> io::Result<()> {
         let text = self.ed.as_ref().and_then(Editor::selected_text).is_some();
@@ -9096,7 +9656,32 @@ impl App {
         if text {
             opts.extend([(5, "修改文字", false), (6, "旋转文字", false)])
         }
+        opts.extend([
+            (0, "", false),
+            (10, "上移一层    Ctrl+]", false),
+            (11, "下移一层    Ctrl+[", false),
+            (12, "置于顶层    Ctrl+Shift+]", false),
+            (13, "置于底层    Ctrl+Shift+[", false),
+            (26, "常用标注样式…", false),
+        ]);
+        if self.ed.as_ref().is_some_and(Editor::multi) {
+            opts.extend([
+                (14, "编组    Ctrl+G", false),
+                (15, "取消编组    Ctrl+Shift+G", false),
+                (16, "左对齐", false),
+                (17, "右对齐", false),
+                (18, "顶对齐", false),
+                (19, "底对齐", false),
+                (20, "水平居中", false),
+                (21, "垂直居中", false),
+            ]);
+        }
         match popup(self.h, &opts) {
+            n @ 10..=21 => {
+                self.ed.as_mut().unwrap().layers(n as usize - 10);
+                self.paint()
+            }
+            26 => self.mark_styles(),
             n @ 1..=2 => {
                 self.ed.as_mut().unwrap().width(if n == 1 { 1 } else { -1 });
                 self.paint()
@@ -9278,6 +9863,8 @@ impl App {
                     (33, "保存可编辑工程…    Ctrl+Shift+E", false),
                     (34, "回看编辑步骤…    Ctrl+H", false),
                     (19, "自定义工具栏…", false),
+                    (73, "常用标注样式…", false),
+                    (74, "截图快捷键    F1", false),
                     (0, "", false),
                 ];
                 if !ed.batch.is_empty() {
@@ -9320,6 +9907,15 @@ impl App {
                 }
                 let editing = ed.editing;
                 let choice = popup(self.h, &options);
+                if choice == 73 {
+                    return self.mark_styles();
+                }
+                if choice == 74 {
+                    return self.editor_help();
+                }
+                if (40..=72).contains(&choice) {
+                    ed.temporary_tool = Some(choice as usize - 40)
+                }
                 if choice == 27 {
                     ed.parts.clear();
                     return self.paint();
@@ -9727,9 +10323,15 @@ impl App {
             let (message, w, l) = if (name == "edit" || name.starts_with("richedit"))
                 && GetWindowLongPtrW(hwnd, GWL_STYLE) as i32 & ES_MULTILINE != 0
             {
-                (windows_sys::Win32::UI::Controls::EM_LINESCROLL, 0, 2)
+                let step = if s.reverse() { -2isize } else { 2 };
+                (
+                    windows_sys::Win32::UI::Controls::EM_LINESCROLL,
+                    if s.horizontal() { (step * 4) as usize } else { 0 },
+                    if s.horizontal() { 0 } else { step },
+                )
             } else {
-                (WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, point)
+                let delta = if s.reverse() == s.horizontal() { -120i16 } else { 120 };
+                (if s.horizontal() { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL }, (delta as u16 as usize) << 16, point)
             };
             !hwnd.is_null()
                 && GetAncestor(hwnd, GA_ROOT) == *target
@@ -9795,6 +10397,13 @@ impl App {
                 return self.stop_long("画面读取失败，可保存已拼部分");
             }
         };
+        let frame = match s.orient(frame) {
+            Ok(v) => v,
+            Err(e) => {
+                records::log(&self.root, &format!("长截图方向转换失败 类型={:?}", e.kind()));
+                return self.stop_long("内存不足，请保存已拼接的内容");
+            }
+        };
         let previous = s.status;
         let previous_mismatch = s.unmatched;
         let started = Instant::now();
@@ -9832,6 +10441,30 @@ impl App {
         Ok(())
     }
     fn scroll_action(&mut self, a: Act) -> io::Result<()> {
+        if a == Act::ScrollDirection {
+            if let Some((s, _, _)) = self.long.as_mut().filter(|(s, _, _)| s.at_start()) {
+                self.scroll_auto = false;
+                unsafe {
+                    KillTimer(self.h, AUTO_SCROLL);
+                }
+                let n = popup(
+                    self.h,
+                    &[
+                        (1, "向下滚动", s.direction == 0),
+                        (2, "向上滚动", s.direction == 1),
+                        (3, "向右滚动", s.direction == 2),
+                        (4, "向左滚动", s.direction == 3),
+                    ],
+                );
+                if n > 0 {
+                    s.set_direction(n as usize - 1)?;
+                    self.scroll_idle = 0;
+                    self.timer(SNIP, 175);
+                    records::log(&self.root, &format!("长截图选择方向 选项={n}"));
+                }
+            }
+            return self.paint();
+        }
         if self.long.as_ref().is_some_and(|(s, _, _)| s.manual.is_some()) || a == Act::JoinEdit {
             self.scroll_auto = false;
             self.timer(AUTO_SCROLL, 0);
@@ -9876,12 +10509,26 @@ impl App {
                 s.pause()
             }
             let height = s.height() as i32;
+            let horizontal = s.horizontal();
             self.paint()?;
-            let Some(top) = ask_number("顶部去掉像素，裁剪后结束拼接", 0, 0, height - 1) else {
+            let Some(top) = ask_number(
+                if horizontal {
+                    "左侧去掉像素，裁剪后结束拼接"
+                } else {
+                    "顶部去掉像素，裁剪后结束拼接"
+                },
+                0,
+                0,
+                height - 1,
+            ) else {
                 return Ok(());
             };
-            let Some(bottom) = ask_number("底部去掉像素", 0, 0, height - top - 1) else { return Ok(()) };
-            if top + bottom > 0 && confirm(&format!("保留 {} 行并结束拼接？", height - top - bottom)) {
+            let Some(bottom) =
+                ask_number(if horizontal { "右侧去掉像素" } else { "底部去掉像素" }, 0, 0, height - top - 1)
+            else {
+                return Ok(());
+            };
+            if top + bottom > 0 && confirm(&format!("保留 {} 像素并结束拼接？", height - top - bottom)) {
                 if let Some((s, _, _)) = &mut self.long {
                     s.trim(top as usize, bottom as usize);
                 }
@@ -10001,6 +10648,9 @@ impl App {
     }
     fn key(&mut self, k: usize) -> io::Result<()> {
         self.cancel_copy();
+        if self.quick_key(k, pressed(18))? {
+            return Ok(());
+        }
         if let Some(n) = self.ui.tour {
             return match k {
                 27 => self.action(Act::DismissGuide),
@@ -10302,6 +10952,20 @@ impl App {
             if ed.busy() || ed.comparing {
                 return Ok(());
             }
+            if k == 112 {
+                return self.editor_help();
+            }
+            if ctrl && (k == 71 || matches!(k, 219 | 221)) {
+                ed.layers(match (k, shift) {
+                    (71, true) => 5,
+                    (71, false) => 4,
+                    (219, true) => 3,
+                    (221, true) => 2,
+                    (219, false) => 1,
+                    _ => 0,
+                });
+                return self.paint();
+            }
             if !ctrl && matches!(k, 88 | 90) {
                 if k == 88 {
                     ed.crosshair = !ed.crosshair
@@ -10458,19 +11122,7 @@ impl App {
                 _ => Act::None,
             });
         }
-        if let Some(panel) = &mut self.ui.launcher {
-            if matches!(k, 38 | 40) {
-                panel.cursor = panel
-                    .cursor
-                    .saturating_add_signed(if k == 38 { -1 } else { 1 })
-                    .min(panel.rows.len().saturating_sub(1));
-                self.ui.hot = Act::None;
-                return self.paint();
-            }
-            let i = panel.cursor;
-            if k == 13 {
-                return self.launch_entry(i);
-            }
+        if self.ui.launcher.is_some() {
             return Ok(());
         }
         if ctrl && k == 75 && self.ui.page.is_panel() {
@@ -10691,13 +11343,15 @@ impl App {
             return Ok(());
         }
         let came_back = self.ui.left_rack && !outside;
+        let destination = hit(&self.ui.hits, x, y);
         self.end_drag();
         if on_cancel || came_back || right && !outside {
             return self.paint();
         }
         let items = if multiple { self.picked_rack() } else { vec![item.clone()] };
         if !outside {
-            match hit(&self.ui.hits, x, y) {
+            match destination {
+                Act::DropTool(id) => return self.dock_items(id, items),
                 Act::Go(target @ (Page::Images | Page::Texts)) => return self.unmount_set(&items, Some(target)),
                 // 铅笔仍属于信封。拖到按钮边缘松手时仍走放回信封，不触发编辑。
                 Act::Note => return self.unmount_set(&items, Some(Page::Texts)),
@@ -10844,6 +11498,9 @@ impl App {
             }
         }
         let a = hit(&self.ui.hits, x, y);
+        if self.ui.launcher.is_some() && self.quick_mouse(m.message, a, x, y)? {
+            return Ok(());
+        }
         if page == Page::Search && matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_RBUTTONUP) {
             self.stop_hover();
             self.ui.hot = Act::None;
@@ -11176,7 +11833,7 @@ impl App {
         if page == Page::Long {
             if m.message == WM_LBUTTONDOWN && a == Act::Seam {
                 if let Some(n) = self.long.as_ref().and_then(|(s, _, _)| s.manual) {
-                    self.seam_drag = Some((y, n));
+                    self.seam_drag = Some((if self.long.as_ref().unwrap().0.horizontal() { x } else { y }, n));
                     unsafe {
                         SetCapture(self.h);
                     }
@@ -11191,7 +11848,8 @@ impl App {
                     }
                     if let Some((s, _, _)) = &mut self.long {
                         if let Some(n) = s.manual {
-                            s.adjust(start as i32 + (y - origin) - n as i32)
+                            let delta = if s.horizontal() { x - origin } else { y - origin };
+                            s.adjust(start as i32 + if s.reverse() { -delta } else { delta } - n as i32)
                         }
                     }
                     return self.paint();
@@ -11446,7 +12104,11 @@ impl App {
                     } else {
                         String::new()
                     };
-                    e.begin((x, y), text);
+                    if e.tool == 0 && (pressed(17) || m.wParam & 8 != 0) && e.area.hit(x, y) && e.drawn() {
+                        e.begin_pick((x, y))
+                    } else {
+                        e.begin((x, y), text);
+                    }
                     if matches!(e.tool, 7 | 15) {
                         return self.paint();
                     }
@@ -11726,7 +12388,15 @@ impl App {
                 }
                 if page == Page::Rack
                     || page == Page::Editor
-                    || matches!(a, Act::Scene(_) | Act::SceneMenu(_) | Act::Entry(_) | Act::Select(_))
+                    || matches!(
+                        a,
+                        Act::Scene(_)
+                            | Act::SceneMenu(_)
+                            | Act::Entry(_)
+                            | Act::Select(_)
+                            | Act::Launch(_)
+                            | Act::DeckKey(_)
+                    )
                 {
                     self.right(a)?
                 }
@@ -11899,6 +12569,12 @@ impl App {
                 }
                 return Ok(false);
             }
+            if self.ui.launcher.is_some() && matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                self.search_tick()?;
+                if self.quick_key(m.wParam, msg == WM_SYSKEYDOWN || pressed(18))? {
+                    return Ok(true);
+                }
+            }
             if msg == WM_KEYDOWN && matches!(m.wParam, 13 | 27 | 38 | 40) {
                 self.search_tick()?;
                 if matches!(m.wParam, 38 | 40) && (!self.ui.query.is_empty() || self.ui.quick_find) {
@@ -11978,6 +12654,36 @@ impl App {
                 {
                     self.cycle_preview(i, ((m.wParam >> 16) as i16) < 0)?;
                     return Ok(true);
+                }
+                if msg == WM_TIMER && m.wParam == 21 {
+                    if let Some(count) = self.pins[i].finish_words()? {
+                        records::log(&self.root, &format!("贴图选字 字词数={count}"));
+                        self.flash(if count == 0 {
+                            "未识别到文字"
+                        } else {
+                            "拖选文字 · Ctrl+C 复制 · 三击选行"
+                        })
+                    }
+                    return Ok(true);
+                }
+                if self.pins[i].text_active() {
+                    if msg == WM_KEYDOWN && m.wParam == 27 {
+                        self.pins[i].clear_words();
+                        self.pins[i].draw(false)?;
+                        return Ok(true);
+                    }
+                    if msg == WM_KEYDOWN
+                        && m.wParam == 67
+                        && pressed(17)
+                        && !pressed(16)
+                        && self.pins[i].range.is_some()
+                    {
+                        self.pin_action(i, Act::Tool(33))?;
+                        return Ok(true);
+                    }
+                    if self.pins[i].touch_words(msg, x, y)? {
+                        return Ok(true);
+                    }
                 }
                 if msg == WM_TIMER && m.wParam == 20 {
                     unsafe {
@@ -12133,8 +12839,7 @@ impl App {
                 CACHE => {
                     self.timer(CACHE, 0);
                     if self.ui.page == Page::Hidden && self.drop_strip.is_none() {
-                        self.ui.clear_thumbs();
-                        self.ui.image_info.clear();
+                        self.clear_idle();
                         // 隐藏后释放上次全屏位图在分层窗口上的系统副本。
                         let blank = Canvas::new(1, 1)?;
                         blank.present(self.h, self.area.x, self.area.y, 0)?;
@@ -12156,6 +12861,8 @@ impl App {
                     }
                 }
                 SEARCH => self.search_tick()?,
+                LOCAL_SEARCH => self.poll_local_search()?,
+                AWAKE => self.check_awake()?,
                 OCR => self.poll_ocr()?,
                 QR => self.poll_qr()?,
                 FILE_RESULT => self.poll_files()?,
@@ -12232,9 +12939,21 @@ impl App {
                     return Ok(true);
                 }
                 if !self.captured && !self.s.presenting {
-                    if (40..48).contains(&m.wParam) {
+                    if (348..=390).contains(&m.wParam) && self.ui.quiet & organize::QUIET_DIRECT == 0 {
+                        let k = (m.wParam - 300) as u8;
+                        if self.s.shortcuts
+                            && self.s.rack().key_prefix != 0
+                            && self.registered_keys.contains(&k)
+                            && self.s.rack().key_prefix == m.lParam as u32 & 15
+                        {
+                            self.use_binding(k)?
+                        }
+                    } else if (40..48).contains(&m.wParam) && self.ui.quiet & organize::QUIET_SCENE == 0 {
                         self.select_scene(m.wParam - 40, true)?
                     } else if let Some((_, cmd)) = m.wParam.checked_sub(8).and_then(|i| SHORTCUTS.get(i)) {
+                        if self.ui.quiet & (1 << (m.wParam - 8)) != 0 {
+                            return Ok(true);
+                        }
                         self.command(*cmd)?;
                         if *cmd == 13 {
                             self.action(Act::Query)?
@@ -12243,8 +12962,8 @@ impl App {
                 } else if self.long.is_some() {
                     // 用户将 F7/F8 绑定到其他入口时，长图会话仍然接收暂停和完成。
                     let id = match (m.wParam, m.lParam as u32 & 15, (m.lParam as u32) >> 16) {
-                        (8..=32 | 40..=47, 0, 118) => 7,
-                        (8..=32 | 40..=47, 0, 119) => 6,
+                        (8..=34 | 40..=47, 0, 118) => 7,
+                        (8..=34 | 40..=47, 0, 119) => 6,
                         _ => m.wParam,
                     };
                     if self.ed.is_some() {
@@ -12309,6 +13028,9 @@ impl App {
                 self.ui.hot = Act::None;
                 self.paint()?
             }
+            WM_SYSKEYDOWN if self.ui.launcher.is_some() => {
+                self.quick_key(m.wParam, true)?;
+            }
             WM_KEYDOWN => self.key(m.wParam)?,
             WM_LBUTTONDBLCLK | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_RBUTTONDOWN | WM_RBUTTONUP
             | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL => {
@@ -12323,9 +13045,24 @@ impl App {
                     self.drag_entered = None
                 }
             }
+            transfer::OVER if self.ui.launcher.as_ref().is_some_and(|p| p.mode == 1) => {
+                let a = if m.wParam == 0 {
+                    Act::None
+                } else {
+                    hit(&self.ui.hits, (x as f32 / self.dpi) as i32, (y as f32 / self.dpi) as i32)
+                };
+                if a != self.ui.hot {
+                    self.ui.hot = a;
+                    self.paint()?
+                }
+            }
             transfer::OVER if self.ui.page == Page::Rack => {
                 let next = if m.wParam == 0 { None } else { self.drop_point(x, y) };
-                if self.ui.drop != next {
+                let incoming =
+                    (m.wParam != 0).then_some((m.wParam, (x as f32 / self.dpi) as i32, (y as f32 / self.dpi) as i32));
+                let over = |pt: Option<(usize, i32, i32)>| pt.map(|(k, x, y)| (k, hit(&self.ui.hits, x, y)));
+                if self.ui.drop != next || over(incoming) != over(self.ui.incoming) {
+                    self.ui.incoming = incoming;
                     self.ui.drop = next;
                     if !self.s.reduce_motion {
                         self.animate()
@@ -12336,8 +13073,18 @@ impl App {
                 }
             }
             transfer::RECEIVE => {
-                if let Some((pt, data)) = transfer::take() {
-                    self.receive_drop(pt, data)?
+                if let Some((pt, data, target)) = transfer::take() {
+                    if let Some(id) = target.filter(|&id| {
+                        id < 300
+                            && self.ui.page == Page::Rack
+                            && !self.s.presenting
+                            && self.file_job.is_none()
+                            && !self.captured
+                    }) {
+                        self.external_tool(id, data)?
+                    } else if target.is_none() || self.ui.launcher.as_ref().is_some_and(|p| p.mode == 1) {
+                        self.receive_drop(pt, data)?
+                    }
                 }
             }
             DROP => {
@@ -12345,6 +13092,11 @@ impl App {
                 self.receive_drop(pt, transfer::Content::Files(paths))?
             }
             CANCEL_DRAG => {
+                if unsafe { GetCapture() } != self.h {
+                    if let Some(panel) = &mut self.ui.launcher {
+                        panel.held = None;
+                    }
+                }
                 if unsafe { GetCapture() } != self.h {
                     self.seam_drag = None;
                     if matches!(self.down, Some((Act::Range(_) | Act::ResizePanel, ..))) {
@@ -12490,6 +13242,11 @@ impl App {
                     self.layout(Some([self.area.x, self.area.y]), false);
                     self.ui.reset_sprites();
                     self.paint()?
+                }
+            }
+            EXPLORER_ITEM => {
+                if let Some(path) = next_shell_file() {
+                    self.explorer_menu(path)?
                 }
             }
             id if id == TOOL_MSG && !self.captured => self.command(m.wParam)?,

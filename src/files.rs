@@ -318,6 +318,7 @@ pub(super) fn file_preview(item: &Item, mut page: FilePage, dark: bool) -> io::R
 pub(super) enum Photo {
     Copy,
     Queue(Option<(usize, usize)>, u64),
+    History(Option<(usize, usize)>),
     Promote(usize, Act, (u32, u32, std::time::SystemTime), Option<(i32, i32)>),
     Pin(Option<(i32, i32)>),
     Read(Option<(u32, u32, std::time::SystemTime)>),
@@ -649,7 +650,10 @@ fn run(task: Task, paths: Vec<String>, dir: Option<PathBuf>, done: &AtomicUsize)
                     return Err(io::Error::other("预览原件已更改，请重新选择"));
                 }
             }
-            let png = if matches!(mode, Photo::Copy | Photo::Queue(..) | Photo::Promote(_, Act::Copy, _, _)) {
+            let png = if matches!(
+                mode,
+                Photo::Copy | Photo::History(..) | Photo::Queue(..) | Photo::Promote(_, Act::Copy, _, _)
+            ) {
                 image.png().ok()
             } else {
                 None
@@ -1183,8 +1187,10 @@ impl App {
                     self.flash("来源图片已变化，请重试");
                     return Ok(());
                 }
-                if matches!(mode, Photo::Copy | Photo::Queue(..) | Photo::Promote(_, Act::Copy, _, _))
-                    && unsafe { GetClipboardSequenceNumber() } != sequence
+                if matches!(
+                    mode,
+                    Photo::Copy | Photo::History(..) | Photo::Queue(..) | Photo::Promote(_, Act::Copy, _, _)
+                ) && unsafe { GetClipboardSequenceNumber() } != sequence
                 {
                     self.flash("剪贴板已有新内容，已取消复制");
                     return Ok(());
@@ -1217,6 +1223,15 @@ impl App {
                             pin.sample = pin.img.pixels().get((y * pin.img.w + x) as usize).copied()
                         }
                         self.pin_action(i, action)?
+                    }
+                } else if let Photo::History(target) = mode {
+                    let ok = copy_ready(self.h, &image, Some(item.path()), png.as_deref(), sequence);
+                    if ok {
+                        self.notified =
+                            unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+                    }
+                    if !(ok && target.is_some_and(|(a, b)| crate::native::paste_to((a as _, b as _)))) {
+                        self.notice_copy(ok, true)
                     }
                 } else if let Photo::Queue(target, version) = mode {
                     if version != self.paste_version || self.paste_queue.front() != Some(&item) {
